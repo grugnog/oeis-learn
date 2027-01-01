@@ -6,7 +6,7 @@ import json
 import sqlite3
 import zlib
 
-from oeis_learn import checkpoint_pages, state
+from oeis_learn import checkpoint_pages, recovery_inventory, state
 
 
 def archived_ranges(points, *, first=1):
@@ -47,3 +47,7 @@ def archived_ranges(points, *, first=1):
         path.unlink()
     points._records(refresh=True)
     return converted
+
+
+def verified_history(points, *, deep=False):
+    return recovery_inventory.dependencies(points, verify=True, deep=deep)

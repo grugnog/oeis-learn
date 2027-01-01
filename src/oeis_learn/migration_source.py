@@ -1,5 +1,6 @@
 """Read and authenticate the stopped source for an activation."""
 
+import json
 import os
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
@@ -7,9 +8,13 @@ from pathlib import Path
 
 import torch
 
-from . import _native, archive_reader, checkpoint_pages, learning, matching, novelty, publication, state
+from . import (
+    _native, archive_reader, checkpoint_pages, evidence, learning, matching, migration_stage,
+    novelty, publication, state,
+)
 from .checkpoint_files import verified_files
 from .migration_io import locked_directory
+from .tested import encode
 
 
 @dataclass
@@ -260,3 +265,42 @@ def unchanged(source):
         current = (matching._stamp(path), source.assets.get(name)) if path.exists() else None
         if path.is_symlink() or path.resolve() != path or current != pin:
             raise ValueError(f"changed stopped source asset: {name}")
+
+
+def history(root):
+    """Locate original, non-additive epochs after relocation. Recheck the outer inventory first."""
+    root = Path(root).resolve()
+    with read(root) as current:
+        if current.evidence is None:
+            raise ValueError("expected an installed migration")
+        installed_assets(current, verify=True)
+        epochs = []
+        parent = current.receipt["epoch"]
+        prior = root
+        while parent:
+            raw = (prior/"migration.json").read_bytes()
+            report = json.loads(raw)
+            digest = report.pop("digest")
+            if (evidence.receipt_key(migration_stage.DOMAIN, encode(report)) != digest
+                    or report["target"]["epoch"] != parent or report["source"]["epoch"] != parent-1):
+                raise ValueError("broken retained epoch chain")
+            parent -= 1
+            prior = prior/"history"/f"epoch-{parent}"
+            # An outer retained inventory includes every nested dependency.
+            # Refer directly to the producing epoch, never its newer attestation.
+            for name, expected in report["rollback"]["assets"].items():
+                if Path(name).is_absolute() or ".." in Path(name).parts:
+                    raise ValueError("invalid retained path")
+                if current.assets.get(str((prior/name).relative_to(root))) != expected:
+                    raise ValueError("incomplete retained epoch inventory")
+            saved = report["source"]
+            epochs.append(dict(epoch=parent, generation=saved["generation"], path=str(prior),
+                               reader=saved["source_revision"], catalog_revision=saved["catalog_revision"],
+                               format=saved["archive_format"], approval=digest,
+                               scoring=saved.get("scoring"), includes_predecessors=parent>0 and not saved.get("initial_current")))
+            if saved.get("initial_current"):
+                if parent != 1:
+                    raise ValueError("incomplete retained epoch chain")
+                break
+        unchanged(current)
+        return dict(active=current.receipt["epoch"], retained=epochs, additive=False)

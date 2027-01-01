@@ -43,8 +43,9 @@ def account_debt(points):
 def prepare(points, record, staging):
     """Prepare replacements, retaining two verified standalone pairs."""
     candidates = []
+    export = None
     if not points.head or not points.head.get("parent") or points.profile_only():
-        return {}
+        return {}, None
     try:
         generation, work = points.head["parent"]
         # Identify superseded originals before proving their contents.
@@ -74,32 +75,31 @@ def prepare(points, record, staging):
         old = points.learner_path(prior)
         if (old not in (points.learner_path(points.head), points.learner_path(record))
                 and "compact_weights_sha256" in prior and old.is_file()):
-            if points._frozen_learner is None:
+            if points.capture is None:
                 candidates.append(old)
             else:
                 # Leave all PyTorch serialization to the coordinator.
-                points._score_export = prior
+                export = prior
     except points._damaged as exc:
         defer(points, candidates, "proof")
         print(f"Kept historical checkpoint assets ({exc})", file=sys.stderr)
-        return {}
-    return pack_originals(points, prior, staging, candidates, {})
+        return {}, None
+    return pack_originals(points, prior, staging, candidates, {}, export=export)
 
 
-def pack_originals(points, prior, staging, candidates, retire):
+def pack_originals(points, prior, staging, candidates, retire, *, export=None):
     checkpoint_pages.account_originals(points.timing, candidates, "checkpoint_packing_bytes")
     try:
         for path in candidates:
             retire[path] = replacement(points, prior, path, staging)
     except points._damaged as exc:
         affected = set(candidates).union(retire)
-        if points._score_export:
-            affected.add(points.learner_path(points._score_export))
-        points._score_export = None
+        if export:
+            affected.add(points.learner_path(export))
         defer(points, affected, "replacement")
         print(f"Kept historical checkpoint assets ({exc})", file=sys.stderr)
-        return {}
-    return retire
+        return {}, None
+    return retire, export
 
 
 def replacement(points, row, path, staging):

@@ -13,18 +13,14 @@ import time
 from . import _native, checkpoint_rotation, checkpoint_staging
 from .checkpoint_files import observed, unchanged, verified_files
 from .checkpoint_markers import marker_bytes, marker_name, metadata_seal, read_marker
-from .state import RecoveryPoints
+from .state import CheckpointVerifier, VerifiedPair
 from .timing import CoordinatorTiming
 
 
 @dataclass(frozen=True)
 class Verification:
-    dependencies: dict
-    retire: dict
-    training_proof: object
-    projection: tuple
+    pair: VerifiedPair
     evidence: str | None
-    score_export: dict | None
     counters: dict
     deferred: dict
     seals: object
@@ -47,18 +43,13 @@ class Capture:
 
     def verify(self):
         timing = CoordinatorTiming("summary" if self.timed else False)
-        check = RecoveryPoints(self.root, timing=timing)
-        check.head = self.parent
-        check._validated = self.validated
-        check.seals = self.seals
-        check.seals.timing = timing
-        check._frozen_learner = self.learner
+        check = CheckpointVerifier(self.root, timing=timing, capture=self)
         record = json.loads(self.raw)
         for field in ("verified_metadata", "transition", "imported"):
             record.pop(field, None)
         start = time.thread_time_ns()
         with verified_files(timing=timing, previous=self.digests):
-            dependencies, retire = check._check_pair(record, self.marker.parent)
+            pair = check.check_pair(record, self.marker.parent)
         if marker_bytes(record) != self.raw:
             raise ValueError("verification disagrees with frozen checkpoint")
         if self.timed:
@@ -66,9 +57,8 @@ class Capture:
             timing.counters["checkpoint_background_cpu_ns"] += time.thread_time_ns() - start
             for phase, (wall, _) in timing.totals.items():
                 timing.counters[f"background_{phase}_ns"] += wall
-        return Verification(dependencies, retire, check._training_proof, check._projection,
-                            self.seals.evidence, check._score_export, timing.counters,
-                            check._deferred, self.seals, self.digests)
+        return Verification(pair, self.seals.evidence, timing.counters, check._deferred,
+                            self.seals, self.digests)
 
 
 class PendingCheckpoint:
@@ -144,7 +134,8 @@ class PendingCheckpoint:
         with self.assets:
             points.check_writer()
             result = self.future.result()
-            deps, retire = result.dependencies, result.retire
+            pair = result.pair
+            deps, retire = pair.dependencies, pair.retire
             ready = time.monotonic_ns()
             if (self.parent != points.head or self.record != json.loads(self.raw)
                     or not unchanged(deps)):
@@ -154,7 +145,7 @@ class PendingCheckpoint:
             # process-wide random generator. Only run it between batches.
             # Only the original whose score must be exported can use the
             # verifier's digest. A replacement inode must be read again.
-            export = result.score_export
+            export = pair.score_export
             prior = {}
             if export:
                 stamp = observed(points.learner_path(export))
@@ -163,12 +154,12 @@ class PendingCheckpoint:
             with verified_files(timing=timing, previous=prior):
                 with (timing.span("verify_training"),
                       closing(_native.Store(points.work_path(self.record), readonly=True, immutable=True)) as db):
-                    points._check_training(db, self.record, self.learner[1], result.projection,
-                                           template_proof=result.training_proof)
+                    points._check_training(db, self.record, self.learner[1], pair.projection,
+                                           template_proof=pair.training_proof)
                 restored = time.monotonic_ns()
                 if export is not None:
                     with timing.span("rotate"):
-                        retire = checkpoint_rotation.pack_originals(
+                        retire, _ = checkpoint_rotation.pack_originals(
                             points, export, self.marker.parent, [points.learner_path(export)], retire)
             exported = time.monotonic_ns()
             self._publish(points, result, deps)

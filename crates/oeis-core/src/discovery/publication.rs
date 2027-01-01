@@ -342,9 +342,19 @@ impl Page {
             db,
             "INSERT INTO recipient_sources VALUES(?,?,?) ON CONFLICT DO NOTHING",
         )?;
-        let (_, _, verdicts) = super::active::tables(db).map_err(sqlite_error)?;
+        // Only imported proofs and conflicting physical results need a logical
+        // lookup. Keep the decision local to this page and writer transaction.
+        let mut tables = None;
+        let mut logical_verdicts = || -> PyResult<&'static str> {
+            if let Some(name) = tables {
+                return Ok(name);
+            }
+            let (_, _, name) = super::active::tables(db).map_err(sqlite_error)?;
+            tables = Some(name);
+            Ok(name)
+        };
         if proof.is_some()
-            && (!reattest || self.rows.len() != 1 || verdicts == "recipient_verdicts")
+            && (!reattest || self.rows.len() != 1 || logical_verdicts()? == "recipient_verdicts")
         {
             return Err(PyValueError::new_err("invalid imported coverage owner"));
         }
@@ -390,7 +400,8 @@ impl Page {
                 if evaluation != self.evaluation || entry != row.entry {
                     return Err(PyValueError::new_err("conflicting verdict identity"));
                 }
-                let data = if data != row.data && verdicts != "recipient_verdicts" {
+                let data = if data != row.data && logical_verdicts()? != "recipient_verdicts" {
+                    let verdicts = logical_verdicts()?;
                     db.prepare_cached(&format!("SELECT result FROM {verdicts} WHERE id=+?"))
                         .map_err(sqlite_error)?
                         .query_row([&row.id], |r| r.get::<_, String>(0))

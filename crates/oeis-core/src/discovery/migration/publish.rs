@@ -121,7 +121,9 @@ CREATE VIEW attested_links AS
     JOIN evaluation_sizes s ON s.ref=k.target
     JOIN recipient_verdicts v ON v.entry=o.entry AND v.evaluation=s.evaluation
     WHERE o.owner IS NOT NULL;
-UPDATE active_publication SET version=2;
+CREATE TABLE active_publication(
+    singleton INTEGER PRIMARY KEY CHECK(singleton=1), version INTEGER NOT NULL) STRICT;
+INSERT INTO active_publication VALUES(1,2);
 "#;
 
 fn require_writer(conn: &Connection) -> PyResult<()> {
@@ -137,7 +139,8 @@ pub fn install_occurrences(db: &Store) -> PyResult<()> {
         require_writer(conn)?;
         if conn
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM fitted_evaluations)
+                "SELECT NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='evidence_objects')
+            OR EXISTS(SELECT 1 FROM fitted_evaluations)
             OR EXISTS(SELECT 1 FROM origin_summary) OR EXISTS(SELECT 1 FROM selection_history)
             OR EXISTS(SELECT 1 FROM evidence_blocks)",
                 [],

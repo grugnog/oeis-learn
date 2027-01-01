@@ -10,7 +10,7 @@ from fixtures.publication import BRANCH, LONG, SHORT, evaluated
 from fixtures.storage_variety import import_templates
 from oeis_learn import _native, evidence_snapshots, migration, novelty, publication, review
 from fixtures.publication import create_history
-from oeis_learn import migration_source
+from oeis_learn import migration_capacity, migration_source
 from oeis_learn.obligations import WorkLedger
 from test_native_convergence import _publication
 
@@ -558,7 +558,7 @@ def test_prepared_estimate_rejects_changed_ranks_and_prior_keys_before_successor
     old = stopped(catalog, tmp_path, templates=True)
     with migration_source.read(old.state, template_count="estimated") as source:
         source.db.trace(True)
-        sample = migration.migration_capacity._sample(source)
+        sample = migration_capacity._sample(source)
         assert sample["templates"] == 3
         assert (sample["templates"], sample["template_bytes"]) == source.template_census[-1]
         assert not any("proposal_templates" in q for q in source.db.trace(False))

@@ -19,7 +19,7 @@ class Operation:
 
     @property
     def reviewed(self):
-        return self.action in ("apply", "inspect")
+        return self.action in ("apply", "recover")
 
 
 def _paths(state_path, catalog_path, destination_path):
@@ -35,19 +35,18 @@ def _paths(state_path, catalog_path, destination_path):
 
 
 def validate(state_path, catalog_path, destination_path, digest=None, *, stage=None,
-            estimate=False, resume=False, inspect_only=False, rows=None, shard_groups=None,
+            estimate=False, resume=False, rows=None, shard_groups=None,
             **options):
     """Select one transition. Every public write goes through a compact stage."""
     from . import evidence_store
 
-    if {"layout", "retire_loop_probes"} & options.keys():
+    if {"layout", "retire_loop_probes", "inspect_only"} & options.keys():
         raise ValueError("unsupported evidence layout or retired migration option")
-    if any(type(flag) is not bool for flag in (estimate, resume, inspect_only)):
+    if any(type(flag) is not bool for flag in (estimate, resume)):
         raise ValueError("invalid migration option, expected a boolean")
-    if (sum((estimate, resume, inspect_only)) > 1 or inspect_only and digest is None
-            or (estimate or resume) and digest is not None):
+    if sum((estimate, resume, digest is not None)) > 1:
         raise ValueError("invalid staged evidence layout or resume options")
-    action = ("estimate" if estimate else "inspect" if inspect_only else "apply" if digest is not None
+    action = ("estimate" if estimate else "apply" if digest is not None
               else "resume" if resume else "preview")
     source, catalog, destination = _paths(state_path, catalog_path, destination_path)
     if estimate and stage is None:
@@ -62,8 +61,13 @@ def validate(state_path, catalog_path, destination_path, digest=None, *, stage=N
             raise ValueError("migration stage overlaps inputs or destination")
     evidence_store.validate_geometry(128 if rows is None else rows,
                                      evidence_store.SHARD_GROUPS if shard_groups is None else shard_groups)
-    if digest is not None:
+    # A completed seal may outlive its writer. Recover its receipt without
+    # turning the discovered digest into permission to install.
+    if resume and stage.exists():
+        action = "recover"
+    if action in ("apply", "recover"):
         approval = migration_stage.check_approval(stage, digest, dict(rows=rows, shard_groups=shard_groups))
+        digest = approval["digest"]
         catalogs = [Path(item["path"]) for item in approval["stage"]["catalogs"]]
         transfer = options.get("archive_transfer")
         previous = options.get("previous_catalog")

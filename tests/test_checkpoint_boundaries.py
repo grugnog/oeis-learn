@@ -342,12 +342,13 @@ def test_periodic_capture_allows_later_work_without_publishing_it(catalog, tmp_p
     path = tmp_path/"overlap"
     entered, release = Event(), Event()
     owner = get_ident()
-    original = state.RecoveryPoints._verify_new
-    probe = state.RecoveryPoints._check_training
+    original = state.CheckpointVerifier._verify_new
+    probe = state.CheckpointVerifier._check_training
 
     def blocked(points, row):
         if row["generation"] == 2:
             assert get_ident() != owner
+            assert not any(hasattr(points, field) for field in ("writer", "_commit", "save", "settle"))
             entered.set()
             assert release.wait(30)
         return original(points, row)
@@ -358,8 +359,8 @@ def test_periodic_capture_allows_later_work_without_publishing_it(catalog, tmp_p
 
     with closing(Run(root, path, "cpu", seed=3)) as run:
         run.save()
-        monkeypatch.setattr(state.RecoveryPoints, "_verify_new", blocked)
-        monkeypatch.setattr(state.RecoveryPoints, "_check_training", training)
+        monkeypatch.setattr(state.CheckpointVerifier, "_verify_new", blocked)
+        monkeypatch.setattr(state.CheckpointVerifier, "_check_training", training)
         run.last_save -= 3601
         try:
             assert run.maybe_save() and entered.wait(15)
@@ -394,7 +395,7 @@ def test_pending_failure_is_terminal_and_keeps_two_pairs(catalog, tmp_path, monk
 
     root = catalog({ENTRY: [(n, n) for n in range(32)]})
     path = tmp_path/"abort"
-    original = state.RecoveryPoints._verify_new
+    original = state.CheckpointVerifier._verify_new
 
     def fail(points, row):
         if loss == "disk":
@@ -409,7 +410,7 @@ def test_pending_failure_is_terminal_and_keeps_two_pairs(catalog, tmp_path, monk
         run.save()
         run.save()
         prior = run.archive.points._records()
-        monkeypatch.setattr(state.RecoveryPoints, "_verify_new", fail)
+        monkeypatch.setattr(state.CheckpointVerifier, "_verify_new", fail)
         run.last_save -= 3601
         assert run.maybe_save()
         pending = run.archive.points.pending
@@ -589,7 +590,7 @@ def test_authenticated_fallback_cannot_change_after_read(catalog, tmp_path, monk
                         copy.write_bytes(path.read_bytes())
                         copy.replace(path)
             return row
-        monkeypatch.setattr(type(points), "_marker", change)
+        monkeypatch.setattr(state.CheckpointVerifier, "_marker", change)
         with pytest.raises(ValueError, match="changed"):
             run.save(periodic=periodic)
             run.settle_checkpoint()

@@ -643,9 +643,7 @@ def assess(source, catalog, guard, *, hours=24, rows=None, shard_groups=None):
 def migration_advice(blocked, reasons):
     advice = None
     if blocked:
-        advice = ("Resolve mandatory work on the producer, then save and recheck."
-                  if set(blocked) != {"drain_loop_probes"} else
-                  "A sampler can wait indefinitely. Review the census and explicitly retire eligible loop probes.")
+        advice = "Resolve mandatory work on the producer, then save and recheck."
     elif reasons:
         advice = "Capacity is uncertain. Review the stress scenario, device reserves and missing evidence."
     return advice

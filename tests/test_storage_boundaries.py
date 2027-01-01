@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from fixtures.storage_oracle import inventory
+from oeis_learn import matching, migration_source
 from oeis_learn import migration, recovery_inventory, state
 from oeis_learn.evaluation import CurrentArchive
 
@@ -20,13 +21,13 @@ def test_only_the_producing_build_can_apply_but_readers_can_relocate(stopped_pub
     source = inventory(old.state)
     preview = migration.migrate(*args, stage=stage, rows=128, shard_groups=8)
     sealed = inventory(stage)
-    digest = migration.matching._digest
+    digest = matching._digest
 
     def changed_module(path):
         return "0" * 64 if path.name == "state.py" else digest(path)
 
     with monkeypatch.context() as patch:
-        patch.setattr(migration.matching, "_digest", changed_module)
+        patch.setattr(matching, "_digest", changed_module)
         with pytest.raises(ValueError, match="incompatible migration build"):
             migration.migrate(*args, preview["digest"], stage=stage)
     assert not destination.exists() and inventory(stage) == sealed
@@ -48,7 +49,7 @@ def test_only_the_producing_build_can_apply_but_readers_can_relocate(stopped_pub
     assert all(row["outcome"] == "pass" and row["generation"] == 1 for row in replay)
     assert [(row["audit_id"], row["recorded"]) for row in replay] == [
         (row["audit_id"], row["qualification"]) for row in status["qualifications"]]
-    prior, = migration.history(moved)["retained"]
+    prior, = migration_source.history(moved)["retained"]
     assert prior["epoch"] == 1 and prior["format"] == "current"
     assert inventory(Path(prior["path"])) == preview["rollback"]["assets"]
     assert inventory(moved) == before

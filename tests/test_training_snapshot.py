@@ -189,28 +189,28 @@ def test_incremental_training_view_tracks_only_changed_entries(catalog, tmp_path
         current = publisher.training()
         group, checks = evaluate()
         publisher.publish(publication.prepare(group, {LONG: checks[LONG]}))
-        assert publisher.changed_entries(current.generation) == [LONG]
         changed, _ = publisher.advance_training(current)
         assert changed == [LONG]
         previous = next(iter(current.examples[LONG].values()))
         entry_ids = current.entry_ids
         ids = publisher.publish(publication.prepare(group, checks))
-        assert publisher.changed_entries(current.generation) == [SHORT]
-        publisher.advance_training(current)
+        changed, _ = publisher.advance_training(current)
+        assert changed == [SHORT]
         assert current.entry_ids is entry_ids
         assert current.entry_ids == [SHORT, LONG] and next(iter(current.examples[LONG].values())) is previous
         assert current.support == publisher.training().support
         new, repeated = evaluate(2)
         publisher.publish(publication.prepare(new, repeated))
-        assert not publisher.changed_entries(current.generation)
+        changed, _ = publisher.advance_training(current)
+        assert not changed
         publisher.publish(withdraw=[ids[LONG]])
-        assert publisher.changed_entries(current.generation) == [LONG]
-        publisher.advance_training(current)
+        changed, _ = publisher.advance_training(current)
+        assert changed == [LONG]
         assert current.entry_ids == [SHORT]
         assert current.examples == publisher.training().examples
         assert LONG not in current.examples and not any(k[0] == LONG for k in current.support)
         with pytest.raises(ValueError, match="generation"):
-            publisher.changed_entries(publisher.generation + 1)
+            publisher._changed_keys(publisher.generation + 1, publisher.generation)
 
 
 @pytest.mark.parametrize("indexed", [False, True])
@@ -227,7 +227,6 @@ def test_training_delta_keeps_other_structures_and_matches_rebuilt_draws(catalog
             with compact.publication_transaction(db):
                 _native.create_evidence_store(db)
                 db.execute("CREATE TABLE selection_history(proposal TEXT PRIMARY KEY,history TEXT)")
-                compact.enable_active(db)
                 _native.install_occurrences(db)
         db.execute("CREATE TABLE revoked_proposals(proposal TEXT PRIMARY KEY,witness TEXT)")
         first = publication.prepare(*evaluate())

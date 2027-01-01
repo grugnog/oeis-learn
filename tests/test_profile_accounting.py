@@ -480,7 +480,7 @@ def test_database_cut_stopped_inventory_and_source_guard(tmp_path):
     from scripts import profile_storage
 
     check = unittest.TestCase()
-    for name in ("requests.sqlite", "cache.sqlite", "current.sqlite", "unrelated.sqlite"):
+    for name in ("requests.sqlite", "cache.sqlite", "current.sqlite", "executions.sqlite", "unrelated.sqlite"):
         with closing(sqlite3.connect(tmp_path / name)) as db, db:
             db.execute("CREATE TABLE counts(value TEXT)")
             db.execute("INSERT INTO counts VALUES('leave this private')")
@@ -492,7 +492,7 @@ def test_database_cut_stopped_inventory_and_source_guard(tmp_path):
     assert "leave this private" not in str(result) and inventory() == before
     source = tmp_path / "requests.sqlite"
     for suffix in ("-wal", "-journal"):
-        side = tmp_path / ("requests.sqlite"+suffix)
+        side = tmp_path / ("executions.sqlite"+suffix)
         side.write_bytes(b"pending")
         with check.assertRaisesRegex(ValueError, "standalone"):
             profile_storage.stopped_databases(tmp_path)
@@ -693,7 +693,8 @@ def test_retention_charges_pins_once_even_across_roles(tmp_path):
         cut(3)
 
 
-def test_immutable_image_pages_charge_indexes_once(profile_cli, tmp_path):
+def test_immutable_image_pages_charge_indexes_once(tmp_path):
+    from scripts.profile_storage import database_cut
     import sqlite3
     from contextlib import closing
 
@@ -707,19 +708,41 @@ def test_immutable_image_pages_charge_indexes_once(profile_cli, tmp_path):
         size = db.execute("PRAGMA page_size").fetchone()[0]
         available = db.execute("SELECT 1 FROM pragma_module_list WHERE name='dbstat'").fetchone()
     before = path.read_bytes()
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
-        pages, indexes = profile_cli.report.table_pages(db)
-        if available:
-            assert pages["items"] == 2 * size and indexes == {"by_value": size}
-            assert sum(pages.values()) == len(before)
-        else:
-            assert pages is indexes is None
-
-        # Exercise the fallback even when this SQLite build includes dbstat.
-        class WithoutStats:
-            def execute(self, sql):
-                assert "pragma_module_list" in sql
-                return db.execute("SELECT 1 WHERE 0")
-
-        assert profile_cli.report.table_pages(WithoutStats()) == (None, None)
+    report = database_cut(path)
+    if available:
+        assert report["table_bytes"]["items"] == 2 * size
+        assert report["index_owners"] == {"by_value": "items"}
+        assert report["pages"]["by_value"] == size
+        assert sum(report["table_bytes"].values()) == len(before)
+    else:
+        assert report["table_bytes"] is report["pages"] is None
+    assert database_cut(path, fallback=True)["table_bytes"] is None
     assert path.read_bytes() == before and list(tmp_path.iterdir()) == [path]
+
+
+def test_growth_cut_verifies_recovery_pins_or_reports_unknown(tmp_path, stopped_publication, capsys):
+    from scripts import profile_storage
+    from oeis_learn.state import RecoveryPoints
+    import sys
+    import json
+    from unittest.mock import patch
+
+    state = stopped_publication.state
+    metadata = tmp_path/"metadata.json"
+    metadata.write_text(json.dumps(dict(phase="retired", build="b", policy="p", run="r", catalog="c",
+                                        layout="sqlite", mix="m", work={"saves": 1})))
+
+    def capture():
+        with patch.object(sys, "argv", ["profile_storage", str(state), "--growth-cut", str(metadata)]):
+            profile_storage.main()
+        return json.loads(capsys.readouterr().out)
+
+    report = RecoveryPoints(state).cleanup_report()
+    measured = capture()
+    total = sum(v["pinned"] for v in measured["volumes"].values())
+    assert total == report["pinned_allocated_bytes"] > 0
+    assert measured["allocated"] == report["physical_allocated_bytes"]
+    next((state/"recovery").glob("*.commit")).unlink()
+    partial = capture()
+    assert all(v["pinned"] is None for v in partial["volumes"].values())
+    assert any("pin" in reason for reason in partial["limitations"])

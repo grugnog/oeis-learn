@@ -34,3 +34,9 @@ def profile_cli():
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.fixture
+def review_occurrences(monkeypatch):
+    from fixtures.review import use_fixture_occurrences
+    use_fixture_occurrences(monkeypatch)

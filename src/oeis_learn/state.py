@@ -11,12 +11,13 @@ import sys
 import threading
 from collections import Counter
 from contextlib import ExitStack, closing, contextmanager, nullcontext
+from dataclasses import dataclass
 from pathlib import Path
 
 import torch
 
 from . import _native, checkpoint_cleanup, checkpoint_pages, checkpoint_reports, checkpoint_rotation
-from . import checkpoint_staging, recovery_inventory
+from . import checkpoint_staging
 from .archive_reader import require_current
 from .checkpoint_files import captured_digests, ensure_durable_directory, file_stamp, fsync_directory
 from .checkpoint_files import observed, unchanged, verified_files
@@ -91,131 +92,35 @@ class NoValidRecoveryPoint(ValueError):
     """Every publication in the requested generation range was absent or damaged."""
 
 
-class RecoveryPoints(PublicationLog):
-    """Publish the application bundle and the single writer's database together.
+@dataclass(frozen=True)
+class VerifiedPair:
+    dependencies: dict
+    retire: dict
+    score_export: dict | None
+    training_proof: object
+    projection: tuple | None
 
-    Only a durable, digest-addressed commit makes a generation selectable.
-    Unacknowledged lease state in the saved database is recovered on open.
-    """
+
+class CheckpointVerifier(PublicationLog):
+    """Read and verify a pair without access to a writer or live session."""
 
     _damaged = (OSError, ValueError, RuntimeError, KeyError, IndexError, AttributeError,
                 TypeError, OverflowError, EOFError, sqlite3.DatabaseError, pickle.UnpicklingError)
 
-    def __init__(self, root, *, timing=None):
+    def __init__(self, root, *, timing=None, capture=None):
+        from .publication import CheckpointSeals
+
         require_current(root)
         super().__init__(root, timing or CoordinatorTiming())
+        self.capture = capture
+        self.head = capture.parent if capture else None
+        self._validated = capture.validated if capture else {}
+        self.seals = capture.seals if capture else CheckpointSeals(self.timing)
+        self.seals.timing = self.timing
         self.checkpoint_fault = lambda point: None
-        # A rejected head still reserves its number, but cannot be the parent.
-        self.head = None
-        self.closed = False
-        self.owner = threading.current_thread()
-        self.writer = None
-        self.rejected = []
-        self.evidence = None
-        from .publication import CheckpointSeals
-        self.seals = CheckpointSeals(self.timing)
-        self._validated = {}
-        self._writer_digests = {}
-        self._verified_scores = {}
-        self._verified_images = {}
         self._deferred = {}
-        self.pending = None
-        self._failed = False
-        self._frozen_learner = None
-        self._score_export = None
-        self._template_proof = None
-        self._template_census = None
-
-    def check_owner(self):
-        if threading.current_thread() is not self.owner:
-            raise RuntimeError("only the checkpoint owner can publish or close")
-
-    def check_writer(self):
-        self.check_owner()
-        if self.closed or self.writer is None:
-            raise RuntimeError("no checkpoint writer")
-        self.writer.check_writer()
-
-    def cancel(self):
-        self.check_owner()
-        if self.pending is not None:
-            self._failed = True
-            pending, self.pending = self.pending, None
-            pending.future.cancel()
-            # The executor is last on the stack. Join it before dropping the
-            # shared pin or stage, without observing or publishing its result.
-            pending.assets.close()
-
-    def initialized(self):
-        """Establish a durable first-start cut under the publisher lock."""
-        published = self.has_publication()
-        if not published:
-            if self._watermark() is None:
-                self._remember(0)
-            if not self.root.exists():
-                return False
-        else:
-            latest = int(self._records()[0].name[:16])
-            if latest > (self._watermark() or 0):
-                self._remember(latest)
-            self._sweep_restore()
-        try:
-            with checkpoint_pages.pin(self.root, exclusive=True):
-                checkpoint_staging.sweep(self.root)
-                checkpoint_pages.sweep_scratch(self.root, remove=True)
-        except BlockingIOError:
-            pass  # A reader may still be materializing one of these images.
-        except (OSError, ValueError) as error:
-            print(f"Recovery scratch cleanup deferred ({error})", file=sys.stderr)
-        return published
-
-    def _sweep_restore(self):
-        directory = self.root.parent
-        for owner in directory.iterdir():
-            if not re.fullmatch(r"\.restoring-[0-9a-f]{16}\.owner", owner.name):
-                continue
-            receipt = owner.lstat()
-            if owner.is_symlink() or not owner.is_file() or receipt.st_nlink != 1:
-                continue
-            path = owner.with_suffix("")
-            if path.is_symlink():
-                continue
-            # A crash after the atomic install can leave just its receipt.
-            # In that case only the receipt, never current.sqlite, is stale.
-            installed = not path.exists()
-            if installed:
-                path = directory / "current.sqlite"
-            if path.is_symlink() or not path.is_file():
-                continue
-            info = path.stat()
-            expected = f"restore/v1 {info.st_dev} {info.st_ino}\n".encode()
-            if (owner.read_bytes() == expected and info.st_nlink == 1 and file_stamp(info) == file_stamp(path.lstat())
-                    and file_stamp(receipt) == file_stamp(owner.lstat())):
-                if not installed:
-                    path.unlink()
-                if file_stamp(receipt) == file_stamp(owner.lstat()):
-                    owner.unlink()
-                fsync_directory(directory)
-
-    def _install(self, path, *, record=None, field=None, head=None):
-        with self.timing.span("bundle_hash"):
-            key = self.digest(path)
-            if field == "learner" and head and head["learner"] == key:
-                record[field] = key
-                self._pair_learner(record, path.parent, pending=path)
-                return key
-            replica = bool(head and head[field] == key and not head.get(field + "_replica"))
-            if replica:
-                record[field + "_replica"] = True
-            dest = self.root / (key + ".replica" if replica else key)
-            if dest.is_symlink() or dest.exists() and (dest.stat().st_nlink != 1 or self.digest(dest) != key):
-                raise ValueError("conflicting checkpoint object")
-            if not dest.exists():
-                checkpoint_pages.claim(path, dest, key)
-                with self.timing.span("bundle_fsync"), path.open("rb") as stream:
-                    os.fsync(stream.fileno())
-                os.replace(path, dest)
-        return key
+        self._verified_images = {}
+        self._verified_scores = {}
 
     def work_path(self, row):
         return self.root / (row["work"] + (".replica" if row.get("work_replica") else ""))
@@ -265,181 +170,9 @@ class RecoveryPoints(PublicationLog):
         key = row["learner"]
         return self.root / (key + ".replica" if row.get("learner_replica") else key)
 
-    def _pair_learner(self, row, staging, *, pending=None):
-        """Alternate verified files for identical adjacent bundles, including review-only saves."""
-        head = self.head
-        if not head.get("learner_replica"):
-            row["learner_replica"] = True
-        key = row["learner"]
-        source, target = self.learner_path(head), self.learner_path(row)
-        original = file_stamp(source.lstat())
-        if source.is_symlink() or original[-1] != 1 or self.digest(source) != key:
-            raise ValueError("changed recovery learner")
-        if target.is_symlink():
-            raise ValueError("indirect learner replica")
-        damaged = None
-        if target.exists():
-            if target.stat().st_nlink != 1 or source.samefile(target):
-                raise ValueError("indirect learner replica")
-            if self.digest(target) == key:
-                return
-            damaged = checkpoint_pages.owned(target, digest=key)
-            if not damaged:
-                raise ValueError("unowned recovery learner, repair from the stopped backup")
-        # Use an independent write, never a hard link or copy-on-write clone.
-        # Repair a missing or damaged alternate only from verified bytes.
-        if pending is None:
-            pending = staging / "replica"
-            with source.open("rb") as reader, checkpoint_staging.create(pending) as writer:
-                shutil.copyfileobj(reader, writer, 1 << 20)
-                if self.timing.enabled:
-                    self.timing.counters["bundle_written_bytes"] += writer.tell()
-        checkpoint_pages.claim(pending, target, key)
-        with pending.open("rb") as stream:
-            os.fsync(stream.fileno())
-        if (self.digest(pending) != key or observed(source) != original
-                or observed(target) != damaged):
-            raise ValueError("changed learner during replication")
-        # Readers with an existing descriptor keep their inode. No bytes
-        # referenced by a good publication are modified in place.
-        os.replace(pending, target)
-
-    def save(self, db, manifest, bundle, *, summary=None, reuse_learner=False, background=False):
-        self.check_owner()
-        if self.writer is None:
-            # Standalone publishers have no session to own a pending capture.
-            ensure_durable_directory(self.root.parent)
-            with closing(_native.DiscoveryWriter(self.root.parent)) as writer:
-                self.writer = writer
-                try:
-                    return self.save(db, manifest, bundle, summary=summary, reuse_learner=reuse_learner)
-                finally:
-                    self.writer = None
-        self.check_writer()
-        if self.pending or self._failed:
-            raise RuntimeError("unresolved checkpoint")
-        if background and (summary is None or not self.can_defer(db)):
-            raise RuntimeError("ineligible background checkpoint")
-        self._check_inputs(manifest, private=background)
-        if db.in_transaction:
-            raise RuntimeError("cannot checkpoint a partially published slice")
-        ensure_durable_directory(self.root)
-        n = self.next_generation(refresh=True)
-        cut = self._records(), observed(self.receipt), encode(self.head)
-        parent = [self.head["generation"], self.head["work"]] if self.head else None
-        if n > 1 and not parent:
-            raise ValueError("restore the existing checkpoint before saving")
-        record = dict(format=1, generation=n, parent=parent, inputs=manifest)
-        if parent and parent[0] + 1 < n:
-            # Keep all rejected names and reserve their numbers permanently.
-            # The marker records why this writer resumed on a different parent.
-            reasons = dict(self.rejected)
-            if n-1 not in reasons:
-                raise ValueError("changed generation since recovery")
-            if n > parent[0] + 1_000_000:
-                raise ValueError("implausible missing generation range, repair the publication")
-            record["rejected"] = [[g, reasons.get(g, "missing recovery marker")]
-                                  for g in range(parent[0]+1, n)]
-        if summary is not None:
-            record["summary"] = json.loads(json.dumps(summary, allow_nan=False))
-        from .training_snapshot import step_coverage
-
-        with self.timing.span("verify_live_steps"):
-            coverage = step_coverage(db)
-        if coverage is not None:
-            record["step_history"] = coverage
-        elif self.head and "step_history" in self.head:
-            raise ValueError("lost learning step history")
-        version = (summary or {}).get("model_version")
-        observer = bundle.get("bundle", {}).get("random_proposals")
-        report = (summary or {}).get("random_proposals")
-        if observer is not None or report is not None:
-            from .novelty import Novelty
-
-            Novelty.restore(observer, report)
-        model = bundle.get("bundle", {}).get("learner")
-        if model is not None and model["version"] != version:
-            raise ValueError("learner version differs from checkpoint")
-        with ExitStack() as assets, ExitStack() as stack:
-            assets.enter_context(checkpoint_pages.pin(self.root))
-            staging = assets.enter_context(checkpoint_staging.directory(self.root))
-            stack.enter_context(verified_files(timing=self.timing, previous=self._writer_digests))
-            if self.evidence is not None or self.head and "evidence" in self.head:
-                from .evidence_snapshots import pair
-
-                with self.timing.span("evidence_pair"):
-                    copied, reused = pair(db, self.root, self.head, self.evidence, record, staging, timing=self.timing)
-                    if self.timing.enabled:
-                        self.timing.counters["evidence_written_bytes"] += copied
-                        self.timing.counters["evidence_reused_bytes"] += reused
-            with self.timing.span("freeze_ledger"):
-                # The immutable backup must pass the full integrity scan in
-                # _verify_new before its marker can become selectable.
-                token = db.freeze(n, version, defer_integrity=True)
-                stack.callback(db.thaw, token)
-            with self.timing.span("sqlite_backup"):
-                db.backup_to(staging / "work", token)
-            record["work"] = self._install(staging / "work", record=record, field="work", head=self.head)
-            # Old archives with an embedded summary need a one-time rewrite.
-            if reuse_learner and self.head and "summary" in self.head:
-                record["learner"] = self.head["learner"]
-                with self.timing.span("bundle_replica"):
-                    self._pair_learner(record, staging)
-            else:
-                path = staging / "learner"
-                with self.timing.span("serialize_bundle"):
-                    with checkpoint_staging.create(path):
-                        pass
-                    torch.save(bundle, path)
-                if self.timing.enabled:
-                    self.timing.counters["bundle_written_bytes"] += path.stat().st_size
-                record["learner"] = self._install(path, record=record, field="learner", head=self.head)
-            if summary is not None and (model := bundle["bundle"].get("learner")) is not None:
-                with self.timing.span("compact_weights"):
-                    if self.head and self.head["learner"] == record["learner"] and "compact_weights_sha256" in self.head:
-                        record["compact_weights_sha256"] = self.head["compact_weights_sha256"]
-                    else:
-                        record["compact_weights_sha256"] = compact_weights_digest(model)
-            if background:
-                from .pending_checkpoint import PendingCheckpoint
-
-                # Fixed fields only. The verifier recomputes these receipts
-                # from scratch and must produce exactly this private marker.
-                for field in ("transition", "imported"):
-                    if field in self.head:
-                        record[field] = self.head[field]
-                record["verified_metadata"] = metadata_seal(record)
-                marker, raw, name = self._prepare(db, token, staging, record)
-                try:
-                    self.pending = PendingCheckpoint(self, marker, raw, name, cut, assets.pop_all(),
-                                                     captured_digests())
-                except BaseException:
-                    self._failed = True
-                    raise
-                return None
-            self._checking = cut[0]
-            try:
-                dependencies, retire = self._check_pair(record, staging)
-            finally:
-                self._checking = None
-            marker, raw, name = self._prepare(db, token, staging, record)
-            self._commit(marker, raw, name, cut, dependencies)
-        checkpoint_rotation.reclaim(self, record, dependencies, retire)
-        return record
-
-    def can_defer(self, db):
-        if (self.writer is None or not self.head or "ranges" in self.head
-                or self.head["generation"] not in self._validated):
-            return False
-        if "transition" not in self.head and (self.evidence is not None or db.execute(
-                "SELECT 1 FROM sqlite_schema WHERE name IN ('historical_firsts','template_keys','audit_rank_guard')"
-        ).fetchone()):
-            return False
-        return self.evidence is None or self.evidence.report.get("imported") is not None or "imported" in self.head
-
-    def _check_pair(self, record, staging):
+    def check_pair(self, record, staging):
         with self.timing.span("verify_new"):
-            dependencies = self._verify_new(record) or {}
+            dependencies, proof, projection = self._verify_new(record)
         if self.head:
             with self.timing.span("verify_fallback"):
                 previous = self._retained_pair(self.head["generation"], require_learner=True,
@@ -448,74 +181,8 @@ class RecoveryPoints(PublicationLog):
                     raise ValueError("changed fallback checkpoint")
         with self.timing.span("rotate"):
             self.checkpoint_fault("before_rotation")
-            retire = checkpoint_rotation.prepare(self, record, staging)
-        return dependencies, retire
-
-    def _prepare(self, db, token, staging, record):
-        # The original freeze is the sole authority to prepare a marker.
-        # Pending files live below a private directory outside the inventory.
-        if getattr(self, "clock_at_commit", None):
-            record["discovery_clock"] = self.clock_at_commit()
-        marker = staging / "commit"
-        raw = marker_bytes(record)
-        name = db.prepare_marker(token, marker, raw)
-        return (marker, observed(marker)), raw, name
-
-    def _commit(self, prepared, raw, name, cut, dependencies):
-        marker, identity = prepared
-        n = int(name[:16])
-        with self.timing.span("commit_generation"):
-            self.checkpoint_fault("before_marker")
-            fsync_directory(self.root)
-            self.checkpoint_fault("marker_synced")
-            if read_marker(marker) != (raw, identity) or name != marker_name(n, raw):
-                raise ValueError("changed private checkpoint marker")
-            if (self.next_generation(refresh=True) != n
-                    or (self._records(), observed(self.receipt), encode(self.head)) != cut):
-                raise ValueError("changed generation before publication")
-            if not unchanged(dependencies):
-                raise ValueError("changed verified checkpoint before publication")
-            self.check_writer()
-            if observed(marker) != identity:
-                raise ValueError("changed private checkpoint marker")
-            if n == 1:
-                # Consume the first-start proof in the very same rename
-                # that publishes the first commit. A crash just afterwards
-                # cannot leave a zero watermark authorizing a fresh start.
-                os.replace(marker, self.receipt)
-                fsync_directory(self.root.parent)
-                marker = self.receipt
-                first, moved = read_marker(marker)
-                if first != raw or moved[:2] != identity[:2]:
-                    raise ValueError("changed first recovery marker")
-            if os.path.lexists(self.root / name):
-                raise ValueError("changed generation before publication")
-            publish_marker(marker, self.root / name)
-            self._marker_names = None
-            fsync_directory(self.root)
-            self._remember(n)
-            fsync_directory(self.root)
-        # Retain the immutable JSON representation. The live writer
-        # can own tuples or reuse mutable parts of the submitted report.
-        self.timing.committed(n)
-        self.head = json.loads(raw)
-        self._remember_validation(self.head)
-
-    def settle(self, *, wait):
-        self.check_owner()
-        if self._failed:
-            raise RuntimeError("checkpoint verification failed, restart from a verified save")
-        pending = self.pending
-        if pending is None or not wait and not pending.future.done():
-            return None
-        pending.check_owner()
-        try:
-            return pending.finish(self)
-        except BaseException:
-            self._failed = True
-            raise
-        finally:
-            self.pending = None
+            retire, export = checkpoint_rotation.prepare(self, record, staging)
+        return VerifiedPair(dependencies, retire, export, proof, projection)
 
     def _verify_new(self, row):
         """Publication is mandatory verification. Only reclamation may defer."""
@@ -533,10 +200,10 @@ class RecoveryPoints(PublicationLog):
         with checkpoint_pages.readable(self.work_path(row), header=row.get("ranges")) as image:
             if self.digest(image) != row["work"]:
                 raise ValueError("corrupt work segment")
-            if self._frozen_learner is None:
+            if self.capture is None:
                 saved = self._load_learner(row)
             else:
-                stamp, saved = self._frozen_learner
+                stamp, saved = self.capture.learner
                 if files[self.learner_path(row)] != stamp:
                     raise ValueError("changed frozen learner")
             with closing(_native.Store(image, readonly=True, immutable=True)) as db:
@@ -554,14 +221,18 @@ class RecoveryPoints(PublicationLog):
                     raise ValueError("missing checkpoint evidence reference")
                 if self.timing.enabled:
                     self.timing.counters["new_work_image_bytes"] += image.stat().st_size
-                if self._frozen_learner is not None:
+                if self.capture is not None:
                     with self.timing.span("prefetch_work"), self.timing.scan("prefetch"):
                         advised = checkpoint_pages.prefetch(image)
                         if self.timing.enabled:
                             self.timing.counters["checkpoint_prefetch_bytes"] += advised
-                self._verify_image(db, row, saved, self.head, None, report, True)
+                _, proof = self._verify_image(db, row, saved, self.head, None, report, True)
+        projection = None
+        if self.capture is not None:
+            with self.timing.span("verify_projection"):
+                projection = self._training_projection(row["inputs"]["configuration"])
         row["verified_metadata"] = metadata_seal(row)
-        return files
+        return files, proof, projection
 
     def _remember_validation(self, row):
         # In-memory only, scoped to the one exclusive publisher session. A
@@ -751,24 +422,6 @@ class RecoveryPoints(PublicationLog):
             raise ValueError("indirect recovery work")
         return [work] if work.is_file() else list(checkpoint_pages.segments(work))
 
-    def verified_history(self, *, allow_shared=False, deep=False):
-        """Verify all physical dependencies under the caller's read or exclusive pin."""
-        return recovery_inventory.dependencies(self, verify=True, allow_shared=allow_shared, deep=deep)
-
-    def cleanup_report(self, *, apply=False):
-        """Inspect deferred work, or retry only positively owned retirements."""
-        if self.closed and apply:
-            # A retained reader is not a former writer's authority. Obtain
-            # a new stopped-source pin before starting a maintenance session.
-            from .archive_reader import stopped
-            from .migration_io import locked_directory
-            with stopped(self.root.parent), locked_directory(self.root.parent):
-                return RecoveryPoints(self.root.parent, timing=self.timing).cleanup_report(apply=True)
-        if self.writer is not None and apply:
-            self.check_writer()
-
-        return checkpoint_cleanup.run(self, apply=apply)
-
     def _verify_image(self, db, row, saved, parent, projection, report=None, publishing=False):
         from . import evidence_snapshots
         from .publication import Publisher
@@ -796,7 +449,7 @@ class RecoveryPoints(PublicationLog):
             seals = self.seals if publishing and report is not None else None
             expected = row["inputs"]["roots"]
             actual = publisher.verify(seals=seals) if publisher is not None else None
-            if self._frozen_learner is not None and isinstance(expected["evidence"], dict):
+            if self.capture is not None and isinstance(expected["evidence"], dict):
                 # A valid SQL image with different rows is still the wrong cut.
                 # Compare every raw leaf, even if its expansion was cached.
                 if (seals is None or seals.inputs is None or actual is None
@@ -812,11 +465,7 @@ class RecoveryPoints(PublicationLog):
                 raise ValueError("inconsistent recovery configuration")
         with self.timing.span("verify_steps"):
             verify_steps(db, row, parent)
-        if publishing and self._frozen_learner is not None:
-            self._training_proof = proof
-            with self.timing.span("verify_projection"):
-                self._projection = self._training_projection(config)
-        elif saved is not None and "summary" in saved:
+        if saved is not None and "summary" in saved and not (publishing and self.capture is not None):
             with self.timing.span("verify_training"):
                 publisher.verified_templates = self._check_training(db, row, saved, projection, template_proof=proof)
         if proof is not None:
@@ -825,7 +474,7 @@ class RecoveryPoints(PublicationLog):
                 keys, logical = proof[-1]
                 self.timing.counters["verified_template_keys"] += keys
                 self.timing.counters["verified_template_logical_bytes"] += logical
-        return publisher
+        return publisher, proof
 
     def _metadata(self, db, row, require_learner):
         """Use only a digest-matched image whose producer verified all logical roots."""
@@ -917,8 +566,8 @@ class RecoveryPoints(PublicationLog):
                     elif source.execute("SELECT 1 FROM sqlite_schema WHERE name='evidence_session'").fetchone():
                         raise ValueError("missing checkpoint evidence reference")
                     if not certified:
-                        publisher = self._verify_image(source, row, saved, parent, projection,
-                                                       reader.report if reader else None)
+                        publisher, _ = self._verify_image(source, row, saved, parent, projection,
+                                                          reader.report if reader else None)
                     publisher.evidence = reader
                     if observed(image) != image_stamp:
                         raise ValueError("changed work segment during recovery")
@@ -1006,6 +655,366 @@ class RecoveryPoints(PublicationLog):
             if "current_discovery" in summary:
                 summary.update(timed_summary(summary, summary["elapsed_seconds"]))
         return summary
+
+
+class RecoveryPoints(CheckpointVerifier):
+    """Only the coordinator can authorize, commit and retire recovery points."""
+
+    def __init__(self, root, *, timing=None):
+        super().__init__(root, timing=timing)
+        self.closed = False
+        self.owner = threading.current_thread()
+        self.writer = None
+        self.rejected = []
+        self.evidence = None
+        self._writer_digests = {}
+        self.pending = None
+        self._failed = False
+        self._template_proof = None
+        self._template_census = None
+
+    def check_owner(self):
+        if threading.current_thread() is not self.owner:
+            raise RuntimeError("only the checkpoint owner can publish or close")
+
+    def check_writer(self):
+        self.check_owner()
+        if self.closed or self.writer is None:
+            raise RuntimeError("no checkpoint writer")
+        self.writer.check_writer()
+
+    def cancel(self):
+        self.check_owner()
+        if self.pending is not None:
+            self._failed = True
+            pending, self.pending = self.pending, None
+            pending.future.cancel()
+            # The executor is last on the stack. Join it before dropping the
+            # shared pin or stage, without observing or publishing its result.
+            pending.assets.close()
+
+    def initialized(self):
+        """Establish a durable first-start cut under the publisher lock."""
+        published = self.has_publication()
+        if not published:
+            if self._watermark() is None:
+                self._remember(0)
+            if not self.root.exists():
+                return False
+        else:
+            latest = int(self._records()[0].name[:16])
+            if latest > (self._watermark() or 0):
+                self._remember(latest)
+            self._sweep_restore()
+        try:
+            with checkpoint_pages.pin(self.root, exclusive=True):
+                checkpoint_staging.sweep(self.root)
+                checkpoint_pages.sweep_scratch(self.root, remove=True)
+        except BlockingIOError:
+            pass  # A reader may still be materializing one of these images.
+        except (OSError, ValueError) as error:
+            print(f"Recovery scratch cleanup deferred ({error})", file=sys.stderr)
+        return published
+
+    def _sweep_restore(self):
+        directory = self.root.parent
+        for owner in directory.iterdir():
+            if not re.fullmatch(r"\.restoring-[0-9a-f]{16}\.owner", owner.name):
+                continue
+            receipt = owner.lstat()
+            if owner.is_symlink() or not owner.is_file() or receipt.st_nlink != 1:
+                continue
+            path = owner.with_suffix("")
+            if path.is_symlink():
+                continue
+            # A crash after the atomic install can leave just its receipt.
+            # In that case only the receipt, never current.sqlite, is stale.
+            installed = not path.exists()
+            if installed:
+                path = directory / "current.sqlite"
+            if path.is_symlink() or not path.is_file():
+                continue
+            info = path.stat()
+            expected = f"restore/v1 {info.st_dev} {info.st_ino}\n".encode()
+            if (owner.read_bytes() == expected and info.st_nlink == 1 and file_stamp(info) == file_stamp(path.lstat())
+                    and file_stamp(receipt) == file_stamp(owner.lstat())):
+                if not installed:
+                    path.unlink()
+                if file_stamp(receipt) == file_stamp(owner.lstat()):
+                    owner.unlink()
+                fsync_directory(directory)
+
+    def _install(self, path, *, record=None, field=None, head=None):
+        with self.timing.span("bundle_hash"):
+            key = self.digest(path)
+            if field == "learner" and head and head["learner"] == key:
+                record[field] = key
+                self._pair_learner(record, path.parent, pending=path)
+                return key
+            replica = bool(head and head[field] == key and not head.get(field + "_replica"))
+            if replica:
+                record[field + "_replica"] = True
+            dest = self.root / (key + ".replica" if replica else key)
+            if dest.is_symlink() or dest.exists() and (dest.stat().st_nlink != 1 or self.digest(dest) != key):
+                raise ValueError("conflicting checkpoint object")
+            if not dest.exists():
+                checkpoint_pages.claim(path, dest, key)
+                with self.timing.span("bundle_fsync"), path.open("rb") as stream:
+                    os.fsync(stream.fileno())
+                os.replace(path, dest)
+        return key
+
+    def _pair_learner(self, row, staging, *, pending=None):
+        """Alternate verified files for identical adjacent bundles, including review-only saves."""
+        head = self.head
+        if not head.get("learner_replica"):
+            row["learner_replica"] = True
+        key = row["learner"]
+        source, target = self.learner_path(head), self.learner_path(row)
+        original = file_stamp(source.lstat())
+        if source.is_symlink() or original[-1] != 1 or self.digest(source) != key:
+            raise ValueError("changed recovery learner")
+        if target.is_symlink():
+            raise ValueError("indirect learner replica")
+        damaged = None
+        if target.exists():
+            if target.stat().st_nlink != 1 or source.samefile(target):
+                raise ValueError("indirect learner replica")
+            if self.digest(target) == key:
+                return
+            damaged = checkpoint_pages.owned(target, digest=key)
+            if not damaged:
+                raise ValueError("unowned recovery learner, repair from the stopped backup")
+        # Use an independent write, never a hard link or copy-on-write clone.
+        # Repair a missing or damaged alternate only from verified bytes.
+        if pending is None:
+            pending = staging / "replica"
+            with source.open("rb") as reader, checkpoint_staging.create(pending) as writer:
+                shutil.copyfileobj(reader, writer, 1 << 20)
+                if self.timing.enabled:
+                    self.timing.counters["bundle_written_bytes"] += writer.tell()
+        checkpoint_pages.claim(pending, target, key)
+        with pending.open("rb") as stream:
+            os.fsync(stream.fileno())
+        if (self.digest(pending) != key or observed(source) != original
+                or observed(target) != damaged):
+            raise ValueError("changed learner during replication")
+        # Readers with an existing descriptor keep their inode. No bytes
+        # referenced by a good publication are modified in place.
+        os.replace(pending, target)
+
+    def save(self, db, manifest, bundle, *, summary=None, reuse_learner=False, background=False):
+        self.check_owner()
+        if self.writer is None:
+            # Standalone publishers have no session to own a pending capture.
+            ensure_durable_directory(self.root.parent)
+            with closing(_native.DiscoveryWriter(self.root.parent)) as writer:
+                self.writer = writer
+                try:
+                    return self.save(db, manifest, bundle, summary=summary, reuse_learner=reuse_learner)
+                finally:
+                    self.writer = None
+        self.check_writer()
+        if self.pending or self._failed:
+            raise RuntimeError("unresolved checkpoint")
+        if background and (summary is None or not self.can_defer(db)):
+            raise RuntimeError("ineligible background checkpoint")
+        self._check_inputs(manifest, private=background)
+        if db.in_transaction:
+            raise RuntimeError("cannot checkpoint a partially published slice")
+        ensure_durable_directory(self.root)
+        n = self.next_generation(refresh=True)
+        cut = self._records(), observed(self.receipt), encode(self.head)
+        parent = [self.head["generation"], self.head["work"]] if self.head else None
+        if n > 1 and not parent:
+            raise ValueError("restore the existing checkpoint before saving")
+        record = dict(format=1, generation=n, parent=parent, inputs=manifest)
+        if parent and parent[0] + 1 < n:
+            # Keep all rejected names and reserve their numbers permanently.
+            # The marker records why this writer resumed on a different parent.
+            reasons = dict(self.rejected)
+            if n-1 not in reasons:
+                raise ValueError("changed generation since recovery")
+            if n > parent[0] + 1_000_000:
+                raise ValueError("implausible missing generation range, repair the publication")
+            record["rejected"] = [[g, reasons.get(g, "missing recovery marker")]
+                                  for g in range(parent[0]+1, n)]
+        if summary is not None:
+            record["summary"] = json.loads(json.dumps(summary, allow_nan=False))
+        from .training_snapshot import step_coverage
+
+        with self.timing.span("verify_live_steps"):
+            coverage = step_coverage(db)
+        if coverage is not None:
+            record["step_history"] = coverage
+        elif self.head and "step_history" in self.head:
+            raise ValueError("lost learning step history")
+        version = (summary or {}).get("model_version")
+        observer = bundle.get("bundle", {}).get("random_proposals")
+        report = (summary or {}).get("random_proposals")
+        if observer is not None or report is not None:
+            from .novelty import Novelty
+
+            Novelty.restore(observer, report)
+        model = bundle.get("bundle", {}).get("learner")
+        if model is not None and model["version"] != version:
+            raise ValueError("learner version differs from checkpoint")
+        with ExitStack() as assets, ExitStack() as stack:
+            assets.enter_context(checkpoint_pages.pin(self.root))
+            staging = assets.enter_context(checkpoint_staging.directory(self.root))
+            stack.enter_context(verified_files(timing=self.timing, previous=self._writer_digests))
+            if self.evidence is not None or self.head and "evidence" in self.head:
+                from .evidence_snapshots import pair
+
+                with self.timing.span("evidence_pair"):
+                    copied, reused = pair(db, self.root, self.head, self.evidence, record, staging, timing=self.timing)
+                    if self.timing.enabled:
+                        self.timing.counters["evidence_written_bytes"] += copied
+                        self.timing.counters["evidence_reused_bytes"] += reused
+            with self.timing.span("freeze_ledger"):
+                # The immutable backup must pass the full integrity scan in
+                # _verify_new before its marker can become selectable.
+                token = db.freeze(n, version, defer_integrity=True)
+                stack.callback(db.thaw, token)
+            with self.timing.span("sqlite_backup"):
+                db.backup_to(staging / "work", token)
+            record["work"] = self._install(staging / "work", record=record, field="work", head=self.head)
+            # Old archives with an embedded summary need a one-time rewrite.
+            if reuse_learner and self.head and "summary" in self.head:
+                record["learner"] = self.head["learner"]
+                with self.timing.span("bundle_replica"):
+                    self._pair_learner(record, staging)
+            else:
+                path = staging / "learner"
+                with self.timing.span("serialize_bundle"):
+                    with checkpoint_staging.create(path):
+                        pass
+                    torch.save(bundle, path)
+                if self.timing.enabled:
+                    self.timing.counters["bundle_written_bytes"] += path.stat().st_size
+                record["learner"] = self._install(path, record=record, field="learner", head=self.head)
+            if summary is not None and (model := bundle["bundle"].get("learner")) is not None:
+                with self.timing.span("compact_weights"):
+                    if self.head and self.head["learner"] == record["learner"] and "compact_weights_sha256" in self.head:
+                        record["compact_weights_sha256"] = self.head["compact_weights_sha256"]
+                    else:
+                        record["compact_weights_sha256"] = compact_weights_digest(model)
+            if background:
+                from .pending_checkpoint import PendingCheckpoint
+
+                # Fixed fields only. The verifier recomputes these receipts
+                # from scratch and must produce exactly this private marker.
+                for field in ("transition", "imported"):
+                    if field in self.head:
+                        record[field] = self.head[field]
+                record["verified_metadata"] = metadata_seal(record)
+                marker, raw, name = self._prepare(db, token, staging, record)
+                try:
+                    self.pending = PendingCheckpoint(self, marker, raw, name, cut, assets.pop_all(),
+                                                     captured_digests())
+                except BaseException:
+                    self._failed = True
+                    raise
+                return None
+            self._checking = cut[0]
+            try:
+                checked = self.check_pair(record, staging)
+            finally:
+                self._checking = None
+            marker, raw, name = self._prepare(db, token, staging, record)
+            self._commit(marker, raw, name, cut, checked.dependencies)
+        checkpoint_rotation.reclaim(self, record, checked.dependencies, checked.retire)
+        return record
+
+    def can_defer(self, db):
+        if (self.writer is None or not self.head or "ranges" in self.head
+                or self.head["generation"] not in self._validated):
+            return False
+        if "transition" not in self.head and (self.evidence is not None or db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE name IN ('historical_firsts','template_keys','audit_rank_guard')"
+        ).fetchone()):
+            return False
+        return self.evidence is None or self.evidence.report.get("imported") is not None or "imported" in self.head
+
+    def _prepare(self, db, token, staging, record):
+        # The original freeze is the sole authority to prepare a marker.
+        # Pending files live below a private directory outside the inventory.
+        if getattr(self, "clock_at_commit", None):
+            record["discovery_clock"] = self.clock_at_commit()
+        marker = staging / "commit"
+        raw = marker_bytes(record)
+        name = db.prepare_marker(token, marker, raw)
+        return (marker, observed(marker)), raw, name
+
+    def _commit(self, prepared, raw, name, cut, dependencies):
+        marker, identity = prepared
+        n = int(name[:16])
+        with self.timing.span("commit_generation"):
+            self.checkpoint_fault("before_marker")
+            fsync_directory(self.root)
+            self.checkpoint_fault("marker_synced")
+            if read_marker(marker) != (raw, identity) or name != marker_name(n, raw):
+                raise ValueError("changed private checkpoint marker")
+            if (self.next_generation(refresh=True) != n
+                    or (self._records(), observed(self.receipt), encode(self.head)) != cut):
+                raise ValueError("changed generation before publication")
+            if not unchanged(dependencies):
+                raise ValueError("changed verified checkpoint before publication")
+            self.check_writer()
+            if observed(marker) != identity:
+                raise ValueError("changed private checkpoint marker")
+            if n == 1:
+                # Consume the first-start proof in the very same rename
+                # that publishes the first commit. A crash just afterwards
+                # cannot leave a zero watermark authorizing a fresh start.
+                os.replace(marker, self.receipt)
+                fsync_directory(self.root.parent)
+                marker = self.receipt
+                first, moved = read_marker(marker)
+                if first != raw or moved[:2] != identity[:2]:
+                    raise ValueError("changed first recovery marker")
+            if os.path.lexists(self.root / name):
+                raise ValueError("changed generation before publication")
+            publish_marker(marker, self.root / name)
+            self._marker_names = None
+            fsync_directory(self.root)
+            self._remember(n)
+            fsync_directory(self.root)
+        # Retain the immutable JSON representation. The live writer
+        # can own tuples or reuse mutable parts of the submitted report.
+        self.timing.committed(n)
+        self.head = json.loads(raw)
+        self._remember_validation(self.head)
+
+    def settle(self, *, wait):
+        self.check_owner()
+        if self._failed:
+            raise RuntimeError("checkpoint verification failed, restart from a verified save")
+        pending = self.pending
+        if pending is None or not wait and not pending.future.done():
+            return None
+        pending.check_owner()
+        try:
+            return pending.finish(self)
+        except BaseException:
+            self._failed = True
+            raise
+        finally:
+            self.pending = None
+
+    def cleanup_report(self, *, apply=False):
+        """Inspect deferred work, or retry only positively owned retirements."""
+        if self.closed and apply:
+            # A retained reader is not a former writer's authority. Obtain
+            # a new stopped-source pin before starting a maintenance session.
+            from .archive_reader import stopped
+            from .migration_io import locked_directory
+            with stopped(self.root.parent), locked_directory(self.root.parent):
+                return RecoveryPoints(self.root.parent, timing=self.timing).cleanup_report(apply=True)
+        if self.writer is not None and apply:
+            self.check_writer()
+
+        return checkpoint_cleanup.run(self, apply=apply)
 
     def restore(self, db, expected, *, projection=None, generation=None):
         from .publication import CheckpointSeals

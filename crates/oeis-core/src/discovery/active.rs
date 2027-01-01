@@ -35,14 +35,21 @@ const VERDICTS: &str = "(SELECT v.rowid AS rowid,v.id,v.evaluation,v.entry,v.pro
 pub(crate) type Tables = (&'static str, &'static str, &'static str);
 
 pub(super) fn enabled(db: &Connection) -> Result<bool> {
-    if !db.table_exists(Some("main"), "active_publication")? {
+    let (marker, keys): (bool, bool) = db
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='active_publication'),
+                    EXISTS(SELECT 1 FROM main.sqlite_schema WHERE type='table' AND name='proposal_keys')",
+        )?
+        .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    if !marker && !keys {
         return Ok(false);
     }
-    let version: i64 = db
-        .prepare_cached("SELECT version FROM main.active_publication WHERE singleton=1")?
-        .query_row([], |r| r.get(0))?;
-    if !matches!(version, 1 | 2)
-        || (version == 2) != db.table_exists(Some("main"), "proposal_keys")?
+    if !marker
+        || !keys
+        || db
+            .prepare_cached("SELECT version FROM main.active_publication WHERE singleton=1")?
+            .query_row([], |r| r.get::<_, i64>(0))?
+            != 2
     {
         return Err(invalid());
     }

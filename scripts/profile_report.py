@@ -1349,35 +1349,20 @@ def storage_categories_path():
 def _categories():
     from runpy import run_path
 
-    return run_path(str(storage_categories_path()))["storage_category"]
+    return run_path(str(storage_categories_path()))
 
 
 def storage_category(role, parts):
-    return _categories()(role, parts)
+    return _categories()["storage_category"](role, parts)
 
 
-def table_pages(db):
-    """Count indexes with their owning table. Return unknown totals without dbstat."""
-    if not db.execute("SELECT 1 FROM pragma_module_list WHERE name='dbstat'").fetchone():
-        return None, None
-    pages, indexes = Counter(), {}
-    for name, table, kind, size in db.execute("""
-            SELECT d.name, coalesce(s.tbl_name, d.name), s.type, sum(d.pgsize)
-            FROM dbstat d LEFT JOIN sqlite_schema s ON s.name = d.name
-            GROUP BY d.name"""):
-        pages[table] += size
-        if kind == "index":
-            indexes[name] = size
-    return pages, indexes
-
-
-def storage_cut(roots, work=None, *, seen=None, pins=()):
+def storage_cut(roots, work=None, *, pins=None):
     """Full stopped cut. First declared owner wins across overlapping roots."""
-    seen, volumes = set() if seen is None else seen, {}
+    seen, volumes = set(), {}
     aliases = links = vanished = allocated = logical = 0
-    # A pin is a constraint on release, never an additional allocation.
+    # Distinguish an empty verified set from an unavailable inventory.
     pinned = set()
-    for path in pins:
+    for path in pins or ():
         path = Path(path)
         if path.is_symlink() or not path.is_file():
             raise ValueError("missing or indirect pinned file")
@@ -1395,54 +1380,46 @@ def storage_cut(roots, work=None, *, seen=None, pins=()):
         root = Path(root)
         if root.is_symlink() or not root.is_dir():
             raise ValueError(f"missing or indirect {role} directory")
-        for base, dirs, files in os.walk(root, onerror=fail):
-            for subdir in dirs.copy():
-                if (Path(base) / subdir).is_symlink():
-                    dirs.remove(subdir)
-                    links += 1
-            for name in sorted(files):
-                path = Path(base) / name
+        for path, info in _categories()["inventory_entries"](root, fail):
+            if info is None:
+                links += 1
+                continue
+            identity = info.st_dev, info.st_ino
+            if identity in seen:
+                aliases += 1
+                continue
+            seen.add(identity)
+            device = str(info.st_dev)
+            if device not in volumes:
                 try:
-                    info = path.lstat()
+                    fs = os.statvfs(path.parent)
                 except FileNotFoundError:
                     vanished += 1
                     continue
-                if not stat.S_ISREG(info.st_mode):
-                    links += int(stat.S_ISLNK(info.st_mode))
-                    continue
-                identity = info.st_dev, info.st_ino
-                if identity in seen:
-                    aliases += 1
-                    continue
-                seen.add(identity)
-                device = str(info.st_dev)
-                if device not in volumes:
-                    try:
-                        fs = os.statvfs(base)
-                    except FileNotFoundError:
-                        vanished += 1
-                        continue
-                    volumes[device] = dict(categories={}, free=fs.f_bavail * fs.f_frsize, pinned=0,
-                                           logical=0, allocated=0, files=0)
-                volume = volumes[device]
-                category = storage_category(role, path.relative_to(root).parts)
-                group = volume["categories"].setdefault(category, dict(logical=0, allocated=0, files=0))
-                for row in (group, volume):
-                    row["files"] += 1
-                    row["allocated"] += info.st_blocks * 512
-                    row["logical"] += info.st_size
-                if identity in pinned:
-                    pinned.remove(identity)
-                    volume["pinned"] += info.st_blocks * 512
-                    group["pinned"] = group.get("pinned", 0) + info.st_blocks * 512
-                allocated += info.st_blocks * 512
-                logical += info.st_size
+                volumes[device] = dict(categories={}, free=fs.f_bavail * fs.f_frsize, pinned=None if pins is None else 0,
+                                       logical=0, allocated=0, files=0)
+            volume = volumes[device]
+            category = storage_category(role, path.relative_to(root).parts)
+            group = volume["categories"].setdefault(category, dict(logical=0, allocated=0, files=0))
+            for row in (group, volume):
+                row["files"] += 1
+                row["allocated"] += info.st_blocks * 512
+                row["logical"] += info.st_size
+            if identity in pinned:
+                pinned.remove(identity)
+                volume["pinned"] += info.st_blocks * 512
+                group["pinned"] = group.get("pinned", 0) + info.st_blocks * 512
+            allocated += info.st_blocks * 512
+            logical += info.st_size
     if pinned:
         raise ValueError("pin outside the measured inventory")
+    limitations = ["directory metadata", "extent sharing", "open unlinked files", "filesystem compression"]
+    if pins is None:
+        limitations.append("recovery pins unavailable")
     return dict(allocated=allocated, logical=logical, volumes=volumes, aliases=aliases,
                 symlinks=links, vanished=vanished, work=work or {},
                 per_unit={k: allocated/n if n and n > 0 else None for k, n in (work or {}).items()},
-                limitations=["directory metadata", "extent sharing", "open unlinked files", "filesystem compression"])
+                limitations=limitations)
 
 
 def storage_interval(before, after, peaks):
@@ -1472,7 +1449,8 @@ def storage_interval(before, after, peaks):
             values = Counter({k: v["allocated"] for k, v in cut["categories"].items()})
             if (any(type(n) is not int or n < 0 for n in values.values())
                     or values.total() != cut["allocated"]
-                    or sum(v.get("pinned", 0) for v in cut["categories"].values()) != cut.get("pinned", 0)
+                    or (sum(v.get("pinned", 0) for v in cut["categories"].values())
+                        != (0 if cut.get("pinned") is None else cut["pinned"]))
                     or any(not 0 <= v.get("pinned", 0) <= v["allocated"] for v in cut["categories"].values())):
                 raise ValueError("inconsistent allocation or pin inventory")
             return values

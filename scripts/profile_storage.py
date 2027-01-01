@@ -188,7 +188,7 @@ def stopped_databases(directory):
 
     def pins():
         result = {}
-        names = ("current.sqlite", "requests.sqlite", "cache.sqlite")
+        names = ("current.sqlite", "requests.sqlite", "cache.sqlite", "executions.sqlite")
         for name in names:
             path = directory / name
             try:
@@ -240,7 +240,13 @@ def database_cut(path, *, limit=256, fallback=False):
                     raise
         owners = dict(db.execute("SELECT name,tbl_name FROM sqlite_schema WHERE type='index'"))
         residual = None if pages is None else out["page_count"] * out["page_size"] - sum(pages.values())
-        out.update(pages=pages, tables={}, index_owners=owners, unassigned=residual, sqlite=sqlite3.sqlite_version,
+        by_table = None
+        if pages is not None:
+            by_table = Counter()
+            for name, size in pages.items():
+                by_table[owners.get(name, name)] += size
+        out.update(pages=pages, table_bytes=by_table, tables={}, index_owners=owners,
+                   unassigned=residual, sqlite=sqlite3.sqlite_version,
                    compile_options=[row[0] for row in db.execute("PRAGMA compile_options")])
         for name, in db.execute("SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'"):
             result, rows = _sample_table(db, name, limit)

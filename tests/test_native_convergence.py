@@ -97,7 +97,6 @@ def _publication(db, snapshot, compacted):
         with compact.publication_transaction(db):
             _native.create_evidence_store(db)
             db.execute("CREATE TABLE selection_history(proposal TEXT PRIMARY KEY,history TEXT)")
-            compact.enable_active(db)
             _native.install_occurrences(db)
     db.execute("CREATE TABLE revoked_proposals(proposal TEXT PRIMARY KEY,witness TEXT)")
     return owner
@@ -372,3 +371,27 @@ def test_cold_discovery_counts_seek_membership_without_a_full_spool():
         assert reporter.report() == initial
         db.execute("INSERT INTO membership_events VALUES(1,'withdrawal',1)")
         assert reporter.report()["withdrawal"] == 1
+
+
+def test_publication_validates_selected_layout_once_per_delivery(catalog, tmp_path):
+    from fixtures.publication import evaluated
+    from oeis_learn import publication
+
+    snapshot, evaluate = evaluated(catalog, tmp_path)
+    with closing(_native.Store(":memory:")) as db:
+        owner = _publication(db, snapshot, True)
+        batch = publication.prepare(*evaluate())
+        for _ in range(2):
+            db.trace(True)
+            owner.publish(batch)
+            checks = [sql for sql in db.trace(False) if "version FROM" in sql and "active_publication" in sql]
+            assert len(checks) == 1
+        before = owner.verify()
+        for change in ("UPDATE active_publication SET version=1", "DROP TABLE active_publication"):
+            db.execute("SAVEPOINT layout")
+            db.execute(change)
+            with pytest.raises((ValueError, sqlite3.DatabaseError)):
+                owner.publish(batch)
+            db.execute("ROLLBACK TO layout")
+            db.execute("RELEASE layout")
+            assert owner.verify() == before

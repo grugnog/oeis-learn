@@ -5,7 +5,7 @@ import json
 import pytest
 
 from fixtures.storage_oracle import inventory
-from oeis_learn import evidence_parquet, migration, migration_evidence
+from oeis_learn import cli, evidence_parquet, migration, migration_evidence
 from oeis_learn.migration_io import Progress
 
 
@@ -73,7 +73,7 @@ def test_parquet_never_overwrites_foreign_shard(tmp_path, catalog):
 
 
 @pytest.mark.parametrize("point", ["after_seal", "scratch_unlinked", "scratch_parent_sync"])
-def test_cleanup_retains_seal_and_restarts(stopped_publication, tmp_path, point):
+def test_cleanup_retains_seal_and_restarts(stopped_publication, tmp_path, point, capsys):
     old = stopped_publication
     before = inventory(old.state)
     stage = tmp_path/"stage"
@@ -82,12 +82,33 @@ def test_cleanup_retains_seal_and_restarts(stopped_publication, tmp_path, point)
         migration.migrate(*args, stage=stage, fault=stop(point))
     report = json.loads((stage/"preview.json").read_bytes())
     frozen = inventory(stage)
-    result = migration_evidence.cleanup(stage, report)
-    assert result["state"] in {"absent", "retired"} and result["bytes"] == 0
-    assert not (tmp_path/".stage.preparing").exists()
-    assert migration_evidence.cleanup(stage, report)["state"] == "absent"
-    assert inventory(stage) == frozen and inventory(old.state) == before
-    assert migration.migrate(*args, report["digest"], stage=stage, inspect_only=True) == report
+    cmd = ["migrate", "--state", str(old.state), "--catalog", str(old.catalog),
+           "--destination", str(args[2]), "--stage", str(stage), "--no-progress"]
+    capsys.readouterr()
+    for _ in range(2):
+        assert cli.main(cmd + ["--preview", "--resume"]) == 0
+        assert json.loads(capsys.readouterr().out) == report
+        assert not (tmp_path/".stage.preparing").exists()
+        assert not args[2].exists()
+        assert inventory(stage) == frozen and inventory(old.state) == before
+    if point == "after_seal":
+        assert cli.main(cmd + ["--apply", report["digest"]]) == 0
+        assert (args[2]/"installation.json").is_file()
+        assert inventory(old.state) == before
+
+
+def test_sealed_resume_rejects_changed_inputs_before_retirement(stopped_publication, tmp_path):
+    old = stopped_publication
+    stage, scratch = tmp_path/"stage", tmp_path/".stage.preparing"
+    with pytest.raises(InterruptedError):
+        migration.migrate(old.state, old.catalog, tmp_path/"new", stage=stage, fault=stop("after_seal"))
+    before = inventory(scratch)
+    with pytest.raises(ValueError, match="destination"):
+        migration.migrate(old.state, old.catalog, tmp_path/"other", stage=stage, resume=True)
+    (stage/"work.sqlite").write_bytes(b"damaged")
+    with pytest.raises(ValueError, match="stage"):
+        migration.migrate(old.state, old.catalog, tmp_path/"new", stage=stage, resume=True)
+    assert inventory(scratch) == before and not (tmp_path/"new").exists()
 
 
 @pytest.mark.parametrize("name", ["work.sqlite", "ready", ".segment.tmp", "owner"])
@@ -139,8 +160,10 @@ def test_cleanup_reports_volume_failure_and_retries(stopped_publication, tmp_pat
 
     result = migration_evidence.cleanup(stage, report, fault=full)
     assert result["state"] == "deferred" and result["bytes"] > 0
-    assert "free space" in result["detail"] and "retry prepare" in result["detail"]
-    assert migration_evidence.cleanup(stage, report)["state"] == "retired"
+    assert "free space" in result["detail"] and "--resume" in result["detail"]
+    with pytest.raises(ValueError, match="free space.*--resume"):
+        migration.migrate(old.state, old.catalog, tmp_path/"new", stage=stage, resume=True, fault=full)
+    assert migration.migrate(old.state, old.catalog, tmp_path/"new", stage=stage, resume=True) == report
     assert inventory(stage) == frozen
 
 

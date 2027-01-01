@@ -140,7 +140,7 @@ def _dispatch(argv):
     migrate.add_argument("--stage", metavar="PATH",
                          help="seal a reusable preview in a fresh directory, or reuse it with --apply")
     migrate.add_argument("--resume", action="store_true",
-                         help="verify and continue a partial compact preview")
+                         help="continue a partial preview or verify a sealed one and finish scratch cleanup")
     migrate.add_argument("--workers", type=positive_integer, metavar="N",
                          help="proof workers for staged preparation (default one)")
     migrate.add_argument("--progress", action=argparse.BooleanOptionalAction, default=True,
@@ -193,7 +193,7 @@ def _dispatch(argv):
     args = parser.parse_args(argv)
     if args.command == "history":
         import json
-        from .migration import history
+        from .migration_source import history
         print(json.dumps(history(args.state), sort_keys=True))
         return 0
     if args.command in ("cleanup", "repack"):

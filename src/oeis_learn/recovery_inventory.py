@@ -6,11 +6,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import stat
 
 from .checkpoint_files import file_stamp, observed, unchanged, verified_files
 from .checkpoint_markers import metadata_seal
-from .storage_categories import storage_category
+from .storage_categories import inventory_entries, storage_category
 
 
 class Purpose(Enum):
@@ -273,28 +272,21 @@ def census(root, keep, candidates, *, verified):
 
     seen, categories = {}, Counter()
     aliases = links = 0
-    for base, dirs, files in os.walk(root, onerror=fail):
-        for subdir in dirs.copy():
-            if (Path(base) / subdir).is_symlink():
-                dirs.remove(subdir)
-                links += 1
-        for name in sorted(files):
-            path = Path(base) / name
-            info = path.lstat()
-            if not stat.S_ISREG(info.st_mode):
-                links += int(stat.S_ISLNK(info.st_mode))
+    for path, info in inventory_entries(root, fail):
+        if info is None:
+            links += 1
+            continue
+        key = info.st_dev, info.st_ino
+        group = role(path, info)
+        if key in seen:
+            aliases += 1
+            # A pinned alias dominates a descriptive classification.
+            if group != "pinned":
                 continue
-            key = info.st_dev, info.st_ino
-            group = role(path, info)
-            if key in seen:
-                aliases += 1
-                # A pinned alias dominates a descriptive classification.
-                if group != "pinned":
-                    continue
-            else:
-                category = storage_category("state", path.relative_to(root).parts)
-                categories[category] += info.st_blocks * 512
-            seen[key] = group, info.st_size, info.st_blocks * 512
+        else:
+            category = storage_category("state", path.relative_to(root).parts)
+            categories[category] += info.st_blocks * 512
+        seen[key] = group, info.st_size, info.st_blocks * 512
     totals = Counter()
     devices = {}
     for (device, _), (group, logical, allocated) in seen.items():

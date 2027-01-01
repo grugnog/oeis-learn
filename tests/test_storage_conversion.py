@@ -9,7 +9,8 @@ from fixtures.admission import proposal
 from fixtures.drivers import drain_run
 from fixtures.publication import BRANCH
 from fixtures.storage_oracle import capture, compare, inventory
-from oeis_learn import migration
+from oeis_learn import migration_install
+from oeis_learn import historical_audit, migration
 from oeis_learn import migration_source
 from oeis_learn.run import Run
 
@@ -23,7 +24,7 @@ def test_resume_sealed_import_is_idempotent(stopped_publication, tmp_path):
     assert report["historical"]["classification"] == {"reusable": 5}
     sealed = inventory(stage)
     with patch.object(migration, "_prepare", side_effect=AssertionError("rebuilt approved stage")):
-        with patch.object(migration, "_verify", side_effect=InterruptedError):
+        with patch.object(migration_install, "_verify", side_effect=InterruptedError):
             with pytest.raises(InterruptedError):
                 migration.migrate(*args, report["digest"], stage=stage)
         assert not args[-1].exists()
@@ -252,7 +253,7 @@ def test_shared_live_origins_survive_two_compact_activations(catalog, tmp_path, 
                     # At most the recipient and its original comparison owner.
                     reader = source.evidence
                     with patch.object(reader, "_block", wraps=reader._block) as reads:
-                        migration.audit_data(source.db, raw, identity=key[0], reader=reader)
+                        historical_audit.read(source.db, raw, identity=key[0], reader=reader)
                     assert 1 <= reads.call_count <= 2
                     assert all(len(call.kwargs["slots"]) == 1 for call in reads.call_args_list)
             if n == 2:

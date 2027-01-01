@@ -8,10 +8,14 @@ from contextlib import closing
 
 import pytest
 
+from fixtures.receipts import comparisons
+from fixtures.review import add_audit
 from fixtures.drivers import advance_check, drain_checks, open_groups
 from fixtures.receipts import affected_records
 from oeis_learn import _native
 from oeis_learn.rewrite_failures import export_failures, replay_failures
+
+pytestmark = pytest.mark.usefixtures("review_occurrences")
 
 
 # A015936, G52 audit 6ab8d8 with its original v4 policy.
@@ -196,9 +200,7 @@ def historical_candidate(session, entry, binding, history):
     from fixtures.publication import create_history
 
     create_history(session.db)
-    data = json.dumps(dict(binding=binding, history=history))
-    session.db.execute("INSERT INTO historical_audits VALUES('h',1,?,1,'pending','cap',0,10001,?,NULL)",
-                       (entry, data))
+    add_audit(session.db, "h", entry, dict(binding=binding, history=history))
 
 
 def test_universal_review_keeps_earlier_recipients_across_restart(catalog, tmp_path):
@@ -292,7 +294,7 @@ def test_rejected_review_restarts_universally_under_the_original_binding(catalog
             assert session.publisher.verdict(identity)["binding"] == history["original"]
             # Restrict the qualification only after comparing all applicable
             # survivors. Fallback carries both the veto and the agreement.
-            pair, other = session.publisher.comparisons(identity)
+            pair, other = comparisons(session.publisher, identity)
             assert other["entry"] == sibling and other["evidence"]["disposition"] == "agreement"
             assert pair["entry"] == entry
             assert pair["evidence"]["disposition"] == "rejected"

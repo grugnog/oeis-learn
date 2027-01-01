@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from fixtures.receipts import comparisons
 from fixtures.admission import proposal
 from fixtures.drivers import drain_checks
 from fixtures.publication import LONG, evaluated
@@ -41,7 +42,7 @@ def test_comparison_budget_stops_at_exact_owner_and_resumes_committed_prefix(cat
             decisions.append(row)
         decisions.sort(key=lambda d: (d["entry"], d["key"]))
         verdict, = old.db.execute("SELECT id FROM recipient_verdicts ORDER BY rowid LIMIT 1").fetchone()
-        assert old.publisher.comparisons(verdict) == decisions
+        assert comparisons(old.publisher, verdict) == decisions
 
         def build(resume):
             progress = Progress()
@@ -79,7 +80,7 @@ def test_comparison_budget_stops_at_exact_owner_and_resumes_committed_prefix(cat
             assert exc.value.ordinal == 2
             assert reads and sum(n for _, n in reads) <= limit
             assert all(b <= a - n for (a, n), (b, _) in zip(reads, reads[1:]))
-            assert old.publisher.comparisons(verdict) == decisions
+            assert comparisons(old.publisher, verdict) == decisions
         previous = db.execute("SELECT chain FROM evidence_blocks WHERE id=1").fetchone()
         assert previous and db.execute("SELECT count(*) FROM evidence_blocks").fetchone() == (1,)
         assert build(True)["events"] == 6

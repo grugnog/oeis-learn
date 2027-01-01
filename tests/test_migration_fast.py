@@ -10,7 +10,8 @@ from types import SimpleNamespace
 import pytest
 
 from oeis_learn import (
-    _native, evidence, migration, migration_checks, migration_io, migration_source, migration_stage, qualification, review,
+    _native, evidence, migration, migration_checks, migration_install, migration_io, migration_source,
+    migration_stage, qualification, review,
 )
 from oeis_learn.cli import main
 from oeis_learn.evaluation import CurrentArchive
@@ -167,7 +168,7 @@ def test_approved_stage_retry_never_rebuilds(stopped_publication, tmp_path, monk
     def interrupt(*args):
         raise InterruptedError("before rename")
     with monkeypatch.context() as ctx:
-        ctx.setattr(migration, "_verify", interrupt)
+        ctx.setattr(migration_install, "_verify", interrupt)
         with pytest.raises(InterruptedError):
             migration.migrate(*args, approved, stage=stage)
     assert not dest.exists() and (tmp_path / ".new.migrating").is_dir()
@@ -179,7 +180,7 @@ def test_approved_stage_retry_never_rebuilds(stopped_publication, tmp_path, monk
     assert _files(old.state) == before and _files(stage) == manifest
     with CurrentArchive(old.catalog, dest) as target:
         assert target.publisher.verify() == report["expected"]["roots"]
-        assert migration._continuation(target.saved["bundle"]) == report["expected"]["continuation"]
+        assert migration_stage.continuation(target.saved["bundle"]) == report["expected"]["continuation"]
         for verdict, in target.db.execute("SELECT verdict FROM current_support"):
             assert qualification.read_extension(target.db, verdict) == {"index": "32", "value": "32"}
 

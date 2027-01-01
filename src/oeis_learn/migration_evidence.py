@@ -14,34 +14,9 @@ from .checkpoint_files import fsync_directory, verified_files
 from .evidence_parquet import Groups, stamp
 from .evidence_scratch import Files, private_journal, publish
 from .evaluation import count_evaluations
-from .migration_io import Progress, locked_directory
+from .historical_audit import projection, selection
+from .migration_io import locked_directory
 from .tested import encode
-
-
-def _selection(history, ordinal, binding=None):
-    # These fields are the SQL predicates for review and rewrite quarantine.
-    if history is None:
-        return None
-    original = history.get("original")
-    saved = dict(evidence_ordinal=ordinal, version=history.get("version"), trace=history.get("trace"),
-                 original=True if original is not None else None)
-    # An empty trace alone cannot prove which fitted program was selected.
-    # Persist the same premise as retained.with_lineage for donor reads only.
-    if binding and original and saved["trace"] == [] and all(
-            original[k] == binding[k] for k in ("structure", "assignment")):
-        saved["refit"] = False
-    return saved
-
-
-def projection(data, ordinal):
-    result = dict(evidence_ordinal=ordinal, revoked=data["revoked"],
-                  history=_selection(data.get("history"), ordinal),
-                  coverage=dict(count=(data["coverage"] or {}).get("count")))
-    if "original_ref" in data:
-        # Review and quarantine resolve the original selection through
-        # this link even when the recipient itself is still supported.
-        result["original_ref"] = data["original_ref"]
-    return result
 
 
 class Publication:
@@ -68,7 +43,7 @@ class Publication:
         old = self.db.execute("""SELECT o.ordinal,lower(hex(o.identity)) FROM proposal_keys k
             JOIN audit_events o ON o.ordinal=k.owner WHERE k.id=?""", (proposal,)).fetchone()
         first, identity = old or (self.totals.count + 1, identity)
-        return first, encode(_selection(history, 0, binding)).decode(), identity
+        return first, encode(selection(history, 0, binding)).decode(), identity
 
     def add_occurrence(self, fields, link, audit):
         index = next(self.index)
@@ -145,7 +120,7 @@ class Publication:
                 except ValueError as exc:
                     raise ValueError(f"invalid active publication at occurrence {i}") from exc
                 offer = (proposal, batch["evaluation"], encode(batch["proposals"][0]).decode(),
-                         encode(_selection(data["history"], 0, data["binding"])).decode())
+                         encode(selection(data["history"], 0, data["binding"])).decode())
                 binding = (encode(batch["binding"]).decode(), batch["policy"], encode(rules).decode(),
                            revision, fuel)
                 selected = offer, binding, receipt
@@ -192,7 +167,6 @@ def _initialize(db, pins):
     db.execute("PRAGMA synchronous=FULL")
     with compact.publication_transaction(db):
         _native.create_evidence_store(db)
-        compact.enable_active(db)
         _native.install_occurrences(db)
         db.execute("""CREATE TABLE migration_cut(
             ordinal INTEGER PRIMARY KEY, chain BLOB NOT NULL, decisions TEXT NOT NULL, generation INTEGER NOT NULL,
@@ -366,16 +340,15 @@ def discard(root, report, *, stamps=None, fault=lambda _: None):
     try:
         _retire(root, report, stamps, fault)
     except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
-        error.add_note("Keep the sealed stage and remaining scratch. Inspect the work volume and retry --prepare.")
+        error.add_note("Keep the sealed stage and remaining scratch. Inspect the work volume and retry the preview with --resume.")
         raise
 
 
 def _retire(root, report, sealed, fault):
-    from .migration_stage import _read_marker
+    from .migration_stage import recheck
 
     stage = Path(report["stage"]["path"])
-    if (root != stage.with_name("." + stage.name + ".preparing") or stage.resolve() != stage
-            or encode(report) != encode(_read_marker(stage, report["digest"]))):
+    if root != stage.with_name("." + stage.name + ".preparing"):
         raise ValueError("changed sealed stage")
     inventory = report["storage"]["inventory"]
     files = _owned(root, inventory["pins"])
@@ -389,11 +362,12 @@ def _retire(root, report, sealed, fault):
                 or stamps.keys() != {"owner", "ready", "work.sqlite", "work.sqlite-journal", *inventory["files"]}
                 or not remaining <= {*stamps, "retire"}):
             raise ValueError("changed private retirement record")
-        remaining.remove("retire")
-        if any(files.require(root/name) != stamps[name] for name in remaining):
+        pending = remaining - {"retire"}
+        if any(files.require(root/name) != stamps[name] for name in pending):
             raise ValueError("changed private scratch after sealing")
-        _verify_stage(stage, report, sealed)
-        for name in sorted(remaining):
+    recheck(report, sealed)
+    if remaining:
+        for name in sorted(pending):
             files.unlink(root/name, name, stamp=stamps[name])
             fault("scratch_unlinked")
         fsync_directory(root)
@@ -401,22 +375,6 @@ def _retire(root, report, sealed, fault):
     root.rmdir()
     fault("scratch_parent_sync")
     fsync_directory(root.parent)
-
-
-def _verify_stage(stage, report, stamps):
-    """Use the caller's inspected identities, or authenticate the seal here."""
-    from . import matching, migration_stage
-
-    shards = migration_stage._shards(report)
-    if stamps is None:
-        files, size, _ = migration_stage._manifest(stage, sealed=True, progress=Progress(), shards=shards)
-        if files != report["stage"]["files"] or size != report["stage"]["bytes"]:
-            raise ValueError("damaged sealed stage")
-    else:
-        actual = {str(path.relative_to(stage)): matching._stamp(path)
-                  for path in migration_stage._files(stage, sealed=True, shards=shards)}
-        if actual != stamps or actual.keys() != report["stage"]["files"].keys():
-            raise ValueError("changed stage after inspection")
 
 
 def _allocation(root):
@@ -454,4 +412,4 @@ def cleanup(stage, report, *, stamps=None, fault=lambda _: None):
         reason = ("free space on the work volume" if isinstance(error, OSError) and
                   error.errno in (errno.ENOSPC, errno.EDQUOT) else "inspect private scratch and the sealed stage")
         return dict(state="deferred", bytes=_allocation(root),
-                    detail=f"preserve both copies, {reason}, then retry prepare with the same sealed stage")
+                    detail=f"preserve both copies, {reason}, then retry the preview with --resume on the same sealed stage")

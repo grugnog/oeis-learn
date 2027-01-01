@@ -11,7 +11,8 @@ import pytest
 
 from fixtures.activation import stopped
 from fixtures.storage_oracle import inventory
-from oeis_learn import _native, evidence_store, listing, migration, related, review, state
+from oeis_learn import migration_install, migration_stage
+from oeis_learn import historical_audit, _native, evidence_store, listing, migration, related, review, state
 from oeis_learn import migration_source
 from oeis_learn.run import Run
 from oeis_learn.migration_checks import Checker
@@ -104,7 +105,7 @@ def opening(old, path):
             assert run.learner.writer.version > before
             run.save()
     with migration_source.read(path) as saved:
-        return (events, order, inputs, saved.publisher.verify(), migration._continuation(saved.bundle))
+        return (events, order, inputs, saved.publisher.verify(), migration_stage.continuation(saved.bundle))
 
 
 def test_staged_install_and_learning(stopped_publication, tmp_path):
@@ -113,7 +114,7 @@ def test_staged_install_and_learning(stopped_publication, tmp_path):
     frozen = inventory(old.state)
     with migration_source.read(old.state) as source:
         original = originals(source)
-        continuation = migration._continuation(source.bundle)
+        continuation = migration_stage.continuation(source.bundle)
     args = old.state, old.catalog, tmp_path / "installed"
     stage = tmp_path / "stage"
     settings = dict(stage=stage, rows=2, shard_groups=2)
@@ -172,7 +173,7 @@ def test_staged_install_and_learning(stopped_publication, tmp_path):
     with pytest.raises(ValueError, match="layout"):
         migration.migrate(*args, report["digest"], stage=stage, rows=1)
     with patch.object(migration, "_prepare", side_effect=AssertionError("rebuilt stage")):
-        with patch.object(migration, "_verify", side_effect=InterruptedError):
+        with patch.object(migration_install, "_verify", side_effect=InterruptedError):
             with pytest.raises(InterruptedError):
                 migration.migrate(*args, report["digest"], stage=stage)
             assert not args[-1].exists()
@@ -544,7 +545,7 @@ def test_independent_shards_after_relocation_and_fallback(catalog, tmp_path, mon
     with migration.CurrentArchive(old.catalog, moved) as session:
         assert session.points.head == first and session.rejected[0][0] == second["generation"]
         assert list(session.points.evidence.records()) == records
-        assert migration._continuation(session.saved["bundle"]) == report["expected"]["continuation"]
+        assert migration_stage.continuation(session.saved["bundle"]) == report["expected"]["continuation"]
         repaired = save(session)
     assert repaired["generation"] == 3 and repaired["parent"] == [1, first["work"]]
     assert points.evidence_paths(repaired) == latest
@@ -563,7 +564,7 @@ def test_interrupted_install_rechecks_cold_groups(stopped_publication, tmp_path)
     args = old.state, old.catalog, destination
     report = migration.migrate(*args, stage=stage, rows=2, shard_groups=2)
     approved = inventory(stage)
-    with patch.object(migration, "_verify", side_effect=InterruptedError), pytest.raises(InterruptedError):
+    with patch.object(migration_install, "_verify", side_effect=InterruptedError), pytest.raises(InterruptedError):
         migration.migrate(*args, report["digest"], stage=stage)
     assert not destination.exists()
     points = state.RecoveryPoints(tmp_path/".dest.migrating")
@@ -690,12 +691,14 @@ def test_active_projection_roundtrip_rollback_and_damage(catalog, tmp_path):
     with closing(_native.Store(":memory:")) as reference, closing(_native.Store(":memory:")) as db:
         plain = publication.Publisher(reference, snapshot)
         owner = publication.Publisher(db, snapshot)
-        _native.create_evidence_store(db)
-        compact.enable_active(db)
+        with compact.publication_transaction(db):
+            _native.create_evidence_store(db)
+            db.execute("CREATE TABLE selection_history(proposal TEXT PRIMARY KEY,history TEXT)")
+            _native.install_occurrences(db)
         db.execute("BEGIN IMMEDIATE")
         owner.publish(first)
         db.execute("ROLLBACK")
-        for table in ("evidence_objects", "fitted_evaluations", "fitted_proposals", "recipient_verdicts"):
+        for table in ("evidence_objects", "fitted_evaluations", "proposal_keys", "proposal_profiles", "recipient_verdicts"):
             assert not db.execute(f"SELECT 1 FROM {table}").fetchone()
         for batch in (first, second, first):
             ids = owner.publish(batch)
@@ -711,13 +714,13 @@ def test_active_projection_roundtrip_rollback_and_damage(catalog, tmp_path):
         roots = owner.verify()
         # Even a warm delivery rechecks durable bytes. It should neither compress
         # the same small objects again nor try to insert an existing parent.
-        for table in ("fitted_evaluations", "fitted_proposals", "evidence_objects"):
+        for table in ("fitted_evaluations", "proposal_keys", "proposal_profiles", "evidence_objects"):
             db.execute(f"""CREATE TEMP TRIGGER no_repeat_{table} BEFORE INSERT ON {table}
                 BEGIN SELECT RAISE(ABORT,'redundant parent insert'); END""")
         with patch.object(compact.zlib, "compress", side_effect=AssertionError("repeated compression")):
             assert owner.publish(first) == ids
         assert owner.verify() == roots
-        for table in ("fitted_evaluations", "fitted_proposals", "evidence_objects"):
+        for table in ("fitted_evaluations", "proposal_keys", "proposal_profiles", "evidence_objects"):
             db.execute(f"DROP TRIGGER no_repeat_{table}")
         offer["extra"].append("conflicting same id")
         with pytest.raises(ValueError, match="conflicting fitted_proposals"):
@@ -727,7 +730,7 @@ def test_active_projection_roundtrip_rollback_and_damage(catalog, tmp_path):
         for change in (
             "UPDATE evidence_objects SET payload=x'72' WHERE kind='offer'",
             "UPDATE fitted_evaluations SET target='wrong'",
-            "UPDATE fitted_proposals SET data='{}'",
+            "UPDATE proposal_profiles SET data='{}'",
             "UPDATE recipient_verdicts SET result='{}'",
         ):
             db.execute("BEGIN")
@@ -740,12 +743,12 @@ def test_active_projection_roundtrip_rollback_and_damage(catalog, tmp_path):
             "DELETE FROM evidence_objects WHERE kind='offer'",
             "UPDATE evidence_objects SET payload=x'72' WHERE kind='offer'",
             "UPDATE evidence_objects SET kind='wrong' WHERE kind='wasm'",
-            "UPDATE fitted_proposals SET data=json_set(data,'$.solver','unrelated')",
-            "UPDATE fitted_proposals SET data=json_set(data,'$.body',"
+            "UPDATE proposal_profiles SET data=json_set(data,'$.solver','unrelated')",
+            "UPDATE proposal_profiles SET data=json_set(data,'$.body',"
             "(SELECT min(id) FROM evidence_objects WHERE kind='offer'))",
             "UPDATE fitted_evaluations SET binding=json_set(binding,'$.executable.wasm',"
             "(SELECT min(id) FROM evidence_objects WHERE kind='wasm'))",
-            "UPDATE active_publication SET version=2",
+            "UPDATE active_publication SET version=1",
         ):
             db.execute("BEGIN IMMEDIATE")
             db.execute(change)
@@ -792,3 +795,30 @@ def test_previous_verified_end_remains_independent_of_late_failure(catalog, tmp_
         assert any(c["matched"] == 10_002 and c["stop_reason"] == "mismatch" for c in results)
         assert all(not c["eligible"] for c in results)
         assert not saved.db.execute("SELECT 1 FROM current_examples").fetchone()
+
+
+@pytest.mark.parametrize("raw", [{}, {"binding": "inline"}, {"evidence_ordinal": False},
+                                 {"evidence_ordinal": -1}, {"evidence_ordinal": "1"}])
+def test_historical_projection_requires_an_exact_ordinal(raw):
+    reader = SimpleNamespace(audit=lambda _: pytest.fail("read invalid ordinal"))
+    with pytest.raises(ValueError, match="ordinal"):
+        historical_audit.read(None, json.dumps(raw), identity="audit", reader=reader)
+
+
+def test_historical_projection_rejects_substitutions_and_unowned_origins():
+    original = dict(revoked=False, comparison_owner="bb")
+    saved = (("aa",), original, dict(coverage=None))
+    reader = SimpleNamespace(audit=lambda ordinal: saved)
+    raw = json.dumps(historical_audit.projection(dict(original, coverage=None, original_ref="bb"), 2))
+    with pytest.raises(ValueError, match="reader"):
+        historical_audit.read(None, raw, reader=None, identity="aa")
+    with pytest.raises(ValueError, match="identity"):
+        historical_audit.read(None, raw, reader=reader, identity="aa", occurrence=(3, saved))
+    with pytest.raises(ValueError, match="identity"):
+        historical_audit.read(None, raw, reader=reader, identity="cc")
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.create_function("unhex", 1, bytes.fromhex)
+        db.executescript("CREATE TABLE evidence_occurrences(ordinal,identity);"
+                         "INSERT INTO evidence_occurrences VALUES(1,x'bb');")
+        with pytest.raises(ValueError, match="historical original"):
+            historical_audit.read(db, raw, reader=reader, identity="aa")

@@ -2,76 +2,22 @@
 
 import hashlib
 import json
-import os
-import subprocess
-import sys
 import tempfile
 import time
 from collections import Counter
-from contextlib import ExitStack, closing
+from contextlib import ExitStack
 from pathlib import Path
 
-import torch
-
 from . import (
-    _native, archive_reader, attribution, checkpoint_pages, compact, evidence, learning,
-    matching, migration_capacity, migration_request, migration_source, migration_stage,
+    _native, attribution, compact, evidence, historical_audit,
+    migration_capacity, migration_install, migration_request, migration_source, migration_stage,
     novelty, publication, qualification, rewrite_failures, state,
 )
 from .evaluation import CurrentArchive
 from .checkpoint_files import ensure_durable_directory, fsync_directory, verified_files
-from .migration_io import Progress, locked_directory, write_marker
+from .migration_io import Progress, locked_directory
 from .migration_pending import convert as _pending
 from .tested import encode
-
-
-# Store the immutable fitted original once, on the proposal's first audit.
-# Verification, qualification and revocation always belong to the recipient.
-_ORIGINAL = ("attempt", "binding", "history", "origin", "model_version", "rule",
-             "guest_sha256", "decision", "comparisons")
-
-
-def audit_data(db, raw, *, reader=None, identity=None, occurrence=None):
-    data = json.loads(raw)
-    if "evidence_ordinal" in data:
-        if reader is None:
-            raise ValueError("missing installed evidence reader")
-        ordinal = data["evidence_ordinal"]
-        if occurrence is not None:
-            position, record = occurrence
-        else:
-            position, record = ordinal, reader.audit(ordinal)
-        if position != ordinal or record is None or record[0][0] != identity:
-            raise ValueError("wrong installed audit identity")
-        _, original, result = record[:3]
-        from .migration_evidence import projection
-
-        restored = dict(original, checkpoint=result.get("checkpoint"), coverage=result["coverage"])
-        owner = restored.get("comparison_owner", identity)
-        indexed = restored if identity == owner else dict(restored, history=None, original_ref=owner)
-        if data != projection(indexed, ordinal):
-            raise ValueError("changed installed audit projection")
-        if identity != owner and occurrence is None:
-            # Point review needs the owner's comparisons. An ordered activation
-            # already emits them with the owner, once per origin.
-            saved = db.execute("SELECT ordinal FROM evidence_occurrences WHERE identity=unhex(?)",
-                               (owner,)).fetchone()
-            if not saved:
-                raise ValueError("missing historical original")
-            original = reader.audit(saved[0])
-            if original[0][0] != owner or original[1].get("comparison_owner") != owner:
-                raise ValueError("invalid historical original")
-            restored.update({key: original[1][key] for key in _ORIGINAL if key in original[1]})
-        return restored
-    if owner := data.pop("original_ref", None):
-        row = db.execute("SELECT data FROM historical_audits WHERE id=?", (owner,)).fetchone()
-        if not row:
-            raise ValueError("missing historical original")
-        original = json.loads(row[0])
-        if original.get("comparison_owner") != owner or original.get("original_ref"):
-            raise ValueError("invalid historical original")
-        data.update({key: original[key] for key in _ORIGINAL if key in original})
-    return data
 
 
 _READ_PAGE = 128
@@ -101,7 +47,6 @@ def _active_events(source):
 
     db = source.db
     guest = bytes(_native.guest_bytes())
-    guest_id = hashlib.sha256(guest).hexdigest()
     ordinal = 1
 
     def receipt(identity):
@@ -129,17 +74,16 @@ def _active_events(source):
     if previous:
         last = None
         reader = getattr(source, "evidence", None)
-        records = enumerate(reader.envelopes(), 1) if reader is not None else None
+        if reader is None:
+            raise ValueError("missing installed evidence reader")
+        records = enumerate(reader.envelopes(), 1)
         for row in _source_rows(db, """SELECT rowid,id,generation,entry,representative,data,verdict
                 FROM historical_audits WHERE rowid>=? ORDER BY rowid LIMIT ?"""):
-            occurrence = None
-            if records is not None:
-                position, envelope = next(records, (None, None))
-                if envelope is None:
-                    raise ValueError("missing installed occurrence")
-                audit, original_guest, _ = envelope
-                occurrence = position, audit
-            data = audit_data(db, row[4], reader=reader, identity=row[0], occurrence=occurrence)
+            position, envelope = next(records, (None, None))
+            if envelope is None:
+                raise ValueError("missing installed occurrence")
+            audit, original_guest, _ = envelope
+            data = historical_audit.read(db, row[4], reader=reader, identity=row[0], occurrence=(position, audit))
             prior = row[5]
             if prior:
                 if prior != last:
@@ -151,11 +95,9 @@ def _active_events(source):
                     raise ValueError("incompatible historical attestation")
                 data.update(qualification=check, prompt=record["prompt"],
                             revoked=revoked or data.get("revoked", False))
-            if records is None:
-                original_guest = guest if data["guest_sha256"] == guest_id else b""
             yield row[:4], data, original_guest, data.get("revoked", False)
             ordinal += 1
-        if records is not None and next(records, None) is not None:
+        if next(records, None) is not None:
             raise ValueError("missing historical audit")
     _, offers, _ = db.publication_tables()
     live = publication.live_origins(db)
@@ -288,7 +230,7 @@ def _audit_fields(key, data, result, verdict):
     owner = data.get("comparison_owner", key[0])
     if owner != key[0]:
         data["original_ref"] = owner
-        for field in _ORIGINAL:
+        for field in historical_audit.ORIGINAL:
             data.pop(field, None)
     fields = (*key, result["status"], result["reason"], result["prefix"], data["qualification"]["matched"],
               encode(data).decode(), verdict)
@@ -326,46 +268,6 @@ def _write(records, publisher, writer, progress, *, totals, proofs):
         if start is not None:
             progress.nested["publication"] += time.monotonic() - start
     return totals.report()
-
-
-def _counts(db):
-    entries, programs = db.execute("SELECT count(DISTINCT entry),count(*) FROM current_examples").fetchone()
-    bindings, = db.execute("SELECT count(*) FROM current_support").fetchone()
-    return dict(entries=entries, programs=programs, bindings=bindings)
-
-
-def _continuation(bundle):
-    """Bind optimizer state, continuation seeds and the exact pending order."""
-    def encode_tensor(tensor):
-        if isinstance(tensor, torch.Tensor):
-            digest = hashlib.sha256()
-            learning.update_tensor_digest(digest, tensor)
-            return [str(tensor.dtype), list(tensor.shape), digest.hexdigest()]
-        if isinstance(tensor, bytes):
-            return {"bytes": hashlib.sha256(tensor).hexdigest()}
-        raise TypeError("unrecognized learner continuation")
-
-    data = [bundle["learner"]["optimizer"], bundle["rng"], bundle["catalog_order_cursor"],
-            bundle["pending_search"], bundle.get("allocation"), bundle.get("retry_seed"),
-            sorted(bundle.get("best_visible", {}).items())]
-    raw = json.dumps(data, default=encode_tensor, separators=(",", ":"), allow_nan=False)
-    return hashlib.sha256(raw.encode()).hexdigest()
-
-
-def _reconcile(target, bundle):
-    search = bundle["pending_search"]
-    model = bundle["learner"]
-    return dict(current=_counts(target.db), roots=(target.restored_head["inputs"]["roots"]
-                                                    if isinstance(target, migration_source.Source) else target.publisher.verify()),
-                model_version=model["version"], compact_weights_sha256=learning.compact_weights_digest(model),
-                continuation=_continuation(bundle),
-                reporting=novelty.reporting_digest(bundle["random_proposals"]),
-                jobs=len(search["jobs"]), ready_fits=len(search.get("ready_fits", ())),
-                discarded=not search.get("pending_training_examples"),
-                original_repairs=target.db.execute(
-                    "SELECT count(*) FROM original_rechecks WHERE NOT completed").fetchone()[0],
-                pending=target.db.execute("SELECT count(*) FROM work_items").fetchone()[0],
-                audits=migration_capacity.audit_count(target.db))
 
 
 def _historical_firsts(source, db):
@@ -423,7 +325,7 @@ def _prepare(source, target, destination, archive_transfer, *, progress, history
     progress.begin("reconcile")
     target.refresh()
     historical = dict(**history, entries=summary["sequences_solved"], programs=summary["verified_structures"])
-    reconciled = _reconcile(target, bundle)
+    reconciled = migration_install.reconcile(target, bundle)
     current = reconciled["current"]
     from .migration_impact import reconcile
     impact = reconcile(source, target, history, progress)
@@ -473,255 +375,6 @@ def _prepare(source, target, destination, archive_transfer, *, progress, history
     if source.reporting:
         report["reporting"] = source.reporting
     return report, summary
-
-
-def _validate_restore(catalog, root):
-    from .run import Run
-
-    class Restore(Run):
-        def start_workers(self, bundle, summary, pending, stopped, recovered):
-            # Exercise normal search recovery right up to the dispatch boundary.
-            # No proposal, worker, gradient or save belongs to the dry run.
-            self.result = _reconcile(self.archive, bundle)
-
-    # Keep optional follow disabled. Mandatory repairs still run through
-    # normal restore, including the work staged during preview.
-    run = Restore(catalog, root, "cpu", maintenance="off")
-    try:
-        return run.result
-    finally:
-        run.archive.close()
-
-
-def _verify(catalog, root, expected):
-    probe = subprocess.run([sys.executable, "-m", __name__, str(catalog), str(root)],
-                           capture_output=True, text=True)
-    if probe.returncode:
-        raise ValueError(f"fresh-process restore failed: {probe.stderr.strip()}")
-    actual = json.loads(probe.stdout)
-    if actual != expected:
-        raise ValueError("fresh-process restore disagrees with preview")
-    return actual
-
-
-def _retained(source, stage, progress):
-    total = sum((source.root / name).stat().st_size for name in source.assets)
-    progress.check("rollback_copy", total, indivisible=1 << 20)
-    progress.begin("rollback_copy", total_bytes=total)
-    copied, pins = 0, {}
-    epoch = stage / "history" / f'epoch-{source.receipt["epoch"]}'
-    for relative, expected in source.assets.items():
-        dest = epoch / relative
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        with (source.root / relative).open("rb") as src, dest.open("xb") as out:
-            while chunk := src.read(1 << 20):
-                progress.check("rollback_copy", len(chunk))
-                out.write(chunk)
-                copied += len(chunk)
-                progress.update(copied, total, unit="bytes")
-            out.flush()
-            os.fsync(out.fileno())
-        stamp = matching._stamp(dest)
-        if state.RecoveryPoints.digest(dest) != expected or stamp != matching._stamp(dest):
-            raise ValueError("source changed while retaining rollback evidence")
-        pins[str(dest.relative_to(stage))] = stamp
-    # Sync all newly introduced ancestor links from the leaves up.
-    migration_stage.sync_tree(stage/"history")
-    fsync_directory(stage)
-    progress.update(copied, total, unit="bytes", final=True)
-    return pins
-
-
-def _installation_mailbox(root, catalog, report):
-    # A quarantined rewrite enrolls its own repair even with maintenance
-    # disabled. Only that exact system request can accompany a private copy.
-    from .review import REPAIRS
-
-    path = root/"requests.sqlite"
-    if path.is_symlink() or path.exists() and (not path.is_file() or path.stat().st_nlink != 1):
-        raise ValueError("indirect installation request inbox")
-    if not path.exists():
-        return
-    with closing(archive_reader.immutable_image(path)) as db:
-        jobs = db.execute("""SELECT id,catalog,snapshot,operation,scope,requested,workers,budget
-                             FROM requests LIMIT 2""").fetchall()
-        repair = (REPAIRS, str(catalog.resolve()), report["target"]["snapshot"], "both", "follow",
-                  "running", 1, 64 << 20)
-        if (jobs and (not report["expected"]["original_repairs"] or jobs != [repair])
-                or db.execute("SELECT 1 FROM request_scope LIMIT 1").fetchone()):
-            raise ValueError("private installation request inbox changed")
-
-
-def _compatible(path, catalog, report, progress):
-    marker = path / "migration.json"
-    if (path.is_symlink() or marker.is_symlink() or not marker.is_file()
-            or marker.read_bytes() != encode(report)):
-        raise ValueError("incompatible migration destination")
-    from .recovery_inventory import rollback
-    for retained, expected in rollback(path, report).items():
-        if (not retained.is_relative_to(path) or retained.resolve() != retained or not retained.is_file()
-                or retained.stat().st_nlink != 1 or state.RecoveryPoints.digest(retained) != expected):
-            raise ValueError("damaged retained migration evidence")
-    # A retry can find a private installation left before the fresh restore
-    # or a published one left after rename. Neither copy has the stage's
-    # file digests. Bind its own work image and cold groups to the approval.
-    with migration_source.read(path, progress) as saved:
-        if saved.receipt["generation"] != 1:
-            raise ValueError("migration destination has advanced")
-        migration_stage.install_seal(path, report)
-        _installation_mailbox(path, catalog, report)
-        if (saved.configuration != report["installation"]["configuration"]
-                or hashlib.sha256(encode(saved.summary)).hexdigest() != report["installation"]["summary"]):
-            raise ValueError("changed migration destination summary")
-        observed = _reconcile(saved, saved.bundle)
-        if (saved.evidence is None or saved.evidence.report != report["storage"]["inventory"]
-                or observed != report["expected"]
-                or saved.receipt["snapshot"] != report["target"]["snapshot"]
-                or saved.receipt["epoch"] != report["target"]["epoch"]
-                or saved.summary.get("archive_transfer") != report["target"]["archive_transfer"]):
-            raise ValueError("changed migration destination")
-        if saved.evidence is not None:
-            saved.evidence.verify()
-        return observed
-
-
-def _protected_install(root):
-    """Pin durable dependencies across the child that reopens working SQLite.
-
-    The child may create caches and the original-repair inbox. Authenticate the
-    inbox separately under its lock. Directory stamps on files alone cannot
-    detect a newly planted member, so enumerate the protected trees twice.
-    """
-    from stat import S_ISREG
-
-    def files(path):
-        if path.is_symlink() or path.resolve() != path:
-            raise ValueError("changed migration dependency")
-        info = path.stat()
-        if path.is_dir():
-            for child in path.iterdir():
-                yield from files(child)
-        elif S_ISREG(info.st_mode) and info.st_nlink == 1:
-            yield str(path.relative_to(root)), matching._stamp(path)
-        else:
-            raise ValueError("indirect migration dependency")
-
-    return dict(item for name in ("history", "recovery", "prompts", "publisher.lock", "recovery-generation",
-                                  "migration.json", "installation.json")
-                if os.path.lexists(root/name) for item in files(root/name))
-
-
-def _check_stage_inputs(report, stamps):
-    if stamps is None:
-        return
-    stage = Path(report["stage"]["path"])
-    if (migration_stage._read_marker(stage, report["digest"]) != report
-            or {str(path.relative_to(stage)): matching._stamp(path)
-                for path in migration_stage._files(stage, sealed=True, shards=migration_stage._shards(report))}
-            != stamps):
-        raise ValueError("changed reviewed migration stage")
-
-
-def _install(source, catalog, staged, destination, report, progress, *, stage_stamps=None):
-    # Keep recovery commits unreachable at NEW until the independent process
-    # has validated the complete publication. The rename is the activation.
-    partial = destination.with_name("." + destination.name + ".migrating")
-    with locked_directory(destination.parent) as directory:
-        if destination.exists() and (not destination.is_dir() or any(destination.iterdir())):
-            before = _protected_install(destination)
-            actual = _compatible(destination, catalog, report, progress)
-            with archive_reader.stopped(destination), locked_directory(destination):
-                if ("stage" in report and report["stage"]["catalogs"] != migration_stage.pins(source, catalog, progress)):
-                    raise ValueError("changed catalog during completed retry")
-                migration_source.unchanged(source)
-                _check_stage_inputs(report, stage_stamps)
-                _installation_mailbox(destination, catalog, report)
-                if before != _protected_install(destination):
-                    raise ValueError("changed migration destination during retry")
-                os.fsync(directory)
-            return actual
-        if partial.exists() or partial.is_symlink():
-            pins = _protected_install(partial)
-            _compatible(partial, catalog, report, progress)
-        elif staged is None:
-            return None
-        else:
-            pins = _retained(source, staged, progress)
-            migration_stage.install_seal(staged, report, create=True)
-            progress.check("install_receipt", 2*len(encode(report)))
-            write_marker(staged / "migration.json", report)
-            migration_stage.sync_tree(staged)
-            staged.rename(partial)
-            fsync_directory(staged.parent)
-            os.fsync(directory)
-        points = state.RecoveryPoints(partial)
-        head = points._marker(points._records(strict=True)[0])
-        size = checkpoint_pages.image_size(points.work_path(head), header=head.get("ranges"))
-        progress.guard.protect(work=size, temp=size, python_temp=size)
-        progress.guard.check("fresh_restore", dict(work=2*size, temp=size, python_temp=size))
-        progress.begin("fresh_restore")
-        migration_stage.install_seal(partial, report)
-        _installation_mailbox(partial, catalog, report)
-        protected = _protected_install(partial)
-        if any(protected.get(name) != stamp for name, stamp in pins.items()):
-            raise ValueError("changed retained migration evidence")
-        verified = _verify(catalog, partial, report["expected"])
-        # A restoring child needs the exclusive publisher lock. Reacquire
-        # both locks afterwards and keep them through the atomic rename.
-        with archive_reader.stopped(partial) as lock, locked_directory(partial):
-            if ("stage" in report and report["stage"]["catalogs"] != migration_stage.pins(source, catalog, progress)):
-                raise ValueError("changed catalog before publication")
-            migration_source.unchanged(source)
-            migration_stage.install_seal(partial, report)
-            _installation_mailbox(partial, catalog, report)
-            if state.RecoveryPoints(partial).next_generation() != 2:
-                raise ValueError("private installation advanced")
-            _check_stage_inputs(report, stage_stamps)
-            if protected != _protected_install(partial):
-                raise ValueError("changed migration dependency during restore")
-            archive_reader.check_stopped(partial, lock=lock)
-            partial.rename(destination)
-            os.fsync(directory)
-        return verified
-
-
-def history(root):
-    """Locate original, non-additive epochs after relocation. Recheck the outer inventory first."""
-    root = Path(root).resolve()
-    with migration_source.read(root) as current:
-        if current.evidence is None:
-            raise ValueError("expected an installed migration")
-        migration_source.installed_assets(current, verify=True)
-        epochs = []
-        parent = current.receipt["epoch"]
-        prior = root
-        while parent:
-            raw = (prior/"migration.json").read_bytes()
-            report = json.loads(raw)
-            digest = report.pop("digest")
-            if (evidence.receipt_key(migration_stage.DOMAIN, encode(report)) != digest
-                    or report["target"]["epoch"] != parent or report["source"]["epoch"] != parent-1):
-                raise ValueError("broken retained epoch chain")
-            parent -= 1
-            prior = prior/"history"/f"epoch-{parent}"
-            # An outer retained inventory includes every nested dependency.
-            # Refer directly to the producing epoch, never its newer attestation.
-            for name, expected in report["rollback"]["assets"].items():
-                if Path(name).is_absolute() or ".." in Path(name).parts:
-                    raise ValueError("invalid retained path")
-                if current.assets.get(str((prior/name).relative_to(root))) != expected:
-                    raise ValueError("incomplete retained epoch inventory")
-            saved = report["source"]
-            epochs.append(dict(epoch=parent, generation=saved["generation"], path=str(prior),
-                               reader=saved["source_revision"], catalog_revision=saved["catalog_revision"],
-                               format=saved["archive_format"], approval=digest,
-                               scoring=saved.get("scoring"), includes_predecessors=parent>0 and not saved.get("initial_current")))
-            if saved.get("initial_current"):
-                if parent != 1:
-                    raise ValueError("incomplete retained epoch chain")
-                break
-        migration_source.unchanged(current)
-        return dict(active=current.receipt["epoch"], retained=epochs, additive=False)
 
 
 def _build_stage(source, target, stage, destination, catalogs, *, archive_transfer,
@@ -795,24 +448,24 @@ def _census(source, catalog, guard, options, progress):
 
 
 def migrate(state_path, catalog_path, destination_path, digest=None, *, stage=None,
-            estimate=False, resume=False, inspect_only=False, rows=None, shard_groups=None,
+            estimate=False, resume=False, rows=None, shard_groups=None,
             **options):
     operation = migration_request.validate(
         state_path, catalog_path, destination_path, digest, stage=stage, estimate=estimate,
-        resume=resume, inspect_only=inspect_only, rows=rows, shard_groups=shard_groups,
+        resume=resume, rows=rows, shard_groups=shard_groups,
         **options)
     return _execute(operation, **options)
 
 
 def _execute(operation, *, archive_transfer=None, previous_catalog=None, workers=None,
              progress=False, reserve_bytes=0, fault=lambda point: None, template_count=None):
-    """Authenticate under lock, then estimate, prepare, inspect or install."""
+    """Authenticate under lock, then estimate, prepare, recover or install."""
     root, catalog, destination = operation.source, operation.catalog, operation.destination
     stage, digest = operation.stage, operation.digest
     rows, shard_groups = operation.rows, operation.shard_groups
     estimate = operation.action == "estimate"
     resume = operation.action == "resume"
-    inspect_only = operation.action == "inspect"
+    recovering = operation.action == "recover"
     if template_count not in (None, "estimated"):
         raise ValueError("estimated template reporting requires a staged migration")
     if workers is not None and (type(workers) is not int or workers < 1):
@@ -858,13 +511,13 @@ def _execute(operation, *, archive_transfer=None, previous_catalog=None, workers
             if forecast["conversion"] == "insufficient":
                 raise ValueError("insufficient space for staged conversion, run --estimate for device limits")
             ensure_durable_directory(stage.parent)
-        if not inspect_only:
+        if not recovering:
             # Reserve history belongs to the workspace. It cannot change the
             # program, scientific digest, or approval of an immutable stage.
             owner = hashlib.sha256(encode([str(root), str(stage), str(destination), str(catalog)])).hexdigest()
             guard.bind(stage.with_name("." + stage.name + ".reserve.json"), owner,
                        required=resume or digest is not None)
-        if digest is not None and not inspect_only:
+        if operation.action == "apply":
             ensure_durable_directory(destination.parent)
         reuse = operation.reviewed
         if reuse:
@@ -873,12 +526,18 @@ def _execute(operation, *, archive_transfer=None, previous_catalog=None, workers
             stack.enter_context(verified_files())
             report, stamps = migration_stage.approved(stage, source, catalog, destination, digest,
                                                       archive_transfer, progress, source.reporting)
-            if inspect_only:
-                progress.stage_stamps = stamps
-                return report
             _check_approval(report, digest)
+            if recovering:
+                from .migration_evidence import cleanup
+
+                migration_source.unchanged(source)
+                retired = cleanup(stage, report, stamps=stamps, fault=fault)
+                if retired["state"] == "deferred":
+                    raise ValueError(f'Scratch retirement deferred ({retired["bytes"]} bytes). {retired["detail"]}')
+                progress.begin("preview_complete", last_committed_ordinal=report["historical"]["events"])
+                return report
             # Retry a completed or interrupted activation before copying work.
-            installed = _install(source, catalog, None, destination, report, progress, stage_stamps=stamps)
+            installed = migration_install.install(source, catalog, None, destination, report, progress, stage_stamps=stamps)
             if installed is not None:
                 progress.begin("installed")
                 return dict(report, reconciled=installed)
@@ -898,20 +557,20 @@ def _execute(operation, *, archive_transfer=None, previous_catalog=None, workers
             if reuse:
                 source.bundle, summary = migration_stage.restore(stage, target, report, stamps, progress)
                 progress.begin("reconcile")
-                if _reconcile(target, source.bundle) != report["expected"]:
+                if migration_install.reconcile(target, source.bundle) != report["expected"]:
                     raise ValueError("staged continuation disagrees with preview")
             else:
                 report, summary, scratch = _build_stage(
                     source, target, stage, destination, catalogs, archive_transfer=archive_transfer,
                     rows=rows, shard_groups=shard_groups, workers=workers,
                     progress=progress, resume=resume, fault=fault, stack=stack)
-            if digest is not None:
+            if operation.action == "apply":
                 _publish_pair(source, target, report, summary, digest, progress)
-        if digest is None:
+        if not reuse:
             _seal_preview(source, catalog, catalogs, stage, work, summary, report, scratch, progress, fault)
             progress.begin("preview_complete", last_committed_ordinal=report["historical"]["events"])
             return report
-        report["reconciled"] = _install(source, catalog, work, destination, report, progress,
+        report["reconciled"] = migration_install.install(source, catalog, work, destination, report, progress,
                                          stage_stamps=stamps)
         progress.begin("installed")
         return report
@@ -931,7 +590,3 @@ def command(args):
                      template_count=args.template_count, resume=args.resume)
     print(json.dumps(result, sort_keys=True))
     return 0
-
-
-if __name__ == "__main__":
-    print(json.dumps(_validate_restore(*sys.argv[1:])))

@@ -687,6 +687,30 @@ def current_identity(state, record, *, verification=None):
                     "membership_generation", "run_id", "model_version")})
 
 
+@contextmanager
+def _recovery_pins(state):
+    """Hold the stopped writer and recovery locks through physical accounting."""
+    if state is None or not (Path(state)/"publisher.lock").is_file():
+        yield None
+        return
+    from oeis_learn import archive_reader, checkpoint_cleanup, checkpoint_pages, recovery_inventory
+    from oeis_learn.checkpoint_files import verified_files
+    from oeis_learn.state import RecoveryPoints
+
+    root = Path(state)
+    with archive_reader.stopped(root):
+        points = RecoveryPoints(root)
+        with checkpoint_pages.pin(points.root), verified_files():
+            try:
+                cut = recovery_inventory.walk(points, recovery_inventory.Purpose.INSPECTION)
+                checkpoint_cleanup.retirement_candidates(points, cut)
+            except points._damaged:
+                pins = None
+            else:
+                pins = cut.paths
+            yield pins
+
+
 def storage_snapshot(roots, work, *, phase, build, policy, run, catalog, layout, mix):
     """Full independent cut outside timed training. Do not walk cold storage per tick."""
     if __package__:
@@ -694,7 +718,8 @@ def storage_snapshot(roots, work, *, phase, build, policy, run, catalog, layout,
     else:
         from profile_report import storage_cut
     started = time.monotonic_ns()
-    cut = storage_cut(roots, work)
+    with _recovery_pins(roots.get("state")) as pins:
+        cut = storage_cut(roots, work, pins=pins)
     return dict(run=run, build=build, phase=phase, policy=policy, catalog=catalog, layout=layout,
                 mix=mix, start_ns=started,
                 end_ns=time.monotonic_ns(), **cut)

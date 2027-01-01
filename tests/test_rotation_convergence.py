@@ -10,7 +10,7 @@ import pytest
 
 from fixtures.admission import proposal
 from fixtures.drivers import drain_checks
-from fixtures.recovery_ranges import archived_ranges
+from fixtures.recovery_ranges import archived_ranges, verified_history
 from oeis_learn import _native, checkpoint_pages as pages, checkpoint_reports, checkpoint_rotation, cli, review, state
 from oeis_learn.checkpoint_files import file_stamp
 from oeis_learn.evaluation import CurrentArchive
@@ -276,7 +276,7 @@ def test_cold_inventory_validates_pack_bytes_without_restoring_every_generation(
     assert not decoded
     repack.repack(path, tmp_path / "copy")
     assert not decoded
-    points.verified_history(deep=True)
+    verified_history(points, deep=True)
     assert len(decoded) == len(old)
     first = points.work_path(old[0][1])
     pack = next(p for p in pages.segments(first) if p.suffix == ".pack")

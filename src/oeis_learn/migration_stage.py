@@ -9,9 +9,9 @@ from pathlib import Path
 
 import torch
 
-from . import _native, archive_reader, evidence, matching, state
+from . import _native, archive_reader, evidence, learning, matching, state
 from .checkpoint_files import ensure_durable_directory, fsync_directory
-from .migration_io import locked_directory, write_marker
+from .migration_io import Progress, locked_directory, write_marker
 from .migration_impact import EXPORT
 from .tested import encode
 
@@ -189,6 +189,24 @@ def sync_tree(root):
         fsync_directory(Path(directory))
 
 
+def continuation(bundle):
+    """Bind optimizer state, continuation seeds and the exact pending order."""
+    def encode_tensor(tensor):
+        if isinstance(tensor, torch.Tensor):
+            digest = hashlib.sha256()
+            learning.update_tensor_digest(digest, tensor)
+            return [str(tensor.dtype), list(tensor.shape), digest.hexdigest()]
+        if isinstance(tensor, bytes):
+            return {"bytes": hashlib.sha256(tensor).hexdigest()}
+        raise TypeError("unrecognized learner continuation")
+
+    data = [bundle["learner"]["optimizer"], bundle["rng"], bundle["catalog_order_cursor"],
+            bundle["pending_search"], bundle.get("allocation"), bundle.get("retry_seed"),
+            sorted(bundle.get("best_visible", {}).items())]
+    raw = json.dumps(data, default=encode_tensor, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
 def _validate_closed(ready, report, progress):
     """Exercise the same search, template and learner checks as a normal restore."""
     progress.begin("verify_continuation")
@@ -204,8 +222,7 @@ def _validate_closed(ready, report, progress):
         from .evidence_snapshots import inventory
         if inventory(db) != report["storage"]["inventory"]:
             raise ValueError("changed closed migration inventory")
-        from .migration import _continuation
-        if _continuation(bundle) != report["expected"]["continuation"]:
+        if continuation(bundle) != report["expected"]["continuation"]:
             raise ValueError("changed staged continuation")
 
 
@@ -276,10 +293,12 @@ def _read_marker(stage, digest):
         raise ValueError("missing or indirect migration stage marker")
     raw = marker.read_bytes()
     report = json.loads(raw)
-    if (not isinstance(report, dict) or encode(report) != raw or report.pop("digest", None) != digest
-            or evidence.receipt_key(DOMAIN, encode(report)) != digest):
+    if not isinstance(report, dict) or encode(report) != raw:
         raise ValueError("migration stage digest does not match reviewed preview")
-    report["digest"] = digest
+    stored = report.pop("digest", None)
+    if (digest is not None and stored != digest) or evidence.receipt_key(DOMAIN, encode(report)) != stored:
+        raise ValueError("migration stage digest does not match reviewed preview")
+    report["digest"] = stored
     return report
 
 
@@ -327,6 +346,23 @@ def approved(stage, source, catalog, destination, digest, archive_transfer, prog
     if files != details["files"] or size != details["bytes"]:
         raise ValueError("damaged migration stage")
     return report, stamps
+
+
+def recheck(report, stamps):
+    """Recheck the marker and inspected identities before changing either tree."""
+    stage = Path(report["stage"]["path"])
+    if stage.resolve() != stage or encode(_read_marker(stage, report["digest"])) != encode(report):
+        raise ValueError("changed sealed stage")
+    shards = _shards(report)
+    if stamps is None:
+        files, size, _ = _manifest(stage, sealed=True, progress=Progress(), shards=shards)
+        if files != report["stage"]["files"] or size != report["stage"]["bytes"]:
+            raise ValueError("damaged sealed stage")
+    else:
+        actual = {str(path.relative_to(stage)): matching._stamp(path)
+                  for path in _files(stage, sealed=True, shards=shards)}
+        if actual != stamps or actual.keys() != report["stage"]["files"].keys():
+            raise ValueError("changed stage after inspection")
 
 
 def copy_prompts(stage, work, report):

@@ -505,23 +505,18 @@ class Service:
             binding = json.loads(saved[0])
             history = selection_history(saved[2], proposal, reader, binding=binding) if saved[2] else attempt["rewrite"]
             return dict(binding=binding, history=history, attempt=attempt, verdict=verdict)
-        # Seek the binary key in installed evidence. Keep the public check
-        # as well, so an alternate spelling cannot name the same receipt.
-        locate = ("AND rowid=(SELECT ordinal FROM evidence_occurrences WHERE identity=unhex(?1))"
-                  if reader is not None else "")
-        saved = self.db.execute(f"""SELECT data,verdict,reason FROM historical_audits
-                                    WHERE id=?1 {locate}""", (source,)).fetchone()
-        if not saved or saved[2] == "revoked_proof":
-            return None
-        from .migration import audit_data
+        from .historical_audit import for_review
 
-        data = audit_data(self.db, saved[0], identity=source, reader=reader)
+        saved = for_review(self.db, reader, source)
+        if saved is None:
+            return None
+        data, verdict = saved
         if data.get("revoked") or rewrite_failures.blocked(self.db, data.get("history")):
             return None
-        if saved[1]:
-            if not self.db.execute("SELECT 1 FROM current_support WHERE verdict=?", (saved[1],)).fetchone():
+        if verdict:
+            if not self.db.execute("SELECT 1 FROM current_support WHERE verdict=?", (verdict,)).fetchone():
                 return None
-            data["verdict"] = saved[1]
+            data["verdict"] = verdict
         return data
 
     def activate(self, row, item, space):

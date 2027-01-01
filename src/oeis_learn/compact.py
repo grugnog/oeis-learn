@@ -57,17 +57,6 @@ CREATE TABLE learning_use(verdict TEXT PRIMARY KEY REFERENCES recipient_verdicts
 """
 
 
-def enable_active(db):
-    """Only a new private evidence store can opt in, before it publishes a row."""
-    with publication_transaction(db):
-        if (not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='evidence_objects'").fetchone()
-                or db.execute("SELECT 1 FROM fitted_evaluations LIMIT 1").fetchone()):
-            raise ValueError("expected an empty active publication and an evidence dictionary")
-        db.execute("""CREATE TABLE active_publication(
-            singleton INTEGER PRIMARY KEY CHECK(singleton=1), version INTEGER NOT NULL) STRICT""")
-        db.execute("INSERT INTO active_publication VALUES(1,1)")
-
-
 def pack_object(value):
     # Cache only the pure codec, never a database id. A rollback or a
     # different store still checks every referenced object byte for byte.

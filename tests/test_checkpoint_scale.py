@@ -78,7 +78,7 @@ def test_private_verification_cannot_commit_after_the_writer_advances(tmp_path, 
 
 def test_compact_checkpoint_witness_rejects_changes_without_row_growth(catalog, tmp_path):
     from fixtures.publication import SHORT, evaluated
-    from oeis_learn import compact, publication
+    from oeis_learn import publication
     from oeis_learn.timing import CoordinatorTiming
 
     snapshot, evaluate = evaluated(catalog, tmp_path)
@@ -89,7 +89,6 @@ def test_compact_checkpoint_witness_rejects_changes_without_row_growth(catalog, 
         db.execute("BEGIN IMMEDIATE")
         _native.create_evidence_store(db)
         db.execute("CREATE TABLE selection_history(proposal TEXT PRIMARY KEY,history TEXT)")
-        compact.enable_active(db)
         _native.install_occurrences(db)
         db.execute("COMMIT")
         ids = owner.publish(publication.prepare(*evaluate()))

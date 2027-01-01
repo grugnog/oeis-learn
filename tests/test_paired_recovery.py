@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from fixtures.drivers import drain_checks, reclaimed_bytes
-from fixtures.recovery_ranges import archived_ranges
+from fixtures.recovery_ranges import archived_ranges, verified_history
 from fixtures.seals import current_roots
 from oeis_learn import attribution, checkpoint_files, checkpoint_markers, checkpoint_rotation, cli, matching, rewrite, state
 from oeis_learn import migration_stage
@@ -388,7 +388,7 @@ def test_moved_review_recovery_and_historical_scoring(catalog, tmp_path):
     first, second = map(points.learner_path, pair)
     assert not first.samefile(second)
     with checkpoint_pages.pin(points.root):
-        history, files = points.verified_history()
+        history, files = verified_history(points)
         learners = {points.learner_path(row) for _, row in history} & files
         assert learners == {first, second}
         physical = recovery_inventory.census(moved, learners, {}, verified=True)
@@ -843,7 +843,7 @@ def test_missing_search_state_falls_back_but_pinned_scoring_survives(catalog, tm
         assert run.archive.points.record()[0]["generation"] == 1
         # Simulate the former writer so the legacy reader stays covered.
         with monkeypatch.context() as patch:
-            patch.setattr(run.archive.points, "_verify_new", lambda row: None)
+            patch.setattr(run.archive.points, "_verify_new", lambda row: ({}, None, None))
             run.archive.publish(incomplete, run.progress(), run.elapsed)
 
     status = saved_status(path)
@@ -1162,11 +1162,11 @@ def test_standalone_identical_pairs_repack_and_recover(catalog, tmp_path):
         rows = [session.save({}) for _ in range(3)]
         points = session.points
         assert len({r["work"] for r in rows}) == len({r["learner"] for r in rows}) == 1
-        assert len(points.verified_history()[0]) == 3
+        assert len(verified_history(points)[0]) == 3
     moved = tmp_path / "portable"
     repack.repack(path, moved)
     points = state.RecoveryPoints(moved)
-    recent = [row for _, row in points.verified_history()[0][-2:]]
+    recent = [row for _, row in verified_history(points)[0][-2:]]
     for resolve in (points.learner_path, points.work_path):
         left, right = map(resolve, recent)
         assert not left.samefile(right)
@@ -1240,7 +1240,7 @@ def test_legacy_identical_pair_needs_repack_before_retirement(catalog, tmp_path,
     assert "repack" in points.cleanup_report(apply=True)["reasons"][0]
     repack.repack(path, moved)
     copy = state.RecoveryPoints(moved)
-    pair = [copy.work_path(row) for _, row in copy.verified_history()[0]]
+    pair = [copy.work_path(row) for _, row in verified_history(copy)[0]]
     assert not pair[0].samefile(pair[1])
 
 
@@ -1433,7 +1433,7 @@ def test_repack_checks_installation_and_retained_rollback(stopped_publication, t
     dest.rename(tmp_path / "also-offline")
     with CurrentArchive(old.catalog, twice) as live:
         assert live.generation == 1
-        assert state.RecoveryPoints(twice).verified_history()[0]
+        assert verified_history(state.RecoveryPoints(twice))[0]
     assert (twice / retained.relative_to(installed)).is_file()
 
 

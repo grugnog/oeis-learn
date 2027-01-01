@@ -1,5 +1,9 @@
 """Physical storage labels shared by recovery and stand-alone profile readers."""
 
+import os
+from pathlib import Path
+import stat
+
 
 def storage_category(role, parts):
     """Assign one owner to each file. Keep the cheap HIP time series separate."""
@@ -29,3 +33,24 @@ def storage_category(role, parts):
     if name.endswith((".jsonl", ".log")):
         return "progress"
     return "residual"
+
+
+def inventory_entries(root, on_error):
+    """Yield regular files and count symlinks without following them."""
+    for base, dirs, files in os.walk(root, onerror=on_error):
+        for name in dirs.copy():
+            path = Path(base) / name
+            if path.is_symlink():
+                dirs.remove(name)
+                yield path, None
+        for name in sorted(files):
+            path = Path(base) / name
+            try:
+                info = path.lstat()
+            except FileNotFoundError as error:
+                on_error(error)
+                continue
+            if stat.S_ISREG(info.st_mode):
+                yield path, info
+            elif stat.S_ISLNK(info.st_mode):
+                yield path, None

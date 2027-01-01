@@ -14,12 +14,13 @@ import torch
 
 from fixtures.drivers import next_page
 from fixtures.learner import admit_identity, same_checkpoint_value, training_signature
+from oeis_learn import migration_stage
 from oeis_learn.run import Run
 from oeis_learn.state import RecoveryPoints, saved_status
 
 
 def test_checkpoint_and_migration_digest_keep_original_tensor_bytes(monkeypatch):
-    from oeis_learn import learning, migration
+    from oeis_learn import learning
 
     # An offset view must not include the surrounding storage. A transposed
     # view must hash in logical order, including the original floating bits.
@@ -51,12 +52,12 @@ def test_checkpoint_and_migration_digest_keep_original_tensor_bytes(monkeypatch)
                     pytest.fail("materialized a Python list despite the available CPU buffer")
                 patch.setattr(torch.Tensor, "tolist", unexpected_copy)
             assert learning.compact_weights_digest(model) == original.hexdigest()
-            assert migration._continuation(bundle) == continuation
+            assert migration_stage.continuation(bundle) == continuation
     backing[0] = -8
     assert learning.compact_weights_digest(model) == original.hexdigest()
     backing[1] = 0.
     assert learning.compact_weights_digest(model) != original.hexdigest()
-    assert migration._continuation(bundle) != continuation
+    assert migration_stage.continuation(bundle) != continuation
 
 
 def test_tensor_digest_fallback_bounds_python_allocations(monkeypatch):

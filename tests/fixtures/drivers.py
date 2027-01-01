@@ -14,7 +14,7 @@ def corrupt_publication(run, bundle, monkeypatch):
         run.archive.publish(bundle, run.progress(), run.elapsed)
     assert run.archive.points.record()[0] == prior
     with monkeypatch.context() as patch:
-        patch.setattr(run.archive.points, "_verify_new", lambda row: None)
+        patch.setattr(run.archive.points, "_verify_new", lambda row: ({}, None, None))
         run.archive.publish(bundle, run.progress(), run.elapsed)
 
 

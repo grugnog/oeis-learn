@@ -3,8 +3,9 @@ import os
 
 import pytest
 
+from oeis_learn import migration_install
 from oeis_learn import migration, state
-from oeis_learn import migration_source
+from oeis_learn import migration_source, migration_stage
 from fixtures.storage_oracle import inventory
 
 
@@ -15,7 +16,7 @@ def test_cold_restore_handoff(stopped_publication, tmp_path, monkeypatch, change
     args = old.state, old.catalog, new
     source = inventory(old.state)
     approved = migration.migrate(*args, stage=stage)
-    verify = migration._verify
+    verify = migration_install._verify
 
     def alter(catalog, partial, expected):
         answer = verify(catalog, partial, expected)
@@ -40,7 +41,7 @@ def test_cold_restore_handoff(stopped_publication, tmp_path, monkeypatch, change
             target.write_bytes(changed)
         return answer
 
-    monkeypatch.setattr(migration, "_verify", alter)
+    monkeypatch.setattr(migration_install, "_verify", alter)
     with pytest.raises(ValueError, match="changed|migration|stopped|WAL"):
         migration.migrate(*args, approved["digest"], stage=stage)
     assert not new.exists()
@@ -57,7 +58,7 @@ def test_missing_scratch_and_newer_watermark(stopped_publication, tmp_path, monk
     args = old.state, old.catalog, new
     digest = migration.migrate(*args, stage=stage)["digest"]
     with monkeypatch.context() as m:
-        m.setattr(migration, "_verify", lambda *_: (_ for _ in ()).throw(InterruptedError()))
+        m.setattr(migration_install, "_verify", lambda *_: (_ for _ in ()).throw(InterruptedError()))
         with pytest.raises(InterruptedError):
             migration.migrate(*args, digest, stage=stage)
     partial = tmp_path/".new.migrating"
@@ -88,7 +89,7 @@ def test_sync_tree_propagates_errors(tmp_path, monkeypatch):
         return iter(())
     monkeypatch.setattr(os, "walk", walk)
     with pytest.raises(PermissionError):
-        migration.migration_stage.sync_tree(tmp_path)
+        migration_stage.sync_tree(tmp_path)
 
 
 @pytest.mark.parametrize("stage", [False, True])

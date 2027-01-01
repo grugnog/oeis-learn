@@ -6,6 +6,7 @@ import sqlite3
 
 import pytest
 
+from oeis_learn import migration_install
 from oeis_learn import migration, migration_source
 from fixtures.activation import stopped
 
@@ -93,13 +94,13 @@ def test_publication_seal_and_epoch_inspection(stopped_publication, tmp_path):
         marker.write_bytes(original)
         stage.rename(tmp_path/f"off-{n}")
         source.rename(tmp_path/f"gone-{n}")
-    result = migration.history(second)
+    result = migration_source.history(second)
     assert not result["additive"] and [r["epoch"] for r in result["retained"]] == [2, 1]
     old = Path(result["retained"][-1]["path"])
     assert (old/"publisher.lock").is_file()
     (old/"prompts/projection.json").write_bytes(b"lost")
     with pytest.raises(ValueError, match="changed retained"):
-        migration.history(second)
+        migration_source.history(second)
 
 
 def test_private_repair_is_distinct_from_an_external_request(tmp_path):
@@ -108,15 +109,15 @@ def test_private_repair_is_distinct_from_an_external_request(tmp_path):
     report = dict(expected=dict(original_repairs=1), target=dict(snapshot="epoch"))
     with closing(review.controls(tmp_path)) as db:
         review.request(db, review.REPAIRS, tmp_path, "epoch", "both", "follow", 1, 64 << 20)
-    migration._installation_mailbox(tmp_path, tmp_path, report)
+    migration_install._installation_mailbox(tmp_path, tmp_path, report)
     for column, changed in (("requested", "paused"), ("workers", 2), ("snapshot", "other")):
         with closing(review.controls(tmp_path)) as db:
             original, = db.execute(f"SELECT {column} FROM requests").fetchone()
             db.execute(f"UPDATE requests SET {column}=?", (changed,))
         with pytest.raises(ValueError, match="inbox changed"):
-            migration._installation_mailbox(tmp_path, tmp_path, report)
+            migration_install._installation_mailbox(tmp_path, tmp_path, report)
         with closing(review.controls(tmp_path)) as db:
             db.execute(f"UPDATE requests SET {column}=?", (original,))
     report["expected"]["original_repairs"] = 0
     with pytest.raises(ValueError, match="inbox changed"):
-        migration._installation_mailbox(tmp_path, tmp_path, report)
+        migration_install._installation_mailbox(tmp_path, tmp_path, report)

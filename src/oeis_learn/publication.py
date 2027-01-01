@@ -249,13 +249,11 @@ class Publisher:
         evaluation, binding = batch["evaluation"], batch["binding"]
         projected = self.db.compact_publication()
         raw = encode(binding)
-        normalized = projected and self.db.execute(
-            "SELECT version FROM active_publication WHERE singleton=1").fetchone() == (2,)
         stored = compact.project_binding(self.db, binding) if projected else raw.decode()
         if _insert(self.db, "fitted_evaluations", dict(
                 id=evaluation, revision=revision, policy=batch["policy"], rules=encode(rules),
                 binding=stored, target=_native.tokens(binding["structure"])), projected=projected):
-            if not normalized and self.db.execute("INSERT OR IGNORE INTO fitted_shapes VALUES(?)",
+            if not projected and self.db.execute("INSERT OR IGNORE INTO fitted_shapes VALUES(?)",
                                (hashlib.sha256(binding["structure"].encode()).digest(),)).rowcount:
                 self.db.execute("UPDATE discovery_totals SET shapes=shapes+1")
             self.db.execute("INSERT INTO evaluation_sizes(evaluation,proposals,verdicts) VALUES(?,0,0)", (evaluation,))
@@ -263,7 +261,7 @@ class Publisher:
         for p in proposals:
             body = compact.project_offer(self.db, p, raw) if projected else encode(p).decode()
             tags = encode(p["origin"]).decode()
-            if normalized:
+            if projected:
                 owner = None
                 if occurrence is not None:
                     ordinal, selection, owner_identity = occurrence
@@ -273,8 +271,7 @@ class Publisher:
                 added = _native.record_offer(self.db, p["id"], evaluation, generation,
                                              (body, p["solver"], p["prompt"]["entry"], tags), owner)
             else:
-                added = _insert(self.db, "fitted_proposals", dict(id=p["id"], evaluation=evaluation, data=body),
-                                projected=projected)
+                added = _insert(self.db, "fitted_proposals", dict(id=p["id"], evaluation=evaluation, data=body))
                 if added:
                     self.db.execute("INSERT INTO origin_summary VALUES(?,?,?,?,?)",
                                     (p["id"], p["solver"], p["prompt"]["entry"], tags, generation))
@@ -511,15 +508,6 @@ class Publisher:
         supported = dict(supported, origin=dict(supported["origin"], route=attribution.recipient_route(supported, entry)))
         return dict(record, proposals=proposals, supporting_proposal=supported)
 
-    def comparisons(self, identity):
-        """All paired decisions in the public proposal, recipient and key order."""
-        if not self.db.execute("SELECT 1 FROM sqlite_schema WHERE name='comparison_links'").fetchone():
-            return []
-        return list(self._decisions("""FROM recipient_verdicts v
-            JOIN fitted_proposals p ON p.evaluation=v.evaluation
-            JOIN comparison_links i ON i.proposal=p.id LEFT JOIN comparison_log l ON l.key=i.key
-            WHERE v.id=? ORDER BY i.proposal,i.entry,i.key""", identity))
-
     def owner_comparisons(self, proposal, *, budget=None):
         """Only the indivisible audit for this offer can hold its comparisons."""
         source = """FROM comparison_links i
@@ -574,9 +562,6 @@ class Publisher:
             raise ValueError("invalid membership generation")
         return self.db.changed_keys(since)
 
-    def changed_entries(self, since):
-        return list(dict.fromkeys(entry for entry, _ in self._changed_keys(since, self.generation)))
-
     def advance_training(self, view):
         """Refresh once between draws and return the affected entries and prior members."""
         if view._db is not self.db or view._epoch != self.epoch or view._snapshot != self.snapshot:
@@ -619,8 +604,7 @@ class Publisher:
                   seals.timing.scan("references") if seals is not None else nullcontext()):
                 if self.db.execute("PRAGMA foreign_key_check").fetchone():
                     raise ValueError("broken publication reference")
-            if self.db.compact_publication() and self.db.execute(
-                    "SELECT version FROM active_publication WHERE singleton=1").fetchone() == (2,):
+            if self.db.compact_publication():
                 if self.db.execute("""SELECT EXISTS(
                         SELECT structure FROM fitted_evaluations
                         EXCEPT SELECT structure FROM fitted_evaluations WHERE first_shape=1)

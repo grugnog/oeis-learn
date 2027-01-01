@@ -30,7 +30,7 @@ pub(super) fn exists(db: &Connection, table: &str) -> Result<bool> {
 }
 
 // Re-attestations apply to one recipient only. Other fits apply to the
-// entire evaluation. Older work images predate the explicit link table.
+// entire evaluation. Imported offers require the explicit recipient link.
 pub(super) fn linked(db: &Connection) -> Result<String> {
     proposal_link(db, "a.solver", "v.id")
 }
@@ -45,10 +45,7 @@ pub(super) fn proposal_link(
     let link = if exists(db, "attested_links")? {
         format!("SELECT 1 FROM attested_links l WHERE l.verdict={verdict} AND l.proposal=p.id")
     } else if exists(db, "historical_audits")? {
-        format!(
-            "SELECT 1 FROM historical_audits h WHERE h.verdict={verdict}
-                  AND h.id=json_extract(p.data,'$.rng_ref')"
-        )
+        return Err(Error::Invalid("missing re-attestation links"));
     } else {
         return Ok("1".to_owned());
     };

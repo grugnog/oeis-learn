@@ -114,6 +114,21 @@ def _candidates(points, history):
                 yield row, path
 
 
+def retirement_candidates(points, cut):
+    """Keep unowned originals pinned even when a replacement exists."""
+    candidates, reserved, unowned = {}, set(), set()
+    for row, path in _candidates(points, cut.history):
+        if path == points.work_path(row):
+            reserved.add(row["work"])
+        stamp = checkpoint_pages.owned(path)
+        if stamp:
+            candidates[path] = row, stamp
+        else:
+            unowned.add(path)
+    cut.paths.update(unowned)
+    return candidates, reserved, unowned
+
+
 def run(points, *, apply):
     """Inspect a complete inventory before the first destructive operation."""
     from .recovery_inventory import Purpose, census, walk
@@ -134,21 +149,12 @@ def run(points, *, apply):
                 if row["generation"] in recent_generations(history):
                     points._pin_inputs(row, prompts)
             observe_history(report, points, history)
-            candidates = {}
-            reserved = set()
-            for row, path in _candidates(points, history):
-                if path == points.work_path(row):
-                    reserved.add(row["work"])
-                stamp = checkpoint_pages.owned(path)
-                if not stamp:
-                    keep.add(path)
-                    if "missing retirement ownership" not in report["retained"]:
-                        report["retained"].append("missing retirement ownership")
-                        if apply:
-                            report["status"] = "deferred"
-                            report["reasons"].append("Verified original retained without ownership attributes.")
-                    continue
-                candidates[path] = row, stamp
+            candidates, reserved, unowned = retirement_candidates(points, cut)
+            if unowned:
+                report["retained"].append("missing retirement ownership")
+                if apply:
+                    report["status"] = "deferred"
+                    report["reasons"].append("Verified original retained without ownership attributes.")
             # These packs may be partially installed. The exact retry
             # must finish them before either source can be retired.
             transactions = {}

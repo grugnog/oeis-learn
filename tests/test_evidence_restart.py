@@ -36,7 +36,6 @@ def test_private_schema_has_one_occurrence_projection():
         db.execute("CREATE TABLE selection_history(proposal TEXT PRIMARY KEY,history TEXT)")
         _native.create_evidence_store(db)
         assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='evidence_occurrences'").fetchone()
-        compact.enable_active(db)
         _native.install_occurrences(db)
         assert db.execute("SELECT type FROM sqlite_schema WHERE name='evidence_occurrences'").fetchall() == [
             ("view",)]

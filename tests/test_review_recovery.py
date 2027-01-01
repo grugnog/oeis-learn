@@ -5,11 +5,15 @@ from types import SimpleNamespace
 
 import pytest
 
+from fixtures.review import add_audit
 from fixtures.drivers import advance_check, drain_checks, open_groups
 from fixtures.receipts import affected_records, membership_events
-from oeis_learn import _native, attribution, matching, migration, publication, review, rewrite_failures
+from oeis_learn import migration_source
+from oeis_learn import historical_audit, _native, attribution, matching, migration, publication, review, rewrite_failures
 from fixtures.publication import create_history
 from oeis_learn.evaluation import CurrentArchive, unpack
+
+pytestmark = pytest.mark.usefixtures("review_occurrences")
 
 
 INDEX = "(program (return $index))"
@@ -24,8 +28,7 @@ def add(session, identity, entry=FIRST, *, structure=INDEX, missing=False, model
     binding = dict(structure=structure, assignment=[], executable=json.loads(_native.frozen_package(structure, [])))
     data = dict(binding=binding, history=None if missing else dict(original=binding),
                 origin=attribution.origin("independent"), model_version=model_version)
-    session.db.execute("INSERT INTO historical_audits VALUES(?,1,?,1,'pending','cap',0,10001,?,NULL)",
-                       (identity, entry, json.dumps(data)))
+    add_audit(session.db, identity, entry, data)
 
 
 def save(session):
@@ -89,7 +92,7 @@ def test_every_original_and_its_provenance_survive_reattestation(catalog, tmp_pa
         fill(old, [(8, ADD), (12, INDEX)], rules=["add-zero"])
         report = activate(old, new, 71)
         assert report["events"] == 2
-        rows = [migration.audit_data(new.db, raw, identity=key, reader=new.points.evidence)
+        rows = [historical_audit.read(new.db, raw, identity=key, reader=new.points.evidence)
                 for key, raw in new.db.execute("SELECT id,data FROM historical_audits")]
         assert {(a["history"]["original"]["structure"], a["attempt"]["model_version"]) for a in rows} == {
             (ADD, 8), (INDEX, 12)}
@@ -288,7 +291,7 @@ def test_pinned_predecessor_guides_activation_and_resumed_review(catalog, tmp_pa
     with pytest.raises(ValueError, match="predecessor"):
         migration.migrate(source, new, dest, stage=tmp_path/"stage", previous_catalog=new)
     migration.migrate(source, new, dest, preview["digest"], stage=tmp_path/"stage", previous_catalog=old)
-    earlier, = migration.history(dest)["retained"]
+    earlier, = migration_source.history(dest)["retained"]
     assert earlier["epoch"] == 1 and not earlier["includes_predecessors"]
     with CurrentArchive(new, dest) as run:
         assert run.saved["bundle"]["best_visible"] == {same: 1}
@@ -458,7 +461,7 @@ def test_unrelated_publication_preserves_lease_changed_input_requeues(catalog, t
         fill(session, [(51, INDEX)], entries=(SECOND,))
         target = unpack(first.results[0])["review"]
         assert target["universal"] and service.valid(target)
-        session.db.execute("UPDATE historical_audits SET data=json_set(data,'$.model_version',62)")
+        session.db.execute("UPDATE test_occurrences SET data=json_set(data,'$.model_version',62)")
         assert not service.valid(target)
         session.receive(first, reply)
         assert not session.db.execute("SELECT 1 FROM review_history").fetchone()
@@ -506,7 +509,7 @@ def test_larger_input_waits_while_smaller_work_fits(catalog, tmp_path):
         add(session, "one")
         add(session, "two", SECOND)
         large = hashlib.shake_256(b"large").hexdigest(24000)
-        session.db.execute("UPDATE historical_audits SET data=json_set(data,'$.origin.reference',?) WHERE id='one'",
+        session.db.execute("UPDATE test_occurrences SET data=json_set(data,'$.origin.reference',?) WHERE id='one'",
                            (large,))
         service = review.Service(session)
         review_request(service, operation="qualify", budget=12000)
