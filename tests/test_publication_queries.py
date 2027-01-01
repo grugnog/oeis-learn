@@ -19,6 +19,11 @@ def test_live_occurrences_match_emitted_history_including_withdrawals(catalog, t
         if layout == "without_partial_index":
             db.execute("DROP INDEX live_proposals")
         source = SimpleNamespace(db=db, publisher=owner)
+        if layout != "plain":
+            with pytest.raises(ValueError, match="missing installed evidence reader"):
+                list(migration._active_events(source))
+            # This fixture publishes only live proposals. Its sealed prefix is empty.
+            source.evidence = SimpleNamespace(envelopes=lambda: iter(()))
 
         def check(n):
             emitted = list(migration._active_events(source))

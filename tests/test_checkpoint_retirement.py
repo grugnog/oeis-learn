@@ -298,7 +298,7 @@ def test_interrupted_cleanup_repairs_owned_pack(catalog, tmp_path, missing, monk
         pages.archive(old, retire=False)
         (points.root/"pages"/(old.name+"."+missing)).unlink()
         with monkeypatch.context() as patch:
-            patch.setattr(checkpoint_rotation, "prepare", lambda *args: {})
+            patch.setattr(checkpoint_rotation, "prepare", lambda *args: ({}, None))
             live.publish({}, {}, lambda: 3)
         assert points.cleanup_report(apply=True)["status"] == "complete"
         assert not old.exists() and points.record(1, require_learner=False)[0]["generation"] == 1

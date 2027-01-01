@@ -308,9 +308,9 @@ def test_pinned_readers_use_same_verified_image(catalog, tmp_path, monkeypatch):
         original = points._verify_image
 
         def capture(self, *args):
-            publisher = original(*args)
+            publisher, proof = original(*args)
             seen.append(publisher.db)
-            return publisher
+            return publisher, proof
 
         def check(db):
             assert seen[-1] is db and points.cleanup_report(apply=True)["status"] == "deferred"

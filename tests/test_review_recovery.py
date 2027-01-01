@@ -413,11 +413,15 @@ def test_offline_checkpoint_interrupt_resumes_from_reported_commit(catalog, tmp_
     import subprocess
     import sys
 
-    root = catalog({k: [(n, n) for n in range(41)] for k in (FIRST, SECOND)})
+    # The child opens the same sharded history as a normal offline reviewer.
+    # Extending both originals leaves two independent checks outstanding.
+    entries = (FIRST, SECOND)
+    old = catalog({k: [(n, n) for n in range(40)] for k in entries}, name="prior", revision="old")
+    root = catalog({k: [(n, n) for n in range(41)] for k in entries})
     state = tmp_path / "state"
-    with CurrentArchive(root, state) as current:
-        add(current, "one")
-        add(current, "two", SECOND)
+    with CurrentArchive(old, tmp_path / "source") as before, CurrentArchive(root, state, epoch=2) as current:
+        fill(before, [(1, INDEX)], entries=entries)
+        activate(before, current, 1, previous=before.worker.verifier.reader)
         review_request(review.Service(current), operation="qualify")
         save(current)
     # Exit the whole publisher without running any finally blocks. The

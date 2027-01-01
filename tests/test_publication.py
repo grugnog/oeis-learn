@@ -448,8 +448,8 @@ def test_reattested_offers_and_withdrawals_count_each_winner_once(catalog, tmp_p
         assert len(offered) == 10
 
 
-@pytest.mark.parametrize("historical", [False, True])
-def test_only_the_attested_recipient_can_use_an_imported_origin(catalog, tmp_path, historical):
+@pytest.mark.parametrize("missing_links", [False, True])
+def test_only_the_attested_recipient_can_use_an_imported_origin(catalog, tmp_path, missing_links):
     from oeis_learn import publication
 
     snapshot, evaluate = evaluated(catalog, tmp_path)
@@ -462,13 +462,19 @@ def test_only_the_attested_recipient_can_use_an_imported_origin(catalog, tmp_pat
         receipts = publisher.publish(publication.prepare(group, checks))
         db.execute("INSERT INTO historical_audits(id,entry,verdict) VALUES(?,?,?)",
                    (origin["rng_ref"], SHORT, receipts[SHORT]))
-        if historical:
+        if missing_links:
             db.execute("DROP TABLE attested_links")
         else:
             db.execute("INSERT INTO attested_links VALUES(?,?,?)",
                        (receipts[SHORT], origin["id"], origin["rng_ref"]))
         fresh, checks = evaluate(2)
         assert publisher.publish(publication.prepare(fresh, checks)) == receipts
+        if missing_links:
+            with pytest.raises(ValueError, match="missing re-attestation links"):
+                publisher.training()
+            with pytest.raises(ValueError, match="missing re-attestation links"):
+                publisher.verdict(receipts[SHORT], supporting_only=True)
+            return
         assert publisher.training().origins == {
             (SHORT, IDENTITY): origin["id"], (LONG, IDENTITY): fresh.proposals[0]["id"]}
         for entry in (SHORT, LONG):

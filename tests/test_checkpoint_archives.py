@@ -442,7 +442,7 @@ def test_retry_rotation_after_partially_published_pack(catalog, tmp_path, monkey
                 # Defer preparation as well as retirement. A pin alone
                 # permits preparation, which would consume this fault early.
                 with monkeypatch.context() as hold:
-                    hold.setattr(checkpoint_rotation, "prepare", lambda *args: {})
+                    hold.setattr(checkpoint_rotation, "prepare", lambda *args: ({}, None))
                     live.publish({}, {}, lambda: 4)
                 report = points.cleanup_report(apply=True)
                 assert report["status"] == "deferred"
