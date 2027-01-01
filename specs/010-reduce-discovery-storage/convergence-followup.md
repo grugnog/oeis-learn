@@ -270,7 +270,7 @@ host contention. No worker deadline or scheduling policy changed.
 A final four-worker run on the installed `7b9d48a5` wheel passed all
 336 tests across `test_migration*.py`, `test_migrate_storage.py`,
 `test_storage_conversion.py`, `test_installed_evidence.py`,
-`test_evidence_continuation.py`, `test_storage_checkers.py` and the
+`test_evidence_continuation.py`, [archived checker tests](https://github.com/grugnog/oeis-learn/blob/5c8f0265f6bc30efb1ae8725d62730c676fa4dd0/tests/test_storage_checkers.py) and the
 integrity and rotation convergence suites. All nine failures from the
 initial run passed on retest. This targeted rerun covered the affected
 groups. The entire matrix was not repeated. These counts overlap.

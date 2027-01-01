@@ -155,8 +155,7 @@ def _resume(args, options, stop_at, report, record, progress):
     return preview
 
 
-def _reopen(catalog, destination, pins, check):
-    check("recovery restore")
+def _reopen(catalog, destination, pins):
     with closing(migration.CurrentArchive(catalog, destination)) as session:
         first = session.points.head
         if session.rejected or first["generation"] != 1:
@@ -165,7 +164,6 @@ def _reopen(catalog, destination, pins, check):
         if ordered != pins["ordered"]:
             raise ValueError("resumed order differs from the control")
         summary = session.saved["summary"]
-        check("recovery next save")
         session.publish(session.saved["bundle"], summary, lambda: summary["elapsed_seconds"])
         second = session.points.head
     points = state.RecoveryPoints(destination)
@@ -179,7 +177,6 @@ def _reopen(catalog, destination, pins, check):
         path = points.evidence_paths(unavailable)[-1]
         if not path.resolve().is_relative_to(destination) or path.stat().st_nlink != 1:
             raise ValueError("unexpected replica location")
-        check("recovery replica")
         missing = path.rename(destination.parent/"unavailable")
         try:
             with closing(migration.CurrentArchive(catalog, destination)) as session:
@@ -193,7 +190,7 @@ def _reopen(catalog, destination, pins, check):
     return [row["generation"] for row in copies]
 
 
-def recover(folder, pins, settings, *, commits, record, progress=True, space=None):
+def recover(folder, pins, settings, *, commits, record, progress=True):
     """Run one separate restart rehearsal. Never interrupt either measured arm."""
     report = dict(completed=False)
     start = time.monotonic()
@@ -202,21 +199,13 @@ def recover(folder, pins, settings, *, commits, record, progress=True, space=Non
         source, catalog, destination = folder/"source", folder/"catalog", root/"install"
         args = source, catalog, destination
         options = dict(settings, stage=root/"stage", layout="parquet")
-        if space:
-            options["reserve_bytes"] = space.reserve
-
-        def check(phase):
-            if space:
-                space.checkpoint(phase,options["stage"])
-
         preview = _resume(args, options, max(1, commits//2), report, record, progress)
         if preview["historical"] != pins["historical"] or preview["expected"] != pins["expected"]:
             raise ValueError("resumed preview differs from control")
-        saved = migration.migrate(*args, preview["digest"], stage=options["stage"], progress=progress,
-                                  reserve_bytes=space.reserve if space else 0)
+        saved = migration.migrate(*args, preview["digest"], stage=options["stage"], progress=progress)
         if saved["reconciled"] != pins["expected"]:
             raise ValueError("restored publication differs from control")
-        report["copies"] = _reopen(catalog, destination, pins, check)
+        report["copies"] = _reopen(catalog, destination, pins)
         record(report)
 
         # Relocate the complete retained predecessor. No missing files
@@ -225,7 +214,6 @@ def recover(folder, pins, settings, *, commits, record, progress=True, space=Non
         assets = preview["rollback"]["assets"]
         if any((retained_root/key).samefile(source/key) for key in assets):
             raise ValueError("dependent rollback files")
-        check("recovery rollback")
         rollback = retained_root.rename(root/"rollback")
         with migration._read(rollback) as restored:
             if restored.assets != assets:

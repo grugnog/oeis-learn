@@ -930,3 +930,35 @@ def test_long_position_growth_keeps_adjacent_costs_and_separates_changed_inputs(
     assert report["intervals"][1]["changed"] == ["revision", "settings"]
     assert report["intervals"][1]["marginal_per_event"] == {}
     assert report["marginal_per_event"] == {}
+
+
+def test_immutable_image_pages_charge_indexes_once(profile_cli, tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    path = tmp_path / "work.sqlite"
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript("""
+            CREATE TABLE items(value TEXT);
+            CREATE INDEX by_value ON items(value);
+            INSERT INTO items VALUES ('one'), ('two');
+        """)
+        size = db.execute("PRAGMA page_size").fetchone()[0]
+        available = db.execute("SELECT 1 FROM pragma_module_list WHERE name='dbstat'").fetchone()
+    before = path.read_bytes()
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        pages, indexes = profile_cli.report.table_pages(db)
+        if available:
+            assert pages["items"] == 2 * size and indexes == {"by_value": size}
+            assert sum(pages.values()) == len(before)
+        else:
+            assert pages is indexes is None
+
+        # Exercise the fallback even when this SQLite build includes dbstat.
+        class WithoutStats:
+            def execute(self, sql):
+                assert "pragma_module_list" in sql
+                return db.execute("SELECT 1 WHERE 0")
+
+        assert profile_cli.report.table_pages(WithoutStats()) == (None, None)
+    assert path.read_bytes() == before and list(tmp_path.iterdir()) == [path]

@@ -11,6 +11,37 @@
 > relocation, rollback, peak allocation by device and the 24-hour growth
 > horizon still need evidence. Retain the earlier decisions below.
 
+## Generation 48 through private restart
+
+T517 reconciles the retained reports for T426. The operator selected
+**SQLite working state, postings and recovery images with immutable
+sharded Parquet history**. The independent comparison requirements remain
+open. The selected layout does not by itself prove that a release meets them.
+
+| Evidence | Observation | Limit |
+| --- | --- | --- |
+| Original | Generation 48 at `18b930e4`, publication `9f2c82ec1decbe845622c0f960a508910aa91ebbdb956bb24ce7bca32f48dcac`. The source revision comes from `identity.producer` in the sealed review. | `f722d1cf` is a later code-review snapshot. Its diff from the producer contains only the constitution and Spec 008 files. Preserve the actual producing build for rollback. |
+| Preparation | `fde6f6ad`, four checkers, 128 rows × eight groups. The last committed ordinal is 29,970,545. Preflight and preparation took 163,672.248 s. Device 66306 recorded a peak delta of 48,075,915,264 bytes and a minimum of 938,302,521,344 free against 154,863,345,664 reserved. | These are observations through sealing. They cannot price an installation and subsequent rotation. |
+| Ordered history | 15,346,696 limited + 12,850,021 pending + 1,773,828 reusable = 29,970,545. No missing originals, changed splits or quarantined events. The old 733,938 winning structures and 7,110 entries remain available as history. | Pending history and mandatory jobs have different denominators. |
+| Current publication | 699,093 training winners and 7,027 donor entries. 34,845 winners and 83 entries withheld. The staged 701,768 verdicts map to 701,767 supported assignments. One repeated assignment differs in fuel only and accounts for one new supplier. | Distinct verdicts do not all earn additional credit. Held-out data, memory, policy and revision agree for this repeat. |
+| Learner and work | Model version 14,722,752, compact weights matched, 104 jobs, 13 converted fits, one transfer and no blockers. Preserve 117 unknown proposal versions. The [probe decision](convergence-migration.md#workstation-evidence-and-operator-choice) concerned 107 waiting samplers. | The collector inspects the stage. Execution and learning require a running copy. |
+| Apply | The operator recorded `installed`, 8,987.916 s, no blockers or cleanup. Apply reported 23,542,246,680 stage bytes. The review counted 23,548,658,531 logical and 23,608,524,800 allocated bytes for the whole sealed tree. | These measurements have different scopes. Keep the original pinned marker and review. No second conversion or install. |
+| Recovery | The first private restart published generation 2 after one update on 32 examples. A separate synchronous series reached generation 6 with a full history audit. The fixed-worker series reached generation 7. | [The corrected automatic run](convergence-recovery.md#workstation-state-and-next-action) at `5c8f0265` is pending. A stopped attempt proves no save or recovery. |
+
+The external review ZIP has SHA-256
+`d1789285ea38e3e5ddcb9d629eb2c61c78806771d5d948d7358c7e71c61bf9ac`.
+Keep it with the launch pins and receipts. The rollback inventory lists
+52 assets totaling 70,493,652,393 bytes. A return to the original will
+not merge later learning.
+
+**Still open.** T082/T276/T426 require the installed device peaks through
+the next save, the 24-hour growth forecast, independent fallback,
+relocation and rollback evidence on the real scale. The private series
+omits the rollback tree. T503/T512/T515 still require the reviewed
+automatic-worker report and the conditional follow-up on root costs.
+See [the cleanup dependencies](cleanup.md#phase-26-preparation).
+The historical records below precede these results.
+
 ## Status on 2026-12-28
 
 **Keep format 6 as the original.** Reuse the single private SQLite

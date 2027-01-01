@@ -6,6 +6,7 @@ from contextlib import closing, redirect_stdout
 import json
 import os
 from pathlib import Path
+import sqlite3
 import sys
 import tempfile
 import time
@@ -155,7 +156,7 @@ def trial(root, shape, events, saves, *, overlap_updates=None, periodic=False):
     from fixtures.storage_replay import learner_proof
     from oeis_learn import migration
     from oeis_learn.run import Run
-    from scripts.evidence_pilot import _image_pages
+    from scripts.profile_report import table_pages
 
     if shape not in ("repeated", "distinct") or events < 64 or saves < 1:
         raise ValueError("expected at least 64 events and one save")
@@ -194,7 +195,9 @@ def trial(root, shape, events, saves, *, overlap_updates=None, periodic=False):
         head = points.head
         if "ranges" in head:
             raise ValueError("expected standalone work image")
-        pages = _image_pages(points.work_path(head))[0]
+        uri = points.work_path(head).absolute().as_uri() + "?mode=ro&immutable=1"
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            pages, _ = table_pages(db)
         expected = learner_proof(run.learner, run.learning_rng, run.archive.view, start+1, start+steps)
 
     begin = time.monotonic_ns()

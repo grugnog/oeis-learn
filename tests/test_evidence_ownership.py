@@ -359,3 +359,21 @@ def test_checker_credit_and_actual_overlap(batch_size, limit, monkeypatch):
     assert report["peak_active"] == 0  # No real worker in this executor.
     progress.checker_usage.intervals.extend([(0, 2, 6), (1, 4, 5), (2, 6, 7)])
     assert progress.checker_usage.report()["peak_active"] == 2
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_checker_credit_during_real_preview(stopped_publication, tmp_path, workers):
+    pytest.importorskip("pyarrow.parquet")
+    from oeis_learn.migration_checks import IN_FLIGHT_BYTES, Usage
+    from oeis_learn.migration_io import Progress
+
+    old = stopped_publication
+    progress = Progress()
+    progress.checker_usage = Usage()
+    preview = migration.migrate(old.state, old.catalog, tmp_path/"new", stage=tmp_path/"stage",
+                                layout="parquet", workers=workers, progress=progress)
+    usage = progress.checker_usage.report()
+    assert usage["requests"] == preview["storage"]["inventory"]["events"] == 5
+    assert 1 <= usage["peak_active"] <= min(workers, usage["submitted"])
+    assert 0 < usage["peak_credit_bytes"] <= IN_FLIGHT_BYTES
+    assert not (tmp_path/"new").exists()

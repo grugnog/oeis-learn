@@ -7,7 +7,7 @@ guarded preparation, installation and [first restart](first-restart.md)
 are complete. Keep the launcher, checkout, driver files, image and input
 paths at `fde6f6ad` for the existing installation. Retain the preflight
 review, [external review](migration-review.md) and rollback files.
-Keep training stopped. Use the [three-save automatic-worker command](checkpoint-costs.md#workstation-procedure)
+Keep training stopped. Leave the private retry on `5c8f0265`. See the [three-save automatic-worker command](checkpoint-costs.md#workstation-procedure)
 for T503. Read [failure guidance](checkpoint-costs.md#diagnosing-a-stopped-trial)
 and [the current evidence and branch gates](convergence-recovery.md) first.
 The five-save synchronous and fixed-worker trials are complete.
@@ -20,66 +20,17 @@ Earlier commands remain here for reproduction. Local development needs no traini
 
 ### Workstation checker study
 
-Leave training stopped on the same format-6 save. Use a clean checkout
-and the input and output settings below if a new calibration is needed.
-The existing study does not need repeating before guarded preparation.
+The [completed study](convergence-migration.md#workstation-evidence-and-operator-choice)
+selected four checkers on this workstation. The portable default and
+the matched engine control still use one. The standalone calibration
+launcher has been retired. No repeat or resume is due.
 
-```bash
-git pull --ff-only && ./scripts/check-storage-hip.sh --retire-loop-probes
-```
-
-This checks eligibility for retiring optional loop samplers. The real
-archive and catalog are mounted read-only. No real sampler is retired.
-The study uses the workstation CPUs and the revision-pinned
-`storage-comparison` image. It needs no GPU, training loop or network
-inside the container. The private output filesystem must support SQLite
-journals, hard links, user extended attributes, atomic no-replace rename
-and directory sync.
-
-1. Authenticate the full stopped source, catalog and history. Compare
-   the rehearsal fingerprint. Review the prior 107 probes against the
-   actual waiting, dispatched and consumed records, ordered witnesses,
-   mandatory queues, converted fits and buffered prompts. Review bytes,
-   free inodes and margins including the next save. A space warning for
-   the full operation can coexist with a useful private sample. Integrity
-   errors and unresolved work stop the study.
-2. Draw up to 16,384 spread positions, excluding results from the
-   earlier two calibration cuts. Include related occurrences where
-   available. This reuses the rehearsal sampling method and can overlap
-   the third rehearsal. Keep only the chosen private cut. Check one
-   independent ordered control against eight fresh previews on that cut.
-   Test 1, 2, 4, 8, 8, 4, 2 and 1 checkers at 128 rows per group and
-   eight groups per shard. Compare whole preview time, CPU, memory,
-   phases and interior commits including early and late rates. Exclude
-   startup and flush only from the interior rate. Too few commits leave
-   that rate unavailable.
-3. Install only disposable copies in each layout, check independent
-   cold recovery, ordered evidence, scattered reads, continuation and
-   the following save. Interrupt a private build, exercise low-space
-   refusal and resume, check both recovery slots and compare rollback.
-   The sampled checkpoint uses a fixture learner and cannot demonstrate
-   full learner continuity or cover unsampled jobs.
-
-Allow roughly **25–45 minutes plus image setup** for this first
-screen. The historical full scan took 314 seconds. The added historical
-checks and data skew can extend this estimate. There is no elapsed-time
-cutoff. Keep the printed private directory and return only its
-`review.zip`. After interruption use
-`./scripts/check-storage-hip.sh --resume "$WORK"` with the same build,
-reserve, directory and inputs. The study repeats preflight and reuses
-complete positions. The v2 report binds the census, sample, settings and
-per-device allowance. Inspect `space_phase` at a pressure stop. Missing
-or damaged evidence with remaining private files requires a fresh
-workspace. Preserve the old one. An empty launch scaffold before the
-first record can retry. `concurrency` reports requests, submitted batches,
-batch sizes, peak outstanding futures, waiting and active intervals from
-monotonic timestamps and peak credited bytes. The parent RSS high water
-is sampled before independent export. Child RSS is the maximum for one
-waited-for child. Neither is a concurrent process-tree measurement.
-The original study predates these counters. A partial position restarts. The ZIP contains
-`checks.json`. Inspect `preflight.refusals` and `matches_prior_rehearsal`
-even if `status` is `complete`. No pins survive for full preparation.
-See [the decision boundaries](convergence-followup.md#remaining-decisions).
+For historical reproduction use the [original procedure](https://github.com/grugnog/oeis-learn/blob/f4f81606c3346f859a1105b54da00c1038d4a702/specs/010-reduce-discovery-storage/quickstart.md#workstation-checker-study)
+and a detached checkout of the **recorded** revision. Keep its image,
+settings and read-only inputs together. Do not pull a newer revision
+into that checkout. The later resume records belong to their own builds.
+See [the retained controls](cleanup.md#phase-26-preparation) for the
+distinction between checker calibration and the open engine comparison.
 
 ### Read-only format-6 preflight
 

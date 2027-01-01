@@ -3,20 +3,22 @@
 ## Workstation state and next action
 
 Keep the original format-6 publication and the installed generation 1 stopped.
-The next operator action is [one private three-save run](checkpoint-costs.md#workstation-procedure)
+The operator started [one private three-save run](checkpoint-costs.md#workstation-procedure)
 for T503. Preserve the migration workspace, local image, catalog, pins,
 external review, rollback data and previous reports. Do not repeat preparation
 or installation. The candidate runs on its own copy.
 
 | Revision | Evidence and its limit |
 | --- | --- |
-| `f722d1cf` | Producer of the format-6 source. The first admitted representative owns the solution tag. A subsequent training winner may have a different assignment. |
-| `fde6f6ad` | Pinned checker study, one preparation, [review](migration-review.md), installation and [private first restart](first-restart.md). The installation still starts at generation 1. |
+| `18b930e4` | Producer of the format-6 source. Earlier reviews used `f722d1cf`, which has identical runtime code. The first admitted representative owns the solution tag. A subsequent training winner may have a different assignment. |
+| `f4f81606` | Completed [checker study](convergence-migration.md#workstation-evidence-and-operator-choice) on a sample. |
+| `fde6f6ad` | One preparation, [review](migration-review.md), installation and [private first restart](first-restart.md). The installation still starts at generation 1. |
 | `a79cfa9e` | [Synchronous series](checkpoint-investigation.md) and complete imported-history audit. The trusted receipt identifies this exact report and installation. |
 | `791c3c89` | [Fixed-worker series](checkpoint-overlap.md) recovered generation 7. Its 125 concurrent updates out of 143 and 938 seconds paused describe a different workload from the synchronous series. |
 | `47b5ddf7` | Automatic sizing worked in the CPU rehearsal. The [workstation attempt](checkpoint-costs.md#diagnosing-a-stopped-trial) stopped after 1,472 seconds before restart. The last 89 updates in 300 seconds and minimum 654.3 GiB free do not identify the cause. |
 | `d1ac9a27` | Local diagnostic rehearsals. An injected evaluation exception tested reporting. It supplies no diagnosis of the workstation failure. |
-| `15faa4f5` | The next automatic run stopped on one [short catalog entry](checkpoint-costs.md#diagnosing-a-stopped-trial) while generation 2 was still pending. Use the corrected guard for the retry. |
+| `15faa4f5` | The next automatic run stopped on one [short catalog entry](checkpoint-costs.md#diagnosing-a-stopped-trial) while generation 2 was still pending. The run ended before publication. |
+| `5c8f0265` | [Corrected retry](checkpoint-costs.md#diagnosing-a-stopped-trial) in a separate checkout. The CPU rehearsal passed. The automatic HIP report is outstanding. |
 
 The [generation 48 census](convergence-migration.md#workstation-evidence-and-operator-choice)
 found 107 **waiting**, zero dispatched optional probes. Their retirement
@@ -69,12 +71,12 @@ checks because they take time would invalidate the measurement.
 
 | Decision | Evidence still needed |
 | --- | --- |
-| T503, T512 and T515 | Run the reviewed automatic-worker procedure once. Inspect selector hits, misses, keys and capacity, first replica, both rotations, concurrent updates, crossing batches, pauses, device allocation, exit, exact restart and a further update. Reproduce any diagnosed fault privately. If capture still materially exceeds the 60–120 second objective or throughput remains inadequate, test computing roots from the frozen standalone backup with coordinator-only marker sealing and compare roots and recovery. Keep that change conditional. |
+| T503, T512 and T515 | Review the corrected automatic-worker trial when it returns. Inspect selector hits, misses, keys and capacity, first replica, both rotations, concurrent updates, crossing batches, pauses, device allocation, exit, exact restart and a further update. Reproduce any diagnosed fault privately. If capture still materially exceeds the 60–120 second objective or throughput remains inadequate, test computing roots from the frozen standalone backup with coordinator-only marker sealing and compare roots and recovery. Keep that change conditional. |
 | T022 and T274 | Resolve the inconclusive same-build rate and tail controls, pairing, workload and calibration issues before interpreting release throughput. An ETA or pause objective cannot fail a useful result. |
 | T035, T043, T127 and T275 | Reconcile independent engine and geometry comparisons on held-out, equal-work inputs, including import, recovery, skew and peak storage. Preserve the difference between the generic control and the four checkers selected for this workstation. |
 | T058, T081 and T116 | Compare representative live work, load, pressure and endurance, including routine saves, synchronous exit and restart. Retain the reference result and failed or incomplete comparisons. SC-006 stays optional. Historical lookup latency is diagnostic. |
 | T082, T276 and T426 | Reconcile the **one existing migration** against the approved stage and installed identity. Still require per-device peaks through the next save, independent fallback and continued learning, relocated recovery, rollback and a supported 24-hour growth horizon. The short private trial cannot supply all of these. |
-| T352, T397, T427–T456, T083 and T175 | Once each dependency has closed, record keep/remove decisions, preserve the last reproducible evidence and get approval before Phase 26 retirement. Finish module separation, rerun validation and publish the selected defaults, limits, backups and release instructions. |
+| T352, T397, T427–T456, T083 and T175 | [Phase 26 preparation](cleanup.md#phase-26-preparation) covers independent CPU checks and retirement of the completed count study. Verify outstanding dependencies before further retirement. Finish module separation, rerun validation and publish the selected defaults, limits, backups and release instructions. |
 
 ## Branch reconciliation
 

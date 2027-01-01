@@ -63,23 +63,17 @@ def test_interruption_pressure_and_two_independent_saves(stopped_publication, tm
     old = stopped_publication
     before = inventory(old.state)
     pins = evidence_pilot.streamed_control(old.state.parent, 5)
-    from scripts.storage_checkers import _Space
-    report = dict(pins=dict(reserve=16<<20))
-    space = _Space(tmp_path, report)
     observed, floors = [], []
     migrate = migration.migrate
 
     def trace(*args, **kwargs):
-        floors.append(kwargs.get("reserve_bytes"))
+        floors.append(kwargs.get("reserve_bytes", 0))
         return migrate(*args, **kwargs)
 
     monkeypatch.setattr(migration, "migrate", trace)
-    initial = space.reserve
     result = recover(old.state.parent, pins, dict(workers=1, rows=1, shard_groups=2),
-                     commits=3, record=lambda row: observed.append(dict(row)), progress=False, space=space)
-    assert len(floors) == 4 and min(floors) >= initial and floors[1] > floors[2]
-    assert report["space_phase"] == "recovery rollback"
-    assert all(row["reserve_bytes"] >= 16<<20 for row in report["allowance"].values())
+                     commits=3, record=lambda row: observed.append(dict(row)), progress=False)
+    assert len(floors) == 4 and floors[1] > max(floors[0], floors[2], floors[3])
     assert result["completed"] and result["pressure"] == "stopped safely"
     assert result["committed"] == 2 and result["resumed"] == 3
     assert result["copies"] == [2, 1] and result["rollback"]
@@ -160,3 +154,27 @@ def test_recovery_failure_keeps_the_uninterrupted_comparison(stopped_publication
     assert not result["matched"] and result["cases"]["spread"]["matched"]
     assert result["recovery"] == dict(case="spread", committed=1, completed=False)
     assert result["growth"] is None
+
+
+def test_installed_image_breakdown_keeps_payload_and_free_pages(tmp_path):
+    path = tmp_path / "work.sqlite"
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript("""
+            PRAGMA auto_vacuum = NONE;
+            CREATE TABLE evidence_objects(kind TEXT, payload BLOB);
+            CREATE INDEX by_kind ON evidence_objects(kind);
+            INSERT INTO evidence_objects VALUES ('x', x'01'), ('x', x'0203'), ('y', x'04');
+            CREATE TABLE scratch(b BLOB);
+            INSERT INTO scratch VALUES (zeroblob(65536));
+            DROP TABLE scratch;
+        """)
+        size = db.execute("PRAGMA page_size").fetchone()[0]
+        free = db.execute("PRAGMA freelist_count").fetchone()[0]
+    before = path.read_bytes()
+    pages, indexes, objects, reusable = evidence_pilot._image_pages(path)
+    assert objects == {"x": [2, 3], "y": [1, 1]}
+    assert reusable == free * size > 0
+    if pages is not None:
+        assert pages["evidence_objects"] == 2 * size and indexes == {"by_kind": size}
+        assert sum(pages.values()) + reusable == len(before)
+    assert path.read_bytes() == before

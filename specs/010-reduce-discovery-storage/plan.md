@@ -10,8 +10,9 @@
 
 > **Cleanup plan.** [Phase 25](tasks.md#phase-25--cleanup-during-private-preparation)
 > removed unused code on `010-phase-24-local`. [Phase 26](tasks.md#phase-26--cleanup-after-verified-installation)
-> retires superseded systems after installation, recovery and the relevant
-> evidence decisions. See [the dependency inventory](cleanup.md) for what
+> now includes independent CPU checks and retirement of the completed
+> checker calibration. Defer all remaining system removals until the
+> recovery and comparison evidence is reconciled. See [the dependency inventory](cleanup.md) for what
 > must stay available until then. Keep the original migration build pinned.
 
 **Branch** `010-reduce-discovery-storage` · **Updated** 2026-12-31 · [Specification](spec.md)
@@ -27,7 +28,13 @@ Never substitute it for the migration build on an in-progress stage.
 Installation and the first private restart succeeded. Phase 27 measures [five private checkpoints](checkpoint-investigation.md).
 The migration build authenticates the original installation. The separate
 candidate receives only a disposable copy and the read-only catalog.
-Keep the existing backup strategy and defer Phase 26.
+Keep the existing backup strategy. The operator selected SQLite working
+state and sharded Parquet history. Retain no SQLite-only historical copies
+as supported installations. The tested format-6 importer will live at
+its pinned revision once recovery is confirmed. Keep the format-6
+producer, historical scoring, current readers and current-to-current
+activation. The running private trial owns a separate checkout at
+`5c8f0265`. Do not advance it as cleanup proceeds.
 
 **Input** [Workstation observations and code review](research.md) against
 [merged main](https://github.com/grugnog/oeis-learn/tree/14ddde5e363f8194d209e4d03cd57ccc47c42614).
@@ -48,8 +55,8 @@ See the [updated comparison](convergence.md#checker-count) and
 
 ## Summary
 
-**Migrate once from Spec 007 format 6 directly to Spec 010.** Production
-still uses the original format-6 save. The Spec 008 preview stopped
+**Migrate once from Spec 007 format 6 directly to Spec 010.** The original
+format-6 save remains stopped for rollback. The Spec 008 preview stopped
 before activation. Keep its [observations](research.md#two-observations-from-the-stopped-format-6-preview)
 as failure evidence. An expanded Spec 008 or 009 archive is neither
 required nor produced along the candidate path. Preserve the old save,

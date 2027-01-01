@@ -502,7 +502,7 @@ The installed arm must match its own source, catalog, order and templates.
 | --- | --- |
 | `fixture` | `scripts.storage_peak.sample`, producer label `02dd7c95` and catalog `pinned-fixture`. Confirm 401,000 events, 64 programs, results and representatives, and 4,820 missing originals. |
 | `held_out` | `fixtures.format6_cut.capture`, producer label `diagnostic`. Repeat the full inventory digest in `parent`, its publication in `parent_publication`, and use the parent's catalog and generation. Supply separate `selection` and `calibration` lists of SHA-256 identities by `rows`, `results` and `templates` in the same parent namespace. Check their disjointness and match each selected count. Keep the extraction log and verify the lists against the source privately. |
-| `full` | `scripts.profile_storage.format6_inventory`, the actual stopped producer `f722d1cf` and its catalog. The current review covers generation 48, 29,970,545 occurrences, 3,540,593 results and 34,837,741 templates. Stop and renew the approved pins and evidence for any different census. |
+| `full` | `scripts.profile_storage.format6_inventory`, the actual stopped producer `18b930e4` and its catalog. The current review covers generation 48, 29,970,545 occurrences, 3,540,593 results and 34,837,741 templates. Stop and renew the approved pins and evidence for any different census. |
 
 Review the importer independently of the layout and optional DuckDB
 decision. Both host and scope name the same `engine_review` digest.
@@ -738,8 +738,8 @@ continuation, donor choice or exactly-once feedback.
 Review the reserve, stopping phase, exclusions and retained sample
 before retry. Preserve ambiguous workspaces, damaged stages, unknown
 links and incomplete evidence for inspection. Follow the
-[recovery instructions](../quickstart.md#workstation-checker-study).
-The [checker tests](../../../tests/test_storage_checkers.py) cover local
+[archived instructions](../quickstart.md#workstation-checker-study).
+The [archived checker tests](https://github.com/grugnog/oeis-learn/blob/5c8f0265f6bc30efb1ae8725d62730c676fa4dd0/tests/test_storage_checkers.py) cover local
 faults. A small sample, file rehash count or SQL visit count cannot
 establish full duration, selected-layout viability, training throughput
 or approval for a one-time conversion.

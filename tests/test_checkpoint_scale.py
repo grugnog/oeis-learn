@@ -74,7 +74,10 @@ def test_private_verification_cannot_commit_after_the_writer_advances(tmp_path, 
         assert restored.db.execute("SELECT n FROM evaluation_counts WHERE key='later'").fetchone() is None
 
 
-def test_checkpoint_increasing_history_exercises_real_saves(tmp_path):
+def test_checkpoint_increasing_history_exercises_real_saves(tmp_path, monkeypatch):
+    import sys
+
+    monkeypatch.setitem(sys.modules, "scripts.evidence_pilot", None)
     pytest.importorskip("pyarrow.parquet")
     from scripts.checkpoint_scale import trial
 

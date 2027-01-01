@@ -115,7 +115,6 @@ jobs:
           bash -n scripts/run-hip.sh
           bash -n scripts/migrate-storage.sh
           bash -n scripts/storage-runtime.sh
-          bash -n scripts/check-storage-hip.sh
           python scripts/profile-hip.py --help
           python scripts/monitor-progress.py --help
           oeis-learn --help

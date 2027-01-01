@@ -28,7 +28,7 @@ and [Phase 15](#phase-15--sharded-history-training-reads-and-migration-readiness
 Earlier checkmarks remain scoped to their own evidence. The outstanding
 workstation and acceptance tasks below are separate.
 
-**Revised 2026-12-27.** Production still runs Spec 007 format 6.
+**Original migration scope on 2026-12-27.** Production used Spec 007 format 6.
 The only incoming migration is **format 6 directly to Spec 010**.
 Use Spec 008 verification and Spec 009 coordination for expected target
 behavior. Earlier paired examples remain test controls. T120–T129 below
@@ -1405,11 +1405,28 @@ to defer that specific deletion. Keep all earlier acceptance tasks open.
 
 **Goal.** Leave one supported implementation per selected operation and
 eliminate rejected writers, fallbacks, duplicate proofs and trial machinery.
-Start only after [the installation conditions](cleanup.md#conditions-for-phase-26)
-hold. This list assumes the selected SQLite working store with sharded
-Parquet history wins. Revisit the affected tasks with the operator if it
-does not. Keep retained facts, usable producer builds, exact replay and
-supported operations. No task authorizes removal of user data.
+The operator selected sharded Parquet history with SQLite working
+state and postings. Compact SQLite-only history copies are disposable.
+Preserve the format-6 source and tested builds for rollback and reproduction.
+Retire direct intake from the active tree after recovery is confirmed.
+Keep ongoing migration between current publications. No task authorizes
+removing user data, changing the installation or moving the protected PR.
+
+### Work authorized during the private checkpoint trial
+
+Run T517–T518 first. The six independent checks T428, T430, T437,
+T441, T445 and T451 can proceed against the selected path. Reuse existing
+fault cases. T446 can retire the completed checker-count study after
+pinning its last use and checking the surviving operators. Its counts are
+independent of the open engine and release comparisons. All other
+retirements still require [T426 and T427](cleanup.md#conditions-for-phase-26).
+Keep incomplete evidence visible. The following IDs continue after Phase 32.
+
+- [X] T517 Reconcile known installation results and open questions in `results.md`. Inventory the readers and launchers added in Phases 27–32. Verify the retained audit, installation, source and retry revisions. Keep T503/T512/T515 open for their actual evidence.
+- [X] T518 Pin the pre-cleanup control, dependencies, completed checker study, operator decisions and last use of each remaining experiment in `cleanup.md`. Verify full CPU checker, interruption, installation and reporting cases before pruning. No new performance trial.
+- [X] T519 Remove the dependency of `scripts/checkpoint_scale.py` on the historical pilot in T447. Give the shared SQLite page measurement one owner. Check table and index totals, unavailable page statistics, read-only behavior and the retained pilot's additional data.
+- [ ] T520 Audit consumers, documentation, CI, launchers and packaging for the removed group. Verify unchanged protected driver and audit inputs. Exercise installed Parquet compatibility, failed foreign approval and private recovery independently of the producer checkout.
+- [ ] T521 Validate the retained wheel and all local CPU groups in `tests/README.md`. Record results and exact remaining dependencies. Keep the workstation run on its pinned checkout and the final T453–T456 checks open until retirement is complete.
 
 ### Evidence and support decisions
 
@@ -1428,7 +1445,7 @@ supported operations. No task authorizes removal of user data.
 - [ ] T432 [US2] Remove compact SQLite-only history creation, compression, chunk resume and redundant commit branches from `src/oeis_learn/evidence_store.py` and `src/oeis_learn/migration_evidence.py`. Keep the selected `src/oeis_learn/evidence_parquet.py` path, SQLite postings, proof objects, range verification and live publication. Audit `crates/oeis-core/src/discovery/storage.sql` and `crates/oeis-core/src/discovery/objects.rs` for obsolete statements. Avoid schema churn or rewriting installed bytes. Preserve [data-model.md](data-model.md#object) `Object.identity`, `Object.payload`, `Object.layout` and `Object.shape`.
 - [ ] T433 [US2] Retire the alternate block reader, `_object_selection` dispatch and obsolete layout acceptance in `src/oeis_learn/evidence_store.py` and `src/oeis_learn/evidence_snapshots.py` once T427 accounts for every real consumer. Verify bounded duplicate and sparse reads, exact first divergence, transferred donors, missing shard and corrupt slot handling in `tests/test_storage_loading.py` and `tests/test_evidence_continuation.py` against independent expected records. Preserve [data-model.md](data-model.md#occurrence) `Occurrence.order`, `Occurrence.evidence` and `Occurrence.decision`.
 - [ ] T434 [US2] After engine selection, replace expanded-control calls in `tests/test_storage_parity.py`, `tests/test_migration.py` and `tests/fixtures/storage_oracle.py` with minimal independent expected facts and pre-change fixtures. Remove `migration_request.control`, `migration._convert`, unstaged expanded publication and the control-only worker threshold in `src/oeis_learn/migration_request.py` and `src/oeis_learn/migration.py`. Preserve the direct staged path and cold-process verification. Verify [data-model.md](data-model.md#verdict) `Verdict.identity`, `Verdict.check` and `Verdict.support`.
-- [ ] T435 [US2] Separate the completed format-6 intake decision from ongoing maintenance in `src/oeis_learn/migration_source.py`, `src/oeis_learn/format6.py`, `src/oeis_learn/migration_pending.py` and `crates/oeis-core/src/discovery/migration/legacy.rs`. Retire one-time conversion, calibration and optional legacy-probe disposition paths once their support ends. Prove producer verification, retained source scoring and rollback first. Keep `src/oeis_learn/evidence.py` reassessment, `history`, mandatory pending work, supported migration and repeated current-to-current activation. No blanket removal by name.
+- [ ] T435 [US2] Recheck the protected `observe_pins` hook in `scripts/migrate_storage.py` and optional `Usage` instrumentation in `src/oeis_learn/migration_checks.py` for removal with their final callers. Separate the completed format-6 intake decision from ongoing maintenance in `src/oeis_learn/migration_source.py`, `src/oeis_learn/format6.py`, `src/oeis_learn/migration_pending.py` and `crates/oeis-core/src/discovery/migration/legacy.rs`. Retire one-time conversion, calibration and optional legacy-probe disposition paths once their support ends. Prove producer verification, retained source scoring and rollback first. Keep `src/oeis_learn/evidence.py` reassessment, `history`, mandatory pending work, supported migration and repeated current-to-current activation. No blanket removal by name.
 - [ ] T436 [US2] Finish the migration portion of T397 after pruning. Keep coordination, locking and action selection in `src/oeis_learn/migration.py`. Consolidate remaining read, continuation, staging and completion responsibilities with `src/oeis_learn/migration_source.py`, `src/oeis_learn/migration_pending.py`, `src/oeis_learn/migration_stage.py` and `src/oeis_learn/migration_finish.py`. Eliminate private re-exports and duplicated predicates. Recheck fault injection, signal boundaries, binding to the producing build and repeated activation in `tests/test_migration_publication.py`.
 
 ### US3 — Strip experiments from live admission and learning
@@ -1448,8 +1465,8 @@ supported operations. No task authorizes removal of user data.
 ### US5 — Retire studies and keep routine profiling
 
 - [ ] T445 [P] [US5] Lock in supported reporting and offline recovery on small valid and invalid inputs in `tests/test_profile_accounting.py`, `tests/test_profile_recovery.py` and `tests/test_profile_review.py`. Separate any needed study reader from the detailed profiler. Preserve time budgets, pressure, storage, sampling, attribution and review, regroup and recover options. Keep independent ordered donor and page checks for [data-model.md](data-model.md#revieworder) `ReviewOrder.cut` and `ReviewOrder.page` in `tests/test_storage_read_mix.py`.
-- [ ] T446 [US5] After T427 and the last required check, pin and remove `scripts/check-storage-hip.sh`, `scripts/storage_checkers.py`, `scripts/storage_checker_records.py` and retired calibration and rehearsal paths in `scripts/storage_rehearsal.py`. Account for resume records and proof of preflight selection. Preserve runtime worker configuration, operator verification and any reader still needed by the supported command. Do not change checker count by deleting the study.
-- [ ] T447 [US5] Retire the historical launcher `scripts/pilot-storage.sh`, one-off comparisons in `scripts/storage_workstation.py`, `scripts/storage_peak.py`, `scripts/evidence_pilot.py` and `specs/010-reduce-discovery-storage/operation_probe.py` after T275 and the last operation decision. Preserve reproducibility of the two-group runs at a tested revision. Resolve `scripts/checkpoint_scale.py` and its page counter first. Move the page counter to its surviving consumer if T375/T394 still need it. Remove unused standalone stage and reader entry points in `src/oeis_learn/evidence_store.py` after the final caller retires.
+- [X] T446 [US5] After T518 and the last checker-count use, pin and remove `scripts/check-storage-hip.sh`, `scripts/storage_checkers.py`, `scripts/storage_checker_records.py` and checker-only calibration paths. Keep the distinct T275 comparison and its interruption and recovery checks in `scripts/storage_rehearsal.py`. Account for resume records and proof of preflight selection. Preserve runtime worker configuration, operator verification and any reader still needed by the supported command. Do not change checker count by deleting the study.
+- [ ] T447 [US5] Retire the historical launcher `scripts/pilot-storage.sh`, one-off comparisons in `scripts/storage_workstation.py`, `scripts/storage_peak.py`, `scripts/evidence_pilot.py` and `specs/010-reduce-discovery-storage/operation_probe.py` after T275 and the last operation decision. Preserve reproducibility of the two-group runs at a tested revision. T519 separates the page counter. Keep it for the surviving checkpoint consumer while T375/T394 need it. Remove unused standalone stage and reader entry points in `src/oeis_learn/evidence_store.py` after the final caller retires.
 - [ ] T448 [US5] After the final analytical choice, retire `scripts/evidence_queries.py` and the DuckDB and SQLite scanner extras in `pyproject.toml` unless a supported offline analysis actually uses them. Remove discarded flags and producers from `scripts/profile_storage.py`, `scripts/diagnose_storage.py` and `scripts/storage_cut.py`. Keep native selective reads and independently checked aggregate results. Preserve the PyArrow dependency of sharded history in the wheel installation instructions and `Dockerfile`.
 - [ ] T449 [US5] Complete the harness portion of T397 by pruning `scripts/compare_storage.py`, `scripts/storage_review.py` and `scripts/storage_study.py` after reference, held-out and review obligations finish. Delete unneeded modules completely. Separate any retained parsing, decisions and command dispatch. Remove obsolete build fingerprints, duplicate metrics and `scripts/profile_workload.py` helpers only after checking supported reports. Retain the selected measurement path and independent failure controls under [data-model.md](data-model.md#comparison) `Comparison.source`, `Comparison.design`, `Comparison.work`, `Comparison.samples` and `Comparison.decision`.
 - [ ] T450 [US5] Resolve remaining one-off consumers in `scripts/collect_migration.py`, `scripts/verify_migrated_run.py` and `scripts/checkpoint_scale.py`. Retire each completed exercise with its evidence and command pinned once install, rollback, save-proof and release users finish. Keep reusable functions only in the supported command that needs them. Confirm `scripts/storage_runtime.py` and `scripts/storage-runtime.sh` still supply every surviving operator and image check.
@@ -1461,7 +1478,7 @@ supported operations. No task authorizes removal of user data.
 
 ### Final integration, documentation and release checks
 
-- [ ] T453 Audit `tests/test_storage_comparison.py`, `tests/test_storage_workstation.py`, `tests/test_storage_checkers.py`, `tests/fixtures/storage_replay.py`, `tests/fixtures/storage_oracle.py` and the remaining pilot, migration and recovery tests. Delete tests of removed interfaces, fixture builders, snapshots and mocks with no surviving purpose. Consolidate equivalent cases while preserving corruption, isolation, negative performance controls, independent truth and realistic installed coverage. Confirm no hidden imports of archived scripts.
+- [ ] T453 Recheck the T446 removal and audit `tests/test_storage_comparison.py`, `tests/test_storage_workstation.py`, `tests/fixtures/storage_replay.py`, `tests/fixtures/storage_oracle.py` and the remaining pilot, migration and recovery tests. Delete tests of removed interfaces, fixture builders, snapshots and mocks with no surviving purpose. Consolidate equivalent cases while preserving corruption, isolation, negative performance controls, independent truth and realistic installed coverage. Confirm no hidden imports of archived scripts.
 - [ ] T454 Reconcile installed entry points, release wheels, features, mount lists, CI commands and container stages in `pyproject.toml`, `Dockerfile`, `.dockerignore`, `.github/workflows/cpu.yml`, `.github/workflows/workstation.yml` and `tests/README.md`. Check `scripts/run-hip.sh`, `scripts/profile-hip.py` and `scripts/migrate-storage.sh` with their actual dependencies, including any pinned-only instructions. Remove unused optional tools, obsolete targets and skips for retired experiments. Verify ordinary training does not load the study harness.
 - [ ] T455 Complete T083/T175 documentation in `README.md`, `specs/010-reduce-discovery-storage/quickstart.md`, `specs/010-reduce-discovery-storage/plan.md` and `specs/010-reduce-discovery-storage/contracts/storage.md`. Give one current procedure per supported operation, exact support matrix, backup inventory, space forecasting, pressure handling, retirement decisions, pinned historical reproduction and rollback limits including loss of post-cutover learning. Reconcile `specs/010-reduce-discovery-storage/contracts/native.md` with the selected engine.
 - [ ] T456 Run the cleaned installed build through `tests/README.md`, selected operational parity, local performance and independent recovery checks. Compare new, imported and reactivated saves with the pre-cleanup control, challenge a retired option and verify no mutation. Record full diff and per-file review, remaining dependencies, measured evidence and open platform decisions in `specs/010-reduce-discovery-storage/results.md`. Close T083/T116/T175/T352/T397 only for verified scope. Keep unresolved acceptance gates open and request the smallest remaining authorized workstation check before adoption.
@@ -1473,7 +1490,7 @@ source, order, membership, scoring and replay results before
 retiring any executable command. Keep the remaining Phase 25 changes in
 small, independently reversible commits on the separate branch.
 
-| Story | Phase 25 after T409 | Phase 26 after T425, verified installation and T426 → T427 | Independent acceptance check |
+| Story | Phase 25 after T409 | Phase 26 retirement order, subject to the exceptions above | Independent acceptance check |
 | --- | --- | --- | --- |
 | US1 | T410 alongside T413 | T428 → T429 alongside T430 | Read-only forecast still explains allocation, reserve and unknowns on both volume arrangements. |
 | US2 | T411 → T412 after T410, T413 → T414 alongside T417 | T430 alongside T428, then T429 + T430 → T431–T436 | Selected producer bytes open, reactivation preserves exact evidence, rejected operations leave no writes. |
@@ -1482,19 +1499,20 @@ small, independently reversible commits on the separate branch.
 | US5 | T419, T420 and T421 in parallel, join T410 + T412 → T422 | T445 alongside T437, then T446–T450 after relevant decisions | Known regressions and insufficient evidence remain distinguishable. Real lookup results and detailed profile review, recovery and regroup still agree. |
 | US6 | T423 alongside T411 | T451 alongside T445, then T452 | Exact history and supported estimates survive restoration, labels remain truthful, learning is unchanged. |
 
-Join all Phase 25 groups at T424 → T425. Phase 26 needs a **separate**
-installation and evidence decision even when T425 passes. After the
+Join all Phase 25 groups at T424 → T425. Phase 26 preparation and
+the completed checker study have separate authorization. Keep T426 →
+T427 for remaining systems. After the
 parallel tests, remove consumers and providers together. Coordinate
 T429–T433 with T447–T448, T434 and T443 with their pilot callers, T438–T440
-with the study fixtures and T452 with T448–T449. Run T445 before removing
-any measurement path. Preserve a control until its last qualified use.
+with the study fixtures and T452 with T448–T449. Run T445 before removing any
+remaining measurement path. Preserve a control until its last qualified use.
 Serialize work on common files and run timings alone. Join the retained
 paths at T453 → T454 → T455 → T456. A blocked retirement stays open with
 the precise consumer and evidence still needed.
 
 ## Phase 27 — Checkpoint cost on the installed archive
 
-Run this phase on `010-phase-24-local` before gated Phase 26. Use the installed
+Run this phase on `010-phase-24-local` before the gated removals in Phase 26. Use the installed
 generation only as read-only input to a private copy. Preserve the operator's
 checkout, image, original, rollback, independent recovery pair and release
 decisions. The previous one-save result is a starting point. It includes

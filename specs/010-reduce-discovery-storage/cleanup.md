@@ -10,7 +10,9 @@
 
 [Phase 25](tasks.md#phase-25--cleanup-during-private-preparation) was completed on
 `010-phase-24-local`. [Phase 26](tasks.md#phase-26--cleanup-after-verified-installation)
-requires T426, explicit approval and the remaining comparison evidence. Both phases retire **code**. Neither grants permission to install,
+now includes preparatory tests and the completed checker study. The
+remaining removals depend on T426, T427 and the relevant comparison
+evidence. Both phases retire **code**. Neither grants permission to install,
 change the selected run, discard data, prune an image, expire a backup or
 delete a study directory.
 
@@ -104,8 +106,8 @@ imports. Recheck consumers before the next round of deletions.
 | --- | --- | --- |
 | Original format-6 SQLite archive, lineage, learner and scoring assets | Stopped reader, validation of original facts, rollback to producer | Preserve source and independently usable producer. Separate one-time conversion from evidence still interpreted by current readers. |
 | Fresh working database and compact active SQLite publication | Admission, queue, mutable training data, live additions, statistics, lookup and checkpoint restoration | Keep. A clean start and an imported start have different initial facts. Exercise both. |
-| SQLite index and postings alongside immutable Parquet shards | Selected history, ordered reads, donor lookup, repack and independent recovery copies | Keep together if accepted. Test copied saves with no access to the original paths. |
-| Compact SQLite **history payload** | Second installed layout, current generic migration default and matched control | Keep through selection. On a Parquet decision remove the alternate creator, SQL payload path, lookup branch and selectors. Account for real retained artifacts before deleting any required reader. |
+| SQLite index and postings alongside immutable Parquet shards | Selected history, ordered reads, donor lookup, repack and independent recovery copies | Keep together as selected. Test copied saves with no access to the original paths. |
+| Compact SQLite **history payload** | Second installed layout, current generic migration default and matched control | No supported installation depends on this payload. Retire the alternate creator, payload reader and selectors after the T275 control and final inventory. |
 | `inline` and `shared` standalone study layouts | Early [size controls](import.md), disposable `--evidence-stage` and a test matrix | Removed in Phase 25. Neither was an approved installation layout. Current records still use inline details and shared objects. |
 | Expanded conversion, standalone stores and backup trials | Independent control, recovery exercises, installed versus standalone probes | Keep isolated through their last open comparisons. Retire the creation and dispatch code together in Phase 26. Keep small independent expected results and failure cases. |
 | Current-to-current activation, selective reads, historical inspection and scoring | Catalog or policy changes, existing history and new discoveries | Keep a single path for each operation. Current activation is also a consumer of the migration modules. |
@@ -136,17 +138,20 @@ remains in this directory until the installed comparison is settled.
 
 ### Dependencies worth checking before deleting a runner
 
-- `scripts/checkpoint_scale.py` imports `_image_pages` from `scripts/evidence_pilot.py`.
-  `storage_peak.py` and `storage_checkers.py` use the pilot too. Keep the
-  needed measurements in one place until each consumer retires.
+- `scripts/checkpoint_scale.py` and `scripts/evidence_pilot.py` now share
+  `profile_report.table_pages`. Both read closed SQLite images with
+  `mode=ro&immutable=1`. Index bytes belong to the owning table. Unavailable
+  `dbstat` yields unknown totals. Only the pilot scans object counts and
+  payload lengths and measures reusable pages. `storage_peak.py` still
+  needs the pilot for the engine comparison.
 - `scripts/profile_capture.py` calls `profile_report.storage_cut`. The separate
   `scripts/storage_cut.py` validates comparison inputs for `compare_storage`,
   `storage_study` and `storage_review`. Preserve full `profile-hip.py` capture,
   report, regroup, recovery and storage accounting.
 - `storage_runtime.py` and `storage-runtime.sh` serve the protected operator.
   `verify_migrated_run.py` also depends on runtime and collection code.
-  `check-storage-hip.sh` and `pilot-storage.sh` are study launchers.
-  The protected build can still need the same image target and driver files.
+  `pilot-storage.sh` still needs the comparison image target. Keep the
+  four original drivers byte-identical in the installation checkout.
 - `state.py` can select split recovery from an existing head even when the
   creation flag is false. `checkpoint_pages.archive` also serves retired
   checkpoints. `evidence_snapshots.save` and `restore` are standalone trials.
@@ -157,8 +162,66 @@ remains in this directory until the installed comparison is settled.
   the selected format, including historical evidence, after retiring a writer.
   Check Rust registrations, embedded SQL and wheel contents as well as imports.
 
+## Phase 26 preparation
+
+**Scope.** The operator approved two support decisions. Keep sharded
+Parquet as the sole supported history payload and SQLite as the active
+database, posting store and recovery image. The compact SQLite-only
+history copies are disposable comparisons. Retire direct format-6 intake
+from the current tree after confirmed recovery. Preserve historical
+evidence, replay, scoring and current-to-current activation. No operational
+data expires as a result of these decisions.
+
+**Checkpoint builds.** The [installed evidence](results.md#generation-48-through-private-restart)
+identifies generation 48 and its format-6 producer
+[`18b930e4`](https://github.com/grugnog/oeis-learn/tree/18b930e41ef9556022f1a16e3e7dde026abc126b).
+Preserve that build and its guest, dependency versions, catalog, scoring
+assets and original state together. Keep the `fde6f6ad` image, drivers,
+paths, approved stage, installation and rollback tree for one-time
+reproduction. The [earlier audit and fixed-worker trial](convergence-recovery.md#workstation-state-and-next-action)
+have different reader identities. Keep their original reports. The
+automatic retry runs in a separate checkout at
+[`5c8f0265`](https://github.com/grugnog/oeis-learn/tree/5c8f0265f6bc30efb1ae8725d62730c676fa4dd0).
+That commit is also the tested control before this cleanup. Preserve the
+matching Rust toolchain and guest, Cargo.lock, Python wheel and test and
+storage dependencies from that revision. Reproduce a report with the
+actual image or installed wheel that produced it.
+
+**Last use of checker calibration.** The [original launcher](https://github.com/grugnog/oeis-learn/blob/f4f81606c3346f859a1105b54da00c1038d4a702/scripts/check-storage-hip.sh)
+ran at `f4f81606` with `--retire-loop-probes`, read-only source and
+catalog, a private volume and the revision-matched CPU comparison image.
+Its `review.zip` SHA-256 is
+`5efd6611576e8a01d2f69e5120741ff8f784a715163172106f473b406510abe8`.
+The recorded preflight matched the rehearsal. All eight arms completed
+without failures. The 16,384 requested positions included 18,122 events
+with related occurrences. Interruption, storage pressure, resume, both
+copies and private rollback passed. The [count decision](convergence-migration.md#workstation-evidence-and-operator-choice)
+selects four on this host. Keep one as the portable default and as the
+engine control. There is no unfinished position to resume in that report.
+
+The newer study and its resume validation remain reproducible with the
+[pre-cleanup code](https://github.com/grugnog/oeis-learn/tree/5c8f0265f6bc30efb1ae8725d62730c676fa4dd0/scripts).
+Use each workspace's own recorded revision. Preserve its original files
+and never translate an old approval into a new one. The launch, ZIP and
+resume code, calibration-only capacity callbacks, tests and CI invocation
+can retire together. The independent rehearsal still exercises real
+low-space refusal, interruption and fallback. The generic operator keeps
+reserve checks, explicit checker selection and progress. Its protected
+`observe_pins` argument and the package's optional checker counters are
+tied to pinned inputs. Revisit both with T435 after the last importer use.
+Real single and multiprocess preview coverage remains in
+[test_evidence_ownership.py](../../tests/test_evidence_ownership.py).
+
+| Remaining consumer | Last required use |
+| --- | --- |
+| `collect_migration.py`, `verify_migrated_run.py`, `checkpoint-series.sh`, `checkpoint_overlap.py`, `reviewed-audit.json`, the restart and migration drivers | T503/T512/T515 and T426. Authenticate the original image, source, installed identity and audited history. Verify actual automatic saves, overlaps, shutdown and independent recovery before T450. |
+| `checkpoint_scale.py`, paired and range fixtures, recovery readers | T375/T394 and T441–T444. Resolve measured verification and rotation costs. Keep all data-driven readers for real packs and retained scoring assets. |
+| `pilot-storage.sh`, `storage_workstation.py`, `storage_rehearsal.py`, `storage_peak.py`, `evidence_pilot.py`, installed and expanded controls | T035/T043/T127/T275. Preserve earlier 128 × 2 evidence, matched 128 × 8 **one-checker** import, pressure, independent restore, continuation and operation comparisons through T447. The count study cannot settle this comparison. |
+| Rate, live, variety and offline analysis tools | T022/T274, T058/T081/T116 and the reporting and analysis choices. See the [command inventory](#retirement-order-for-study-commands). Retain the detailed profiler and operator diagnostics. |
+
 ## Conditions for Phase 26
 
+The following gates apply to the remaining system removals.
 Use the [existing decision record](local-recovery.md) and the
 [measurement contract](contracts/measurement.md). Record evidence links,
 producer and reader revisions, owners and decisions in the existing results
@@ -203,10 +266,9 @@ registry is needed.
 - With sharded Parquet accepted, use one physical historical payload writer.
   Make the generic CLI, direct API, operator, estimates, resume and approval
   validation agree. Reject obsolete explicit settings and wrong seals
-  without mutating the destination. If another format wins, document the
-  decision and invert the relevant retirement list before work starts.
-- Prefer a pinned, tested reproduction path for a completed one-time import
-  if no further direct imports are required. Keep the migration
+  without mutating the destination.
+- Use the pinned, tested build for one-time import reproduction once
+  recovery and final comparisons are complete. Keep the migration
   command for ongoing maintenance, the original producing reader, exact
   verification, scored generations and rollback. Never infer that a
   pinned importer can substitute for reading a current save.
@@ -237,10 +299,7 @@ same helper, move its caller first. Delete the module when its last use ends.
 | `--rate-calibration`, `--matrix`, `--trace-groups` and `--throughput` | Keep the controls and default paced or burst pilot for T022/T274 and the matched release decision. Then retain only the measurement interface still required by T175. Preserve reference records and reproduce retired experiments at their pinned build. |
 | Guarded launch, migration review and first restart | Keep the exact original driver through retry and approved apply. Keep probe decisions bound to real reviewed inputs. Rehearse rollback and supported maintenance before retiring any one-time operator tool. |
 
-Record two explicit support decisions at T427. If all compact SQLite-only
-artifacts are disposable and no outstanding stage relies on them, remove
-both its history writer and reader. If another direct format-6 migration
-will be needed from the current tree, retain the single verified importer.
-Otherwise keep its tested, pinned build for reproduction and rollback.
-Until those facts are established, keep the affected readers and commands
-available. Neither decision affects Phase 25.
+T427 must confirm the [approved scope](#phase-26-preparation) against
+the remaining inventory before each retirement. A newly discovered real
+consumer or unidentified stage keeps its reader until reconciled.
+Preserve the working installation and its rollback path throughout.

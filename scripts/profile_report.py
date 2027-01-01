@@ -1293,6 +1293,21 @@ def storage_category(role, parts):
     return _categories()(role, parts)
 
 
+def table_pages(db):
+    """Count indexes with their owning table. Return unknown totals without dbstat."""
+    if not db.execute("SELECT 1 FROM pragma_module_list WHERE name='dbstat'").fetchone():
+        return None, None
+    pages, indexes = Counter(), {}
+    for name, table, kind, size in db.execute("""
+            SELECT d.name, coalesce(s.tbl_name, d.name), s.type, sum(d.pgsize)
+            FROM dbstat d LEFT JOIN sqlite_schema s ON s.name = d.name
+            GROUP BY d.name"""):
+        pages[table] += size
+        if kind == "index":
+            indexes[name] = size
+    return pages, indexes
+
+
 def storage_cut(roots, work=None, *, seen=None, pins=()):
     """Full stopped cut. First declared owner wins across overlapping roots."""
     seen, volumes = set() if seen is None else seen, {}

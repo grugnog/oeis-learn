@@ -590,10 +590,10 @@ scan or guarded start. The default is one. The workspace records the
 count for retries. Installation requires a separate decision.
 Do not chain conversions through an intermediate archive.
 
-For a combined CPU calibration and recovery rehearsal on the workstation,
-use [the checker study](specs/010-reduce-discovery-storage/quickstart.md#workstation-checker-study).
-It only installs disposable samples. Review its findings before authorizing
-any work on the full archive.
+The [completed checker study](specs/010-reduce-discovery-storage/quickstart.md#workstation-checker-study)
+selected four workers for the original workstation. Keep the pinned
+checkout and installation for that run. The private restart trial uses a
+separate copy and does not require another conversion.
 
 A blocked scan may list optional legacy loop probes. Inspect the waiting
 and dispatched counts. If you choose to retire **only** the authenticated
@@ -607,8 +607,8 @@ reader and independent backup until a separate cutover decision.
 For local operation, use the same staged workflow for a fresh current
 run or a later catalog activation. Choose the paths once. `--stage` must be a private
 sibling on the destination filesystem. Use the installed `storage` extra
-for Parquet. The workstation image includes it. SQLite-only operation
-needs no Arrow dependency.
+for Parquet. The workstation image includes it. Select `--layout parquet`
+explicitly while the SQLite-only comparison is still available.
 
 ```bash
 args=(--state "$OLD" --catalog "$CATALOG" --destination "$NEW" --stage "$STAGE" --layout parquet --workers 1)
