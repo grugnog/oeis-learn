@@ -195,7 +195,7 @@ From the repository on the same workstation, use a temporary checkout.
   set -euo pipefail
   git fetch origin 010-phase-24-local
   trial=$(mktemp -d)
-  git worktree add --quiet --detach "$trial" FETCH_HEAD
+  git worktree add --quiet --detach "$trial" 4c0622144c0fc9084d488ee01abe001a0849883b
   trap 'git worktree remove "$trial"' EXIT
   root=${OEIS_STORAGE_ROOT:-$HOME}
   log=$(mktemp "$root/oeis-checkpoint.XXXXXXXX.log")
@@ -251,8 +251,8 @@ has no authority to train on the installation or modify the rollback.
 
 If the checkpoint trial succeeded and the profile was interrupted,
 replace `--profile` with `--profile-only` on the **same revision** and
-output. If the branch advanced, substitute the original commit for
-`FETCH_HEAD` in the worktree command. The profile checks its own inputs
+output. This command pins the measured revision even if the branch
+advances. The profile checks its own inputs
 and reuses matching completed passes. It cannot certify a checkpoint trial.
 
 Budget **80–100 minutes** for validation including a typical build

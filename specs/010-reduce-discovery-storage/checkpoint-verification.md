@@ -433,10 +433,47 @@ All four scheduled CPU receipts were reusable without training again.
 The short ordinary interval and missing host perf and py-spy limited
 coverage. This was a functional check, not a rate comparison.
 
-The short Python measurement had queued work and zero completed slices.
+The first short Python measurement had queued work and zero completed slices.
 A separate two-recipient regression exercised real worker replies,
 transaction commits and trace readback. The review tests also cover
 redaction, interval bounds, verification and SQL deltas, deferred
 settlement, sparse sampling and the HIP gate. The training trace may
 stop late if the first optimizer boundary after the deadline is late.
 The separate ROCm marker check remains time bounded.
+
+
+The follow-up at `4c062214` used the release wheel from `f6427e96`.
+The package and native sources are identical. It measured a longer
+Python interval on a fresh migration. The portable review contained 806
+completed slices (566 fresh, 107 group and 133 check) over five reporting
+intervals. Four dispatches predated the interval. The totals agreed
+with both the SQL reply item count and the sum of exported interval
+counts. The 832 positions illustrate why a slice count is a different
+quantity. Running the command twice reused all four receipts. A changed
+checkout refused that reuse during the earlier development pass.
+
+A separate CPU container rehearsal of the three-checkpoint controller
+injected delays in independent verification to exercise overlap. It
+recorded 34 optimizer updates and 1,081 examples, verified the 640-event
+original and checked fresh continuation and input isolation. This local
+adapter used Docker with the candidate wheel and a fixture-specific
+receipt. The hardware run uses Podman and the actual installation receipt.
+
+### Local validation
+
+All 2,042 non-HIP Python cases passed across the installed-wheel runs.
+The storage build at `fcb13ae7` passed 1,932 parallel and 52 transport
+cases. After adding the opt-in timing callback, the `f6427e96` wheel
+passed 144 focused cases including all nine new profiler cases, 47 serial
+cases including the 8,193-owner restart test, offline AMD compilation
+and five interpreter cases. Counts overlap. The serial calibration test
+exceeded its deadline under concurrent compilation and passed in isolation
+with the original limit. Triton warned about its future floating-point
+fusion default. No numerical setting changed.
+
+The workspace passed 136 Rust tests and 29 PyO3 library tests. Shell
+syntax, installed guest execution outside the checkout, reader and
+native pins, both prior workstation receipts and the diff were checked.
+Two hardware tests remain outside local CPU coverage. No device result,
+adoption, deletion of prior state or release decision follows from this
+rehearsal. Keep T082, T276 and T426 subject to their workstation evidence.

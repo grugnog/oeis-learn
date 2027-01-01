@@ -1753,7 +1753,7 @@ installation, rollback and two independent resumable saves intact.
 - [X] T533 [US3, US4, US5] Trace the long frozen evidence expansion in `publication.py`, `training_seal.rs` and the compact views. Test repeat, one-change and cold expansions against uncached public roots. Improve measured work or attribution where safe, check the controller and profiler and preserve complete rejection on corruption.
 - [X] T534 [US4] Compare 16 and 64 KiB recovery frames on matching real SQLite images and both HIP samples. Include initial and incremental allocation, index, pack, validation, reconstruction, corruption and dependency costs. Record a decision under SC-006. Leave the public format unchanged without separate approval.
 - [X] T535 [US4, US6] Exercise a relocated private conversion through rotating saves, independent latest and fallback continuation, offline historical replay and scoring, and rollback to the unchanged source. Check pressure and failure handling and reconcile bytes through another save. Separate local evidence from the workstation requirements of T082, T276 and T426.
-- [ ] T536 [US4, US5] Reconcile documentation and reader eligibility, validate the installed wheel, Rust workspace, non-HIP Python suites including endurance and offline kernels, and check branch and fixture isolation. Commit and push only `010-phase-24-local`.
+- [X] T536 [US4, US5] Reconcile documentation and reader eligibility, validate the installed wheel, Rust workspace, non-HIP Python suites including endurance and offline kernels, and check branch and fixture isolation. Commit and push only `010-phase-24-local`.
 
 ### Whole-system profile follow-up
 
