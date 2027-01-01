@@ -48,6 +48,7 @@ FAMILIES = re.compile(
     r"verified_(?:files|file_bytes|integrity_ns|imported_events|imported_blocks|template_keys|template_logical_bytes)|"
     r"reused_verified_file_bytes|evidence_(?:written|reused)_bytes|new_work_image_bytes|bundle_written_bytes|"
     r"evidence_(?:(?:inventory|bounds|paths|metadata|digest|copy)_ns|digest_hits|digest_misses|repairs|files)|"
+    r"checkpoint_(?:ledger|references|pack)_(?:cpu_ns|in_blocks|out_blocks)|"
     r"checkpoint_(?:queued_bytes|(?:background|background_cpu|wait|settle|verification_lag)_ns|"
     r"(?:packing|deferred|outstanding|reclaimed)_(?:bytes|allocated_bytes|unknown)|defer_(?:proof|reader|inventory|replacement))|"
     r"settle_(?:recheck|training|export|commit|retire)_ns|range_(?:frames|(?:written|reused|changed|index)_bytes)|"
@@ -78,7 +79,7 @@ CHECKPOINT_COSTS = {"bundle_replica", "verify_live_steps", "freeze_ledger", "sql
                     "verify_fallback", "verify_new", "archive_ranges", "verify_ranges",
                     "publication_roots", "publication_inputs", "publication_expand", "publication_membership",
                     "verify_references", "evidence_pair", "verify_imported", "verify_ledger",
-                    "verify_transition", "verify_publication", "verify_steps", "verify_training", "retire"}
+                    "verify_transition", "verify_publication", "verify_steps", "verify_training", "verify_projection", "retire"}
 SITES = ("allocation", "qualification", "simplification", "solving", "fitting", "execution", "data",
          "supervision", "scheduling", "shared_execution", "retained", "sqlite", "z3_integer", "anonymous", "extension",
          "worker", "training", "generation", "wait", "unresolved")

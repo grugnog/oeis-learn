@@ -262,6 +262,24 @@ impl Cursor {
     }
 }
 
+/// Only content receipts move between the writer and a standalone
+/// checkpoint reader. Neither the SQLite connection nor its callbacks do.
+#[pyclass(frozen)]
+#[derive(Default)]
+pub(crate) struct SelectorReceipts(Mutex<super::active::OfferChecks>);
+
+#[pymethods]
+impl SelectorReceipts {
+    #[new]
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn capacity(&self) -> (usize, usize) {
+        self.0.lock().unwrap().capacity()
+    }
+}
+
 #[pyclass(frozen)]
 pub(crate) struct Store {
     db: Mutex<Option<Connection>>,
@@ -504,20 +522,22 @@ impl Store {
         })
     }
 
-    fn offer_capacity(&self) -> (usize, usize) {
-        self.offer_checks.lock().unwrap().capacity()
-    }
-
     fn checkpoint_evidence(
         &self,
         py: Python<'_>,
         mut parts: crate::training_seal::EvidenceParts,
+        receipts: &SelectorReceipts,
     ) -> PyResult<(String, crate::training_seal::EvidenceParts, [u64; 2])> {
         py.detach(|| {
             self.with_db(|db| {
-                self.offer_checks.lock().unwrap().begin();
+                let mut saved = receipts.0.lock().unwrap();
+                saved.begin();
+                // Only this thread can execute statements on this Store.
+                // Return the receipts even if the SQL scan rejects a row.
+                std::mem::swap(&mut *self.offer_checks.lock().unwrap(), &mut *saved);
                 let root = crate::training_seal::current_seal(db, "evidence", &mut parts);
-                let counts = self.offer_checks.lock().unwrap().finish();
+                std::mem::swap(&mut *self.offer_checks.lock().unwrap(), &mut *saved);
+                let counts = saved.finish();
                 Ok((root?, parts, counts))
             })
         })

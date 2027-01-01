@@ -16,7 +16,7 @@ def test_profile_carries_the_new_image_verification_costs(profile_cli):
 
     names = ("publication_roots", "publication_inputs", "publication_expand", "publication_membership",
              "verify_references", "evidence_pair", "verify_imported", "verify_ledger",
-             "verify_transition", "verify_publication", "verify_steps", "verify_training", "retire")
+             "verify_transition", "verify_publication", "verify_steps", "verify_training", "verify_projection", "retire")
     phases = {name: [num+1, num] for num, name in enumerate(names)}
     assert profile_review.phases(dict(phases, private=[9, 0])) == phases
     assert set(phases) <= profile_review.STORAGE
@@ -24,7 +24,7 @@ def test_profile_carries_the_new_image_verification_costs(profile_cli):
                 "reused_verified_file_bytes": 17, "evidence_written_bytes": 90, "new_work_image_bytes": 80,
                 "publication_offer_hits": 19, "publication_offer_misses": 2, "settle_recheck_ns": 51,
                 "range_index_bytes": 456, "range_changed_bytes": 93, "range_frames": 6,
-                "checkpoint_wait_ns": 4, "checkpoint_queued_bytes": 5, "background_verify_ledger_ns": 9,
+                "checkpoint_references_cpu_ns": 8, "checkpoint_pack_out_blocks": 4, "checkpoint_wait_ns": 4, "checkpoint_queued_bytes": 5, "background_verify_ledger_ns": 9,
                 "evidence_digest_hits": 32, "evidence_bounds_ns": 4, "checkpoint_deferred_bytes": 6}
     assert profile_review.counters(dict(counters, verified_private=1, evidence_name=2)) == counters
 
@@ -341,3 +341,76 @@ def test_export_hash_reuse_is_inode_and_content_bound(tmp_path):
     with verified_files(timing=timer, previous=proof):
         assert RecoveryPoints.digest(learner) != original
     assert timer.counters["verified_files"] == 2
+
+
+@pytest.mark.parametrize("fault", [None, "backup", "intent", "sealed"])
+def test_periodic_evidence_binds_the_original_cut(stopped_publication, tmp_path, monkeypatch, fault):
+    """Intervening live work is legal. A modified copy or private file isn't."""
+    import json
+
+    from oeis_learn import migration, state
+    from oeis_learn.run import Run
+
+    pytest.importorskip("pyarrow.parquet")
+    old = stopped_publication
+    path, stage = tmp_path/"installed", tmp_path/"stage"
+    args = old.state, old.catalog, path
+    preview = migration.migrate(*args, stage=stage, layout="parquet")
+    migration.migrate(*args, preview["digest"], stage=stage)
+    monkeypatch.setenv("OEIS_PHASE_TIMING", "summary")
+    with closing(Run(old.catalog, path, "cpu")) as run:
+        points = run.archive.points
+        expected = run.archive.publisher.roots()
+        parent = points.head
+        install = points._install
+
+        def alter(path, **fields):
+            if fields["field"] == "work":
+                with closing(_native.Store(path)) as db:
+                    assert db.execute("UPDATE recipient_sources SET source=source||' '").rowcount
+            return install(path, **fields)
+
+        if fault == "backup":
+            monkeypatch.setattr(points, "_install", alter)
+        run.save(periodic=True)
+        pending = points.pending
+        assert pending is not None
+        assert points.head == parent and run.archive.generation == 1
+        assert json.loads(pending.raw)["inputs"]["roots"]["evidence"] == {
+            "publication_inputs": list(run.archive.db.publication_inputs())}
+        assert not run.timing.counters["publication_expansions"]
+        if fault == "backup":
+            with pytest.raises(ValueError, match="publication inputs"):
+                run.settle_checkpoint()
+        else:
+            result = pending.future.result(timeout=30)
+            assert result.counters["background_publication_expand_ns"] > 0
+            assert result.counters["background_verify_projection_ns"] > 0
+            assert result.counters["publication_offer_misses"] > 0
+            assert result.counters["checkpoint_references_cpu_ns"] > 0
+            assert result.counters["checkpoint_ledger_cpu_ns"] > 0
+            assert "checkpoint_references_in_blocks" in result.counters
+            # The frozen root is independent of later changes to the live writer.
+            run.archive.db.execute("UPDATE recipient_sources SET source=source||' '")
+            assert run.archive.publisher.roots() != expected
+            if fault == "intent":
+                pending.marker.write_bytes(b"{}")
+            elif fault == "sealed":
+                def change(phase):
+                    if phase == "before_marker":
+                        (pending.marker.parent/"sealed").write_bytes(b"{}")
+                monkeypatch.setattr(points, "range_fault", change)
+            if fault:
+                with pytest.raises(ValueError, match="private checkpoint"):
+                    run.settle_checkpoint()
+            else:
+                run.settle_checkpoint()
+                assert points.head["inputs"]["roots"] == expected
+                assert points.head["verified_metadata"] == state.metadata_seal(points.head)
+                assert points.seals.receipts.capacity()[0] > 0
+        if fault:
+            assert points._failed and points.head == parent
+        assert not pending.marker.exists()
+    with closing(Run(old.catalog, path, "cpu")) as run:
+        assert run.archive.generation == (1 if fault else 2)
+        assert not run.archive.rejected

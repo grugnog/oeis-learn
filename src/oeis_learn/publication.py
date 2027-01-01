@@ -172,17 +172,25 @@ class CheckpointSeals:
         self.timing = timing
         self.inputs = self.evidence = self.rebuilt = None
         self.parts = (None, None, None)
+        self.receipts = _native.SelectorReceipts()
 
-    def roots(self, db, *, verify):
+    def roots(self, db, *, verify, capture=False):
         with self.timing.span("publication_inputs"):
             key = db.publication_inputs()
+        if capture and key != self.inputs:
+            # Bind the exact compact inputs before releasing the writer. The
+            # public evidence digest is derived only from the verified copy.
+            # Leave the last complete cache entry intact for partial reuse.
+            with self.timing.span("publication_membership"):
+                membership = _native.training_seal(db, scope="membership")
+            return {"publication_inputs": list(key)}, membership
         if key != self.inputs:
             with self.timing.span("publication_expand"):
                 # The first three keys bind the complete expanded joins.
                 # Small tables and supplements are always resealed on a miss.
                 reuse = [part if self.inputs and self.inputs[i] == key[i] else None
                          for i, part in enumerate(self.parts)]
-                evidence, self.parts, (hits, misses) = db.checkpoint_evidence(reuse)
+                evidence, self.parts, (hits, misses) = db.checkpoint_evidence(reuse, self.receipts)
                 if self.timing.enabled:
                     self.timing.counters["publication_offer_hits"] += hits
                     self.timing.counters["publication_offer_misses"] += misses
@@ -589,27 +597,28 @@ class Publisher:
             view.refresh(keys, generation)
             return changed, prior
 
-    def _roots(self, seals, *, verify):
+    def _roots(self, seals, *, verify, capture=False):
         # Temporary objects can shadow main tables in the logical queries.
         # Only the registered compact schema qualifies for shared work.
         if (seals is not None and self.db.compact_publication()
                 and not self.db.execute("""SELECT 1 FROM sqlite_temp_schema t JOIN main.sqlite_schema m
                     ON t.name=m.name COLLATE NOCASE WHERE t.type IN ('table','view') LIMIT 1""").fetchone()):
-            evidence, membership = seals.roots(self.db, verify=verify)
+            evidence, membership = seals.roots(self.db, verify=verify, capture=capture)
         else:
             evidence = _native.training_seal(self.db, scope="evidence")
             membership = self.db.verified_membership() if verify else _native.training_seal(self.db, scope="membership")
         return dict(generation=self.generation, evidence=evidence, membership=membership,
                     learning=_native.training_seal(self.db, scope="learning"))
 
-    def roots(self, *, seals=None):
+    def roots(self, *, seals=None, capture=False):
         with publication_transaction(self.db):
-            return self._roots(seals, verify=False)
+            return self._roots(seals, verify=False, capture=capture)
 
     def verify(self, *, seals=None):
         with publication_transaction(self.db):
             roots = self._roots(seals, verify=True)
-            with seals.timing.span("verify_references") if seals is not None else nullcontext():
+            with (seals.timing.span("verify_references") if seals is not None else nullcontext(),
+                  seals.timing.scan("references") if seals is not None else nullcontext()):
                 if self.db.execute("PRAGMA foreign_key_check").fetchone():
                     raise ValueError("broken publication reference")
             if self.db.compact_publication() and self.db.execute(

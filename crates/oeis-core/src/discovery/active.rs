@@ -155,21 +155,35 @@ pub(super) fn offer(data: &str, id: &str, binding: &str, body: &[u8]) -> Result<
     expand_offer(data, id, binding, body, None)
 }
 
-// Only a checkpoint scan may reuse the selector check. The per-connection
-// set stores 32-byte receipts, never the expanded proposals. Limit growth to
-// the 7/8 load threshold of a 2^21-bucket table (56 MiB of keys). Further
-// rows still undergo normal verification when the cache is full.
-const MAX_OFFER_CHECKS: usize = 7 * (1 << 18);
+// Each part grows on demand. At the old 1,835,008-receipt boundary
+// the next allocation doubles one 2 MiB table, not the entire set.
+// Saturation in one part never suppresses verification or blocks another.
+const PARTS: usize = 32;
+const PART_LIMIT: usize = 7 * (1 << 14); // 7/8 load for 2^17 buckets
 
 #[derive(Default)]
 pub(super) struct OfferChecks {
-    verified: HashSet<[u8; 32]>,
+    verified: [HashSet<[u8; 32]>; PARTS],
     counts: Option<[u64; 2]>,
 }
 
 impl OfferChecks {
     pub fn capacity(&self) -> (usize, usize) {
-        (self.verified.len(), MAX_OFFER_CHECKS)
+        (
+            self.verified.iter().map(HashSet::len).sum(),
+            PART_LIMIT * PARTS,
+        )
+    }
+
+    fn contains(&self, key: &[u8; 32]) -> bool {
+        self.verified[key[0] as usize % PARTS].contains(key)
+    }
+
+    fn remember(&mut self, key: [u8; 32]) {
+        let part = &mut self.verified[key[0] as usize % PARTS];
+        if part.len() < PART_LIMIT {
+            part.insert(key);
+        }
     }
 
     pub fn begin(&mut self) {
@@ -187,7 +201,7 @@ impl OfferChecks {
             hash.update(value.as_bytes());
         }
         let key = hash.finalize().into();
-        let miss = !self.verified.contains(&key);
+        let miss = !self.contains(&key);
         self.counts.as_mut().unwrap()[usize::from(miss)] += 1;
         miss.then_some(key)
     }
@@ -232,9 +246,7 @@ fn expand_offer(
         let Some(key) = cache.lookup(data, id, &text) else {
             return Ok(text);
         };
-        if cache.verified.len() < MAX_OFFER_CHECKS {
-            remember = Some((&mut cache.verified, key));
-        }
+        remember = Some((cache, key));
     }
     let original: Offer = parse(&text)?;
     let history = original.rewrite;
@@ -254,7 +266,7 @@ fn expand_offer(
         return Err(invalid());
     }
     if let Some((verified, key)) = remember {
-        verified.insert(key);
+        verified.remember(key);
     }
     Ok(text)
 }
@@ -399,6 +411,25 @@ pub(super) fn register(db: &Connection, checks: Arc<Mutex<OfferChecks>>) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selector_receipts_grow_independently_and_stop_caching_without_skipping_checks() {
+        let mut checks = OfferChecks::default();
+        let (used, limit) = checks.capacity();
+        assert_eq!(used, 0);
+        assert!(limit > 1_835_008);
+        let mut key = [0; 32];
+        for i in 0..=PART_LIMIT {
+            key[1..9].copy_from_slice(&(i as u64).to_le_bytes());
+            checks.remember(key);
+        }
+        assert_eq!(checks.capacity().0, PART_LIMIT);
+        assert!(!checks.contains(&key));
+        key[0] = 1;
+        checks.remember(key);
+        assert!(checks.contains(&key));
+        assert_eq!(checks.capacity().0, PART_LIMIT + 1);
+    }
 
     #[test]
     fn offer_splices_only_original_tokens_and_revalidates_changed_inputs() {

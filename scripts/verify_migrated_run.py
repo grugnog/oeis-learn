@@ -559,7 +559,7 @@ SAVE_PHASES = ("capture_state", "bundle_hash", "bundle_fsync", "serialize_bundle
                "bundle_replica", "compact_weights", "publish", "publication_roots", "publication_inputs", "publication_expand", "publication_membership",
                "verify_references", "verify_prior", "range_sync", "export_model", "evidence_pair", "freeze_ledger", "sqlite_backup", "archive_ranges", "verify_ranges",
                "verify_new", "verify_imported", "verify_ledger", "verify_transition", "verify_publication",
-               "verify_steps", "verify_training", "verify_fallback", "commit_generation", "rotate", "retire")
+               "verify_steps", "verify_training", "verify_projection", "verify_fallback", "commit_generation", "rotate", "retire")
 SAVE_COUNTERS = {"verified_imported_events", "verified_imported_blocks", "verified_template_keys",
                  "verified_template_logical_bytes", "verified_file_bytes", "reused_verified_file_bytes",
                  "new_work_image_bytes", "bundle_written_bytes", "verified_integrity_ns",
@@ -572,6 +572,8 @@ SAVE_COUNTERS = {"verified_imported_events", "verified_imported_blocks", "verifi
                  "range_reused_bytes", "export_written_bytes", "evidence_written_bytes", "evidence_reused_bytes"}
 SAVE_GAUGES = {"checkpoint_outstanding_" + suffix for suffix in ("bytes", "allocated_bytes", "unknown")}
 SAVE_COUNTERS.update(SAVE_GAUGES)
+SAVE_COUNTERS.update(f"checkpoint_{phase}_{unit}" for phase in ("ledger", "references", "pack")
+                     for unit in ("cpu_ns", "in_blocks", "out_blocks"))
 SAVE_COUNTERS.update({"checkpoint_" + kind + "_" + suffix for kind in ("packing", "deferred", "reclaimed")
                       for suffix in ("bytes", "allocated_bytes", "unknown")})
 SAVE_COUNTERS.update({"checkpoint_defer_" + reason for reason in ("proof", "replacement", "reader", "inventory")})
@@ -632,7 +634,7 @@ def cut_receipt(run, parent, row, obs, retired):
                     outcome=("written" if obs.get("range_frames") else "reused") if complete
                             else "partial" if obs.get("range_frames") else "deferred")
     from oeis_learn import _native
-    used, limit = run.archive.db.offer_capacity()
+    used, limit = points.seals.receipts.capacity()
     # Concurrent training may already have published more offers on the live
     # connection. Count only the keys in this cut, outside the timed pause.
     with closing(_native.Store(points.work_path(row), readonly=True, immutable=True)) as frozen:

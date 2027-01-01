@@ -256,6 +256,17 @@ def read_failure(root):
         return None
 
 
+HOLDS = tuple("deferral_" + k for k in ("storage", "drain", "fitting", "fresh", "service", "ready_fits"))
+HOLD_FIELDS = HOLDS + tuple(k+"_ns" for k in HOLDS)
+
+
+def holds(run):
+    timing = getattr(run, "timing", None)
+    if timing is not None and timing.enabled:
+        return {k: timing.counters.get(k, 0) for k in HOLD_FIELDS}
+    return {}
+
+
 WORKLOAD = {"fast_workers", "solver_workers", "check_workers", "worker_budget", "sizing_settled",
             "proposal_batch_size", "training_batch_size", "fast_depth", "solver_depth", "evaluation_depth",
             "ready_training"}
@@ -276,6 +287,7 @@ def train(run, root, reserve, *, seconds=0, pending=None, phase="before_save", g
     failures = health(run)
     counts = failure_counts(run)
     initial = last = activity(run)
+    prior_holds = last_holds = holds(run)
     baseline = latest = resources()
     gauges = {}
     batches = longest = 0
@@ -328,6 +340,7 @@ def train(run, root, reserve, *, seconds=0, pending=None, phase="before_save", g
         if any(current[k] > last[k] for k in STAGES):
             worked = finished
         last = current
+        last_holds = holds(run)
         end, cpu = finished, spent
         longest = max(longest, end-batch)
         batches += 1
@@ -350,6 +363,7 @@ def train(run, root, reserve, *, seconds=0, pending=None, phase="before_save", g
                   batches=batches, max_batch_ns=longest)
     if batches:
         result.update(gauges)
+        result.update(delta(last_holds, prior_holds))
         if getattr(run, "worker_scaler", None) is not None:
             result.update(workload(run))
             result["workload_sample_ns"] = time.monotonic_ns()-start
@@ -689,9 +703,16 @@ def window(row, *, quiet=False, production=False, detailed=False):
     if not detailed:
         counters.remove("short_prompt_skips")
     numeric(row, {*required, *counters, "wall_ns", "process_cpu_ns", "batches", "max_batch_ns"},
-            {"short_prompt_skips", "counter_span_ns", "workload_sample_ns", "cpu_usec", "read_bytes", "write_bytes",
+            {*HOLD_FIELDS, "short_prompt_skips", "counter_span_ns", "workload_sample_ns", "cpu_usec", "read_bytes", "write_bytes",
              "memory_pressure_usec", "io_pressure_usec",
              "peak_memory_bytes", *(name+suffix for name in busy for suffix in ("_sum", "_samples"))})
+    # Old windows have no admission counters. A partial set is ambiguous.
+    if row.keys() & set(HOLD_FIELDS):
+        numeric({k: row[k] for k in HOLD_FIELDS if k in row}, HOLD_FIELDS)
+        if (sum(row[k] for k in HOLDS) > row["batches"]
+                or sum(row[k+"_ns"] for k in HOLDS) > row["wall_ns"]
+                or any(not row[k] and row[k+"_ns"] for k in HOLDS)):
+            raise ValueError("inconsistent intake deferrals")
     if (not quiet and (not row["optimizer_steps"] or not sum(row[k] for k in STAGES))
             or row.get("workload_sample_ns", row["wall_ns"]) < row["wall_ns"]
             or bool(row["optimizer_steps"]) != bool(row["examples"])

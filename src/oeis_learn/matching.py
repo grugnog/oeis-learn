@@ -157,7 +157,7 @@ def cached_ranges(root, manifest):
 
 
 @contextmanager
-def open_ranges(root, receipt):
+def open_ranges(root, receipt, *, indexed=False):
     """Seal once in the supervisor. Workers map the same pages read-only."""
     digest = receipt["digest"]
     if not re.fullmatch("[a-f0-9]{64}", digest):
@@ -169,9 +169,14 @@ def open_ranges(root, receipt):
                 pass
         path = f"/proc/{os.getpid()}/fd/{fd}"
         _native.seal_ranges(path)
-        if _native.CatalogIndex(path, digest).projection != receipt["projection"]:
+        index = _native.CatalogIndex(path, digest)
+        if index.projection != receipt["projection"]:
             raise ValueError("wrong visible projection")
-        yield path
+        if indexed:
+            yield index
+        else:
+            del index
+            yield path
     finally:
         os.close(fd)
 

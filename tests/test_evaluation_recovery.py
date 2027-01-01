@@ -1327,12 +1327,14 @@ def test_busy_intake_waits_for_replacement_or_another_service_round(catalog, tmp
             while arc.ledger.fresh_pending():
                 assert advance_check(arc)
         # No fresh fits remain but all five long bindings still need work.
-        assert arc.defer_intake(1, 1, backlog=True)
+        assert arc.defer_intake(1, 1, backlog=True) == "service"
+        assert arc.defer_intake(1, 1, backlog=True, fitting=1) == "fitting"
         for _ in range(4):
             assert advance_check(arc)
         assert not arc.defer_intake(1, 1, backlog=True)
         assert arc.stats()["pending"] == 5
         arc.enqueue([proposal(6, "(program (return (int 1)))")])
+        assert arc.defer_intake(1, 1, backlog=True) == "fresh"
         while arc.stats()["pending"] > 5:
             assert advance_check(arc)
         assert not arc.defer_intake(1, 1, backlog=True)

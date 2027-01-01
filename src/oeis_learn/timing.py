@@ -4,6 +4,7 @@ import ctypes
 import faulthandler
 import gc
 import os
+import resource
 import sys
 import time
 from collections import Counter, deque
@@ -125,6 +126,23 @@ class CoordinatorTiming:
         entry["total_ns"] += value
         entry["min_ns"] = min(entry["min_ns"], value)
         entry["max_ns"] = max(entry["max_ns"], value)
+
+    @contextmanager
+    def scan(self, name):
+        """Attribute thread CPU and actual block I/O without sampling training workers."""
+        if not self.enabled:
+            yield
+            return
+        before = resource.getrusage(resource.RUSAGE_THREAD)
+        start = time.thread_time_ns()
+        try:
+            yield
+        finally:
+            prefix = "checkpoint_" + name
+            self.counters[prefix + "_cpu_ns"] += time.thread_time_ns() - start
+            after = resource.getrusage(resource.RUSAGE_THREAD)
+            self.counters[prefix + "_in_blocks"] += after.ru_inblock - before.ru_inblock
+            self.counters[prefix + "_out_blocks"] += after.ru_oublock - before.ru_oublock
 
     def span(self, phase):
         return self._span(phase) if self.enabled else self.idle_context

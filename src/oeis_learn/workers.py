@@ -667,6 +667,13 @@ class RecoveryWorker:
     def prompt(self, entry):
         return self.call("recover_prompt", entry)
 
+    def prompt_length(self, entry):
+        return len(json.loads(self.prompt(entry))["terms"])
+
+    def prompt_lengths(self, entries):
+        for entry, raw in self.prompts(entries):
+            yield entry, len(json.loads(raw)["terms"])
+
     def prompts(self, entries):
         for group in batched(entries, 64):
             raw, error = self.call("recover_prompts", group[0], entries=group)

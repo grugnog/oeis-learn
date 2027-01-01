@@ -380,6 +380,15 @@ impl Ranges {
         at(self.map.bytes(), g.base + 4 * (c * g.layout.rows + row))
     }
 
+    // The authenticated layout already defines every row's visible width.
+    // Checking a count or a parent mask need not copy arbitrary-size integers.
+    pub fn prompt_length(&self, entry: &str) -> Result<Option<usize>> {
+        Ok(self
+            .positions
+            .get(&entry_number(entry)?)
+            .map(|&(group, _)| self.groups[group].layout.indices.len()))
+    }
+
     pub fn prompt(&self, entry: &str) -> Result<Option<Terms>> {
         let Some(&(group, row)) = self.positions.get(&entry_number(entry)?) else {
             return Ok(None);

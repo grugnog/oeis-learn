@@ -319,11 +319,10 @@ class Run:
         self.parents.clear()
         self.counts = _native.BestCounts()
         for group in retained.batches(search, self.timing):
-            for entry, raw in recovery.prompts(group):
+            for entry, length in recovery.prompt_lengths(group):
                 if entry in self.parents:
                     raise ValueError("incompatible visible parent references")
                 try:
-                    length = len(json.loads(raw)["terms"])
                     self.parents[entry] = retained.Parents.from_checkpoint(length, *group[entry])
                 except RecoveryInterrupted:
                     raise
@@ -336,7 +335,7 @@ class Run:
                 length = parent.visible
             else:
                 try:
-                    length = len(json.loads(recovery.prompt(entry))["terms"])
+                    length = recovery.prompt_length(entry)
                 except RecoveryInterrupted:
                     raise
                 except (ValueError, TypeError) as exc:
@@ -1058,10 +1057,10 @@ class Run:
             self.workers.dispatch_checks()
         self.training_metrics["result_cpu_seconds"] += time.thread_time() - started
 
-    def sample_deferral_depths(self):
+    def sample_deferral_depths(self, waiting=None):
         previous = self.deferral_depths
         last = {stage: self.workers.depth(stage) for stage in self.ordinary_stages}
-        last["evaluation"] += self.archive.ledger.ready_training()
+        last["evaluation"] += self.archive.ledger.ready_training() if waiting is None else waiting
         totals = {stage: previous["totals"][stage] + depth for stage, depth in last.items()}
         self.deferral_depths = dict(previous, samples=previous["samples"] + 1, totals=totals, last=last)
 
@@ -1104,13 +1103,20 @@ class Run:
                                               waiting=("evaluation",) if waiting else ())
             started = self.clock()
             if started >= self.next_deferral_depth_sample:
-                self.sample_deferral_depths()
+                self.sample_deferral_depths(waiting)
                 self.next_deferral_depth_sample = started + 1.0
                 started = self.clock()
             self.poll_results(0.05)
-            if self.timing.enabled and self.workers.last_wake_reason:
-                self.timing.counters["deferral_wake_" + self.workers.last_wake_reason] += 1
-            self.proposal_deferral_seconds += self.clock() - started
+            elapsed = self.clock() - started
+            if self.timing.enabled:
+                # Polling also handles completed work. This is time spent
+                # servicing a hold, not an estimate of idle worker time.
+                key = "deferral_" + (defer or "ready_fits")
+                self.timing.counters[key] += 1
+                self.timing.counters[key + "_ns"] += int(elapsed * 1e9)
+                if self.workers.last_wake_reason:
+                    self.timing.counters["deferral_wake_" + self.workers.last_wake_reason] += 1
+            self.proposal_deferral_seconds += elapsed
             self.proposal_deferrals += 1
             return
         if not self.decoded_pages:
@@ -1339,9 +1345,15 @@ class SearchRestore:
             raise ValueError("unknown visible prompt")
         return json.dumps(dict(entry=entry, revision=self.snapshot["revision"], terms=terms))
 
-    def prompts(self, entries):
+    def prompt_length(self, entry):
+        length = self.index.prompt_length(entry)
+        if length is None:
+            raise ValueError("unknown visible prompt")
+        return length
+
+    def prompt_lengths(self, entries):
         for entry in entries:
-            yield entry, self.prompt(entry)
+            yield entry, self.prompt_length(entry)
 
 
 def open_progress_log(state):

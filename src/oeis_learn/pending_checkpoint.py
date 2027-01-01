@@ -4,13 +4,15 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from copy import copy, deepcopy
 from dataclasses import dataclass
+import hashlib
 import json
+import os
 from pathlib import Path
 import threading
 import time
 
-from . import _native
-from .state import RecoveryPoints, _observed, _unchanged, verified_files
+from . import _native, checkpoint_staging
+from .state import RecoveryPoints, _observed, _read_marker, _unchanged, metadata_seal, verified_files
 from .timing import CoordinatorTiming
 
 
@@ -19,6 +21,8 @@ class Verification:
     dependencies: dict
     retire: dict
     training_proof: object
+    projection: tuple
+    evidence: str | None
     score_export: dict | None
     counters: dict
     deferred: dict
@@ -63,7 +67,8 @@ class Capture:
             timing.counters["checkpoint_background_cpu_ns"] += time.thread_time_ns() - start
             for phase, (wall, _) in timing.totals.items():
                 timing.counters[f"background_{phase}_ns"] += wall
-        return Verification(dependencies, retire, check._training_proof, check._score_export, timing.counters,
+        return Verification(dependencies, retire, check._training_proof, check._projection,
+                            self.seals.evidence, check._score_export, timing.counters,
                             check._deferred, self.seals, self.digests)
 
 
@@ -71,7 +76,7 @@ class PendingCheckpoint:
     """Retain the private marker and shared pin until verification settles.
 
     The worker sees only the frozen bundle and independent database images.
-    The writer retains the freeze ticket, restore probe and rename authority.
+    The writer retains the authorization, restore probe and rename authority.
     """
 
     def __init__(self, points, prepared, raw, name, cut, assets, digests):
@@ -106,6 +111,33 @@ class PendingCheckpoint:
         if threading.current_thread() is not self.owner:
             raise RuntimeError("only the checkpoint owner can publish")
 
+    def _publish(self, points, result, deps):
+        if self.record != json.loads(self.raw):
+            raise ValueError("changed private checkpoint record")
+        roots = self.record["inputs"]["roots"]
+        if not isinstance(roots["evidence"], dict):
+            points._commit((self.marker, self.identity), self.raw, self.name, self.cut, deps)
+            return
+
+        # The ticket authorized one exact input witness. It cannot be reused
+        # after thaw. Only the owner can resolve its deterministic digest.
+        points.check_writer()
+        if (_read_marker(self.marker) != (self.raw, self.identity)
+                or self.name != f"{self.generation:016d}-{hashlib.sha256(self.raw).hexdigest()}.commit"
+                or not result.evidence or result.evidence != result.seals.evidence
+                or roots["evidence"] != {"publication_inputs": list(result.seals.inputs)}):
+            raise ValueError("changed private checkpoint authorization")
+        roots["evidence"] = result.evidence
+        self.record["verified_metadata"] = metadata_seal(self.record)
+        raw = json.dumps(self.record, allow_nan=False, sort_keys=True).encode()
+        marker = self.marker.parent / "sealed"
+        with checkpoint_staging.create(marker) as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+        name = f"{self.generation:016d}-{hashlib.sha256(raw).hexdigest()}.commit"
+        points._commit((marker, _observed(marker)), raw, name, self.cut, {**deps, self.marker: self.identity})
+
     def finish(self, points):
         self.check_owner()
         timing = points.timing
@@ -132,13 +164,14 @@ class PendingCheckpoint:
             with verified_files(timing=timing, previous=prior):
                 with (timing.span("verify_training"),
                       closing(_native.Store(points.work_path(self.record), readonly=True, immutable=True)) as db):
-                    points._check_training(db, self.record, self.learner[1], template_proof=result.training_proof)
+                    points._check_training(db, self.record, self.learner[1], result.projection,
+                                           template_proof=result.training_proof)
                 restored = time.monotonic_ns()
                 if export is not None:
                     with timing.span("rotate"):
                         retire = points._pack_originals(export, self.marker.parent, [points.learner_path(export)], retire)
             exported = time.monotonic_ns()
-            points._commit((self.marker, self.identity), self.raw, self.name, self.cut, deps)
+            self._publish(points, result, deps)
             committed = time.monotonic_ns()
             # _load_learner authenticated this file before dispatch. Both
             # the worker and the commit just rechecked its original stamp.

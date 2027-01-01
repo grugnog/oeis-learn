@@ -56,6 +56,11 @@ def test_catalog_ranges_keep_rare_layouts_and_all_terminals(catalog, tmp_path):
             assert result["calls"] == 5
             assert index.prompt("A000004") == [(huge, huge), ("-2", "-2")]
             assert index.prompt("A000006") is None
+            for entry in rows:
+                terms = index.prompt(entry)
+                assert index.prompt_length(entry) == (None if terms is None else len(terms))
+            with pytest.raises(ValueError):
+                index.prompt_length("invalid")
             changed = run(constant, ["27"])
             assert changed["survivors"] == ["A000005"]
             assert changed["excluded"] == 4

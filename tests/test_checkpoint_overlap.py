@@ -149,9 +149,12 @@ def test_short_prompt_cannot_hide_a_source_fault_in_the_same_batch(tmp_path, run
 def test_activity_stops_counting_at_boundary_and_propagates_verification_failure(tmp_path, run):
     future = Future()
     calls = []
+    run.timing = SimpleNamespace(enabled=True, counters={"deferral_service": 8, "deferral_service_ns": 20})
 
     def batch():
         calls.append(1)
+        run.timing.counters["deferral_service"] += 1
+        run.timing.counters["deferral_service_ns"] += 5
         run.training_metrics["optimizer_steps"] += 1
         run.training_metrics["examples"] += 32
         if len(calls) == 2:
@@ -162,6 +165,12 @@ def test_activity_stops_counting_at_boundary_and_propagates_verification_failure
     run.batch = batch
     window = overlap.train(run, tmp_path, 0, pending=future)
     assert len(calls) == 2 and window["optimizer_steps"] == 1
+    assert window["deferral_service"] == 1 and window["deferral_service_ns"] == 5
+    overlap.window(window, quiet=True)
+    with pytest.raises(ValueError):
+        overlap.window(dict(window, deferral_fitting=1), quiet=True)
+    with pytest.raises(ValueError):
+        overlap.window(dict(window, deferral_service_ns=window["wall_ns"]+1), quiet=True)
     with pytest.raises(ValueError, match="verification failed"):
         future.result()
 

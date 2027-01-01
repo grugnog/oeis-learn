@@ -680,15 +680,22 @@ class _ArchiveSession:
         return scheduled
 
     def defer_intake(self, waiting, seats, *, backlog=False, fitting=0):
-        if self.storage_blocked or self.ledger.draining():
-            return True
+        """Return the first blocking condition in admission order, if any."""
+        if self.storage_blocked:
+            return "storage"
+        if self.ledger.draining():
+            return "drain"
         # During spill or a long verification backlog, refill the fresh
         # lane one page at a time. Its reserved turns can make progress
         # even when every ordinary check seat has a long continuation.
         if backlog or waiting >= seats and self.worker.executions.bytes() > self.execution_target:
-            return (bool(fitting) or self.ledger.fresh_pending()
-                    or backlog and waiting >= seats and self.ledger.awaiting_service())
-        return False
+            if fitting:
+                return "fitting"
+            if self.ledger.fresh_pending():
+                return "fresh"
+            if backlog and waiting >= seats and self.ledger.awaiting_service():
+                return "service"
+        return None
 
     def claim(self, owner="local", *, only_review=None):
         if self.storage_blocked:
@@ -1126,9 +1133,11 @@ class _ArchiveSession:
 
     def save(self, bundle, *, summary=None, reuse_learner=False, background=False):
         self.settle_checkpoint(wait=True)
+        background = background and summary is not None and self.points.can_defer(self.db)
         with self.points.timing.span("publication_roots"):
             seals = self.points.seals if self.points.evidence is not None else None
-            manifest = dict(configuration=self.configuration, roots=self.publisher.roots(seals=seals))
+            roots = self.publisher.roots(seals=seals, capture=background)
+            manifest = dict(configuration=self.configuration, roots=roots)
         return self.points.save(self.db, manifest, bundle, summary=summary,
                                 reuse_learner=reuse_learner, background=background)
 

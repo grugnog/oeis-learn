@@ -44,6 +44,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(active::active_decodes, module)?)?;
     module.add_class::<session::Writer>()?;
     module.add_class::<store::Store>()?;
+    module.add_class::<store::SelectorReceipts>()?;
     module.add_class::<migration::MigrationReader>()?;
     module.add_class::<migration::templates::TemplateRanges>()?;
     module.add_function(wrap_pyfunction!(

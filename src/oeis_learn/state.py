@@ -508,7 +508,7 @@ class RecoveryPoints:
         os.replace(pending, target)
 
     @staticmethod
-    def _check_inputs(inputs):
+    def _check_inputs(inputs, *, private=False):
         # Even the earliest format-1 work images identify a snapshot and
         # all three roots. Check structure before comparing caller settings.
         config = inputs.get("configuration")
@@ -516,7 +516,8 @@ class RecoveryPoints:
         if (not isinstance(config, dict) or not isinstance(config.get("snapshot"), str)
                 or not re.fullmatch("[0-9a-f]{64}", config["snapshot"]) or not isinstance(roots, dict)
                 or type(roots.get("generation")) is not int or roots["generation"] < 0
-                or not {"evidence", "membership", "learning"}.issubset(roots)):
+                or not {"evidence", "membership", "learning"}.issubset(roots)
+                or not private and isinstance(roots["evidence"], dict)):
             raise ValueError("missing recovery configuration or membership roots")
 
     def save(self, db, manifest, bundle, *, summary=None, reuse_learner=False, background=False):
@@ -533,7 +534,9 @@ class RecoveryPoints:
         self.check_writer()
         if self.pending or self._failed:
             raise RuntimeError("unresolved checkpoint")
-        self._check_inputs(manifest)
+        if background and (summary is None or not self.can_defer(db)):
+            raise RuntimeError("ineligible background checkpoint")
+        self._check_inputs(manifest, private=background)
         if db.in_transaction:
             raise RuntimeError("cannot checkpoint a partially published slice")
         ensure_durable_directory(self.root)
@@ -586,7 +589,6 @@ class RecoveryPoints:
                     if self.timing.enabled:
                         self.timing.counters["evidence_written_bytes"] += copied
                         self.timing.counters["evidence_reused_bytes"] += reused
-            background = background and summary is not None and self._can_defer(db, split)
             with self.timing.span("freeze_ledger"):
                 # The immutable backup must pass the full integrity scan in
                 # _verify_new before its marker can become selectable.
@@ -604,7 +606,7 @@ class RecoveryPoints:
                 # Alternate from the actual fallback, even when an unreadable
                 # generation reserved a number between this pair.
                 slot = 1-self.head["ranges"]["slot"] if self.head and "ranges" in self.head else 0
-                with self.timing.span("archive_ranges"):
+                with self.timing.span("archive_ranges"), self.timing.scan("pack"):
                     record["work"], record["ranges"] = checkpoint_pages.freeze(
                         staging/"work", self.root, slot, self.range_workers, self.range_fault, timing=self.timing)
             else:
@@ -657,8 +659,9 @@ class RecoveryPoints:
         self._reclaim(record, dependencies, retire)
         return record
 
-    def _can_defer(self, db, split):
-        if not self.head or split or self.head["generation"] not in self._validated:
+    def can_defer(self, db):
+        if (self.writer is None or not self.head or self.split or "ranges" in self.head
+                or self.head["generation"] not in self._validated):
             return False
         if "transition" not in self.head and (self.evidence is not None or db.execute(
                 "SELECT 1 FROM sqlite_schema WHERE name IN ('historical_firsts','template_keys','audit_rank_guard')"
@@ -951,7 +954,7 @@ class RecoveryPoints:
             raise ValueError("unowned recovery asset")
         if path == self.work_path(row):
             previous = self.root / row["parent"][1] if row.get("parent") else None
-            with self.timing.span("archive_ranges"):
+            with self.timing.span("archive_ranges"), self.timing.scan("pack"):
                 proof = checkpoint_pages.archive(path, retire=False, workers=self.range_workers,
                                                  timing=self.timing, base=previous)
         else:
@@ -1034,6 +1037,19 @@ class RecoveryPoints:
                 raise ValueError("invalid catalog cursor")
         return saved
 
+    def _training_projection(self, config):
+        from . import matching
+
+        prompts = self.root.parent / "prompts"
+        try:
+            snapshot = matching.read_projection(prompts, expected=config["snapshot"])
+            with matching.open_ranges(prompts, config["visible"], indexed=True) as index:
+                # The read-only mapping owns its pages after the sealed fd
+                # closes. The checkpoint dependencies still pin the originals.
+                return index, snapshot
+        except (FileNotFoundError, ValueError) as error:
+            raise RecoveryUnavailable(f"unavailable catalog projection: {error}") from error
+
     def _check_training(self, db, row, saved, projection=None, *, staged=False, template_proof=None):
         from . import matching, novelty
         from .run import SearchRestore
@@ -1056,56 +1072,46 @@ class RecoveryPoints:
         # The immutable projection contains the exact prompts used by the
         # learner, including the list of excluded cursor positions. A missing
         # projection is an input problem shared by every generation.
-        with ExitStack() as stack:
-            if projection is None:
-                prompts = self.root.parent / "prompts"
-                try:
-                    snapshot = matching.read_projection(prompts, expected=config["snapshot"])
-                    handle = stack.enter_context(matching.open_ranges(prompts, config["visible"]))
-                    index = _native.CatalogIndex(handle, config["visible"]["digest"])
-                except (FileNotFoundError, ValueError) as error:
-                    raise RecoveryUnavailable(f"unavailable catalog projection: {error}") from error
+        index, snapshot = projection if projection is not None else self._training_projection(config)
+        if summary.get("catalog_revision", snapshot["revision"]) != snapshot["revision"]:
+            raise ValueError("inconsistent catalog revision")
+        search = bundle.get("pending_search", {})
+        # A partially lost search must not be mistaken for an older
+        # scoring-only bundle, even when both RNG and cursor are absent.
+        training = (bool({"rng", "catalog_order_cursor", "best_visible"} & bundle.keys())
+                    or "jobs" in search or {"training_metrics", "sequences_solved"} <= summary.keys())
+        if training and not {"learner", "rng", "catalog_order_cursor", "pending_search",
+                             "best_visible"} <= bundle.keys():
+            raise ValueError("incomplete search checkpoint")
+        fits = search.get("ready_fits", [])
+        if fits != []:
+            seen = {job["cursor"] for _, job in search["jobs"]}
+            matching.validate_ready_fits(db, index, snapshot, fits, summary["run_id"],
+                                         bundle["catalog_order_cursor"][2], seen, summary["model_version"],
+                                         (bundle.get("allocation") or {}).get("identity"),
+                                         retry_seed=bundle.get("retry_seed"))
+        if "learner" not in bundle:
+            return
+        model = bundle["learner"]
+        with torch.random.fork_rng(devices=[]):
+            probe = SearchRestore(db, row["generation"], index, snapshot, entries)
+            if training:
+                rng = bundle["rng"]
+                if "retry_seed" in bundle:
+                    restore_retry_seed(bundle, rng["search"])
+                restore_allocation(bundle, summary, rng["search"])
+                observer = novelty.Novelty.restore(bundle.get("random_proposals"),
+                                                   summary.get("random_proposals"))
+                observer.attach(probe.archive, proof=template_proof)
+                probe.restore(bundle, summary, probe)
             else:
-                index, snapshot = projection
-            if summary.get("catalog_revision", snapshot["revision"]) != snapshot["revision"]:
-                raise ValueError("inconsistent catalog revision")
-            search = bundle.get("pending_search", {})
-            # A partially lost search must not be mistaken for an older
-            # scoring-only bundle, even when both RNG and cursor are absent.
-            training = (bool({"rng", "catalog_order_cursor", "best_visible"} & bundle.keys())
-                        or "jobs" in search or {"training_metrics", "sequences_solved"} <= summary.keys())
-            if training and not {"learner", "rng", "catalog_order_cursor", "pending_search",
-                                 "best_visible"} <= bundle.keys():
-                raise ValueError("incomplete search checkpoint")
-            fits = search.get("ready_fits", [])
-            if fits != []:
-                seen = {job["cursor"] for _, job in search["jobs"]}
-                matching.validate_ready_fits(db, index, snapshot, fits, summary["run_id"],
-                                             bundle["catalog_order_cursor"][2], seen, summary["model_version"],
-                                             (bundle.get("allocation") or {}).get("identity"),
-                                             retry_seed=bundle.get("retry_seed"))
-            if "learner" not in bundle:
-                return
-            model = bundle["learner"]
-            with torch.random.fork_rng(devices=[]):
-                probe = SearchRestore(db, row["generation"], index, snapshot, entries)
-                if training:
-                    rng = bundle["rng"]
-                    if "retry_seed" in bundle:
-                        restore_retry_seed(bundle, rng["search"])
-                    restore_allocation(bundle, summary, rng["search"])
-                    observer = novelty.Novelty.restore(bundle.get("random_proposals"),
-                                                       summary.get("random_proposals"))
-                    observer.attach(probe.archive, proof=template_proof)
-                    probe.restore(bundle, summary, probe)
-                else:
-                    # A historical scoring bundle can omit search state.
-                    probe.learner.restore(model, trained=bool(model["version"] and entries))
-                if ("compact_weights_sha256" in row
-                        and compact_weights_digest(model) != row["compact_weights_sha256"]):
-                    raise ValueError("inconsistent compact learner digest")
-                if training and observer.variety is None:
-                    return observer.saved_membership, observer.template_count, observer.template_sum
+                # A historical scoring bundle can omit search state.
+                probe.learner.restore(model, trained=bool(model["version"] and entries))
+            if ("compact_weights_sha256" in row
+                    and compact_weights_digest(model) != row["compact_weights_sha256"]):
+                raise ValueError("inconsistent compact learner digest")
+            if training and observer.variety is None:
+                return observer.saved_membership, observer.template_count, observer.template_sum
 
     def _marker(self, path):
         raw, stamp = _read_marker(path)
@@ -1542,10 +1548,14 @@ class RecoveryPoints:
         from .publication import Publisher
         from .training_snapshot import verify_steps
 
-        with self.timing.span("verify_ledger"):
+        with self.timing.span("verify_ledger"), self.timing.scan("ledger"):
             integrity_ns = db.verify_ledger()
             if self.timing.enabled:
                 self.timing.counters["verified_integrity_ns"] += integrity_ns
+        # Only this standalone reader performs large random parent probes.
+        # Keep the sequential integrity scan and all live connections small.
+        if publishing:
+            db.execute("PRAGMA cache_size=-65536")
         with self.timing.span("verify_transition"):
             proof = evidence_snapshots.verify_baseline(
                 db, row, parent, self, publishing=publishing, report=report,
@@ -1558,7 +1568,17 @@ class RecoveryPoints:
         publisher = Publisher(db, snapshot, epoch) if snapshot == config["snapshot"] else None
         with self.timing.span("verify_publication"):
             seals = self.seals if publishing and report is not None else None
-            if publisher is None or publisher.verify(seals=seals) != row["inputs"]["roots"]:
+            expected = row["inputs"]["roots"]
+            actual = publisher.verify(seals=seals) if publisher is not None else None
+            if self._frozen_learner is not None and isinstance(expected["evidence"], dict):
+                # A valid SQL image with different rows is still the wrong cut.
+                # Compare every raw leaf, even if its expansion was cached.
+                if (seals is None or seals.inputs is None or actual is None
+                        or expected["evidence"] != {"publication_inputs": list(seals.inputs)}
+                        or actual["evidence"] != seals.evidence):
+                    raise ValueError("changed publication inputs during backup")
+                expected = dict(expected, evidence=seals.evidence)
+            if actual != expected:
                 raise ValueError("changed membership at recovery")
         if db.execute("SELECT 1 FROM sqlite_schema WHERE name='replay_inputs'").fetchone():
             stored, = db.execute("SELECT config FROM replay_inputs").fetchone()
@@ -1568,6 +1588,8 @@ class RecoveryPoints:
             verify_steps(db, row, parent)
         if publishing and self._frozen_learner is not None:
             self._training_proof = proof
+            with self.timing.span("verify_projection"):
+                self._projection = self._training_projection(config)
         elif saved is not None and "summary" in saved:
             with self.timing.span("verify_training"):
                 publisher.verified_templates = self._check_training(db, row, saved, projection, template_proof=proof)
