@@ -136,6 +136,8 @@ def test_unsafe_writer_error_does_not_commit_advanced_catalog(catalog, tmp_path,
 
 @pytest.mark.parametrize("boundary", ["serialize", "work", "learner", "before_commit", "after_commit"])
 def test_interrupted_publication_preserves_exact_next_draws(catalog, tmp_path, monkeypatch, boundary):
+    from oeis_learn import state
+
     root = catalog({f"A{i:06}": [(n, n) for n in range(24)] for i in (1, 2)})
     path = tmp_path / "state"
     with closing(Run(root, path, "cpu", seed=7)) as run:
@@ -151,12 +153,15 @@ def test_interrupted_publication_preserves_exact_next_draws(catalog, tmp_path, m
         def fail(*args, **kwargs):
             raise OSError("checkpoint interruption")
 
-        replace = os.replace
+        # Files may replace an old asset. The final marker must never
+        # overwrite another publication at the same generation.
+        module, name = (state, "publish_marker") if boundary.endswith("_commit") else (os, "replace")
+        publish = getattr(module, name)
 
         def interrupt(src, dst):
             if src.name == boundary or src.name == "commit" and boundary == "before_commit":
                 fail()
-            replace(src, dst)
+            publish(src, dst)
             if src.name == "commit" and boundary == "after_commit":
                 fail()
 
@@ -164,7 +169,7 @@ def test_interrupted_publication_preserves_exact_next_draws(catalog, tmp_path, m
             if boundary == "serialize":
                 patch.setattr(torch, "save", fail)
             else:
-                patch.setattr(os, "replace", interrupt)
+                patch.setattr(module, name, interrupt)
             with pytest.raises(OSError, match="checkpoint interruption"):
                 run.save()
         assert all((run.archive.points.root / prior[name]).exists() for name in ("learner", "work"))
