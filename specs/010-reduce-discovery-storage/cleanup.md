@@ -219,6 +219,59 @@ Real single and multiprocess preview coverage remains in
 | `pilot-storage.sh`, `storage_workstation.py`, `storage_rehearsal.py`, `storage_peak.py`, `evidence_pilot.py`, installed and expanded controls | T035/T043/T127/T275. Preserve earlier 128 × 2 evidence, matched 128 × 8 **one-checker** import, pressure, independent restore, continuation and operation comparisons through T447. The count study cannot settle this comparison. |
 | Rate, live, variety and offline analysis tools | T022/T274, T058/T081/T116 and the reporting and analysis choices. See the [command inventory](#retirement-order-for-study-commands). Retain the detailed profiler and operator diagnostics. |
 
+### Checks before removing more code
+
+The 100 pre-removal cases passed on the installed `5c8f0265` wheel,
+including checker archive validation, interruption, storage pressure,
+the launcher, relocation and overlap. All 20 focused post-removal
+cases passed, including the independent checkpoint measurement and
+the real one- and two-checker previews. The controls in T275 still use
+the same sample capture, engine comparison and recovery procedure.
+
+Two installed release wheels exercised a disposable format-6 source
+outside the producer checkout. `62f68810` wrote the old Parquet
+installation at 128 × 8. A new process on `5c8f0265` refused the old
+approval with unchanged source, stage and destination inventories.
+After copying the installation and moving those three paths offline,
+the new reader reproduced five ordered events, four replay results,
+the generation-1 model score and entry report. One optimizer update
+produced generation 2. It reopened at the new version. Temporarily
+withholding a shard of each copy in turn recovered the other generation.
+The original inventories, score and replay still matched after restoration.
+This verifies the reader boundary on a small fixture. It does not test
+workstation-scale fallback.
+
+The migration drivers in the Dockerfile and build context match
+`fde6f6ad`. The package, native inputs, installation pins, audit receipt
+and three-save scripts match `5c8f0265`. The earlier full-audit and
+fixed-worker reports passed the current reader checks. The installed
+guest, CLI, monitor, profiler, migration and checkpoint help and shell
+syntax checks passed. There is no remaining executable reference to
+the removed calibration modules.
+
+| Independent check | Evidence on the retained path |
+| --- | --- |
+| T428, capacity | Pinned the 128 × 8 layout in CLI and split-device forecasts. Recorded real allocation through a first save for two term lengths on both the default and selected paths. A layout mismatch keeps the forecast unknown. |
+| T430 and T441, compatibility and recovery | The cross-wheel check above complements interruption, stale layout and approval, rollback ownership, damaged copies, reader pins, recovery, historical scoring and exact replay cases. |
+| T437, admission | Malformed trial markers and missing columns must leave the receipt identities and schema untouched. Existing tests cover changed deliveries, retries, revoked support, parked work, recipient isolation and new and migrated updates. |
+| T445, profiling | Kept recovery and regroup, pressure, deadlines, sampling and attribution coverage. Verified repeated requests, ordering and per-operation reads on the Parquet result independently of the SQLite comparison. |
+| T451, variety | Checked the exact prior generation's score after opt-in, restart and rollback. Checked corrupt receipts, estimate labels and matched draw, credit and learner behavior. |
+
+**T521 local validation.** The code at `6a0379b4` used the installed
+`5c8f0265` wheel with identical package and native inputs. The locked Rust
+workspace passed 136 tests and the PyO3 suite passed 28. All 2,021
+distinct CPU Python cases passed. The parallel group passed 1,920,
+isolated transport 52, serial 47, offline AMD compilation one and the
+CPU interpreter five. Four cases ran in both transport and serial.
+This includes the restart test with 8,193 suspended jobs. Offline
+compilation emitted the existing Triton floating-point fusion warning.
+
+The paused-owner watchdog missed its child join deadline during an
+initial run alongside migration tests. It passed in isolation and in
+the full serial suite. CI now schedules that test on the serial runner
+without changing the watchdog or its assertion. These checks do not
+establish workstation performance or authorize the remaining retirements.
+
 ## Conditions for Phase 26
 
 The following gates apply to the remaining system removals.
