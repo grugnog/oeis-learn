@@ -345,8 +345,6 @@ def supervise(cmd, env, attempt, start, reserve, note):
                     elapsed = now-attempt.record["stages"][stage]/1e9
                     note(f"{kind} | {stage} {elapsed:.0f}s, total {now-start:.0f}s, "
                          f"last report {age}, free {free/2**30:.1f} GiB")
-                    if kind != "calibration" and stamp.exists() and time.time()-stamp.stat().st_mtime > 1900:
-                        raise TimeoutError(f"{kind} no live report for over 30 minutes")
                     last = now
                 stage_file = folder / kind / "stage"
                 if stage_file.exists():

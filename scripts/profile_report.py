@@ -3,6 +3,8 @@
 from collections import Counter, defaultdict
 from contextlib import closing, contextmanager, suppress
 from functools import cache
+import csv
+import gzip
 import hashlib
 import json
 import math
@@ -39,19 +41,70 @@ def summarize(samples):
     return {k: distribution(v) for k, v in series.items()}
 
 
-def footprint(state):
+@contextmanager
+def trace_evaluations(path):
+    """One private stream per detailed coordinator. Do not retain program or recipient IDs."""
+    from oeis_learn.evaluation import CurrentArchive
+
+    salt = os.urandom(16)
+    with gzip.open(path, "xt", encoding="utf8", newline="", compresslevel=1) as stream:
+        writer = csv.writer(stream)
+        writer.writerow(("queue", "work", "epoch", "cursor", "sent_ns", "queue_ns", "worker_ns", "commit_ns"))
+
+        def observe(lease, sent, queued, service, committed):
+            work = hashlib.blake2b(lease.work_id.encode(), key=salt, digest_size=12).hexdigest()
+            writer.writerow((lease.queue, work, lease.epoch, lease.cursor, sent, queued, service, committed))
+
+        if CurrentArchive.slice_observer is not None:
+            raise ValueError("Evaluation timing already active")
+        CurrentArchive.slice_observer = staticmethod(observe)
+        try:
+            yield
+        finally:
+            del CurrentArchive.slice_observer
+
+
+def slice_costs(path, start, end):
+    """Match completions to the same right-closed window as the work counters."""
+    result = defaultdict(Counter)
+    with gzip.open(path, "rt", encoding="utf8", newline="") as stream:
+        for row in csv.DictReader(stream):
+            committed = int(row["commit_ns"])
+            if not start < committed <= end:
+                continue
+            sent, queued, service = (int(row[k]) for k in ("sent_ns", "queue_ns", "worker_ns"))
+            lag = committed - sent - queued - service
+            if min(queued, service, lag) < 0 or row["queue"] not in workload.QUEUES:
+                raise ValueError("Invalid evaluation slice")
+            out = result[row["queue"]]
+            out.update(count=1, continued=int(row["cursor"] != "0"), carried_in=int(sent < start),
+                       queue_ns=queued, worker_ns=service, completion_to_commit_ns=lag)
+            for name, value in (("max_worker_ns", service), ("max_queue_ns", queued), ("max_to_commit_ns", lag)):
+                out[name] = max(out[name], value)
+    return dict(result)
+
+
+def footprint(state, *, inventory=True):
     sizes = Counter()
     for base, dirs, files in os.walk(state, followlinks=False):
         relative = Path(base).relative_to(state)
         if not relative.parts:
-            dirs[:] = [name for name in dirs if name in ("history", "recovery", "prompts")]
+            dirs[:] = [name for name in dirs if inventory and name in ("history", "recovery", "prompts")]
         for name in files:
             with suppress(FileNotFoundError):
                 info = (Path(base) / name).lstat()
                 if not stat.S_ISREG(info.st_mode):
                     continue
                 size = info.st_size
-                sizes["state_bytes"] += size
+                if inventory:
+                    sizes["state_bytes"] += size
+                if name.endswith(".parquet"):
+                    sizes["parquet_bytes"] += size
+                    sizes["parquet_files"] += 1
+                elif name.endswith(".pack"):
+                    sizes["packed_bytes"] += size
+                elif name.endswith(".idx"):
+                    sizes["range_index_bytes"] += size
                 if relative.parts and relative.parts[0] in ("recovery", "prompts"):
                     sizes[relative.parts[0] + "_bytes"] += size
                 if name.endswith("-wal"):
@@ -189,12 +242,18 @@ class Samples:
         self.device = Path("/sys/class/drm") / Path(render).name / "device" if render else None
         self.previous = {}
         self.threads = {}
-        self.clock = self.host = self.stage = None
+        self.clock = self.host = self.stage = self.inventory_ns = None
         self.rows = defaultdict(list)
 
     def take(self, stage, roles, gap):
         now = time.monotonic_ns()
-        metrics = capacity(self.device) | footprint(self.state)
+        # Avoid re-statting every immutable shard at the process sampling rate.
+        inventory = self.stage != stage or self.inventory_ns is None or now-self.inventory_ns >= 60_000_000_000
+        if inventory:
+            self.inventory_ns = now
+        metrics = footprint(self.state, inventory=inventory)
+        metrics["footprint_ns"] = time.monotonic_ns() - now
+        metrics.update(capacity(self.device))
         cpus = {row[0]: list(map(int, row[1:9])) for row in map(str.split, Path("/proc/stat").read_text().splitlines())
                 if row and row[0].startswith("cpu")}
         ticks = cpus["cpu"]
@@ -374,7 +433,11 @@ def training(rows, *, windows=None):
     result["timeline"] = []
     for a, b in zip(rows, rows[1:]):
         w = benchmark_window(a, b)
-        result["timeline"].append(dict(start_ns=a["monotonic_ns"], end_ns=b["monotonic_ns"],
+        current = b.get("verification", {})
+        verification = workload.counters_between(a["verification"], current) if "verification" in a else {}
+        verification.update({k: current[k] for k in workload.GAUGES if k in current})
+        result["timeline"].append(dict(verification=verification, pending_generation=b.get("pending_generation"),
+                                       start_ns=a["monotonic_ns"], end_ns=b["monotonic_ns"],
                                        position=b.get("profile_position", {}),
                                        flow=delta(a.get("profile_flow", {}), b.get("profile_flow", {})),
                                        proposals_s=w["proposals_per_second"], steps_s=w["steps_per_second"],

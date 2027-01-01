@@ -375,6 +375,45 @@ def verify(work, parent, device, *, candidate=None, overlap=None):
     return result
 
 
+def profile(work, device, candidate, output):
+    """Profile fresh copies of the same installed generation, never the advanced trial."""
+    revision, image = candidate
+    with protected(work, output.parent) as (new, catalog, request, reserve, _):
+        if (output.resolve() != output or any(output.is_relative_to(src) or Path(src).is_relative_to(output)
+                                              for src in request["paths"])):
+            raise ValueError("choose a separate absolute profile directory")
+        if output.exists():
+            directory(output)
+            if output.stat().st_uid != os.getuid() or output.stat().st_mode & 0o077:
+                raise ValueError("expected a private profile directory")
+        build = request["build"]
+        marker = json.loads(read(new/"installation.json"))["marker"]
+        overlap_tools().approved(build["build"]["revision"], build["image"].removeprefix("sha256:"),
+                                 device, Path(marker).stem[17:], revision)
+        if device == "hip":
+            inspect_image(image, revision)
+        # Use ordinary automatic worker selection even in an operator shell
+        # with overrides for a different run. Detailed passes replay its split.
+        env = os.environ.copy()
+        for key in ("FAST_WORKERS", "SOLVER_WORKERS", "CHECK_WORKERS", "AUTO_WORKERS", "PROPOSAL_BATCH_SIZE",
+                    "TRAINING_BATCH_SIZE", "WRITER_BACKEND", "WRITER_VARIANT", "SOLVER_FIT_SECONDS",
+                    "REVIEW_WORKERS", "REVIEW_BYTES", "MAINTENANCE", "COMPARE_REWRITES"):
+            env.pop("OEIS_" + key, None)
+        env.update(OEIS_HIP_IMAGE=image, OEIS_RESERVE_BYTES=str(reserve), OEIS_CATALOG=str(catalog))
+        command = [sys.executable, "-B", str(Path(__file__).with_name("profile-hip.py")),
+                   "--mode", "full", "--device", device, "--state", str(new),
+                   "--catalog", str(catalog), "--output", str(output)]
+        print(f"Whole-system profile in {output}", flush=True)
+        try:
+            subprocess.run(command, env=env, check=True)
+        except subprocess.CalledProcessError as exc:
+            # Still check the input inventory before reporting a failed pass.
+            failure = exc
+        else:
+            return
+    raise failure
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("work", type=Path)
@@ -385,15 +424,24 @@ def main(argv=None):
                         help="measure consecutive saves with this separate installed build")
     parser.add_argument("--overlap", choices=OVERLAP_MODES,
                         help="five periodic saves with reviewed or full audit, or three with automatic workers and reviewed audit")
+    follow = parser.add_mutually_exclusive_group()
+    follow.add_argument("--profile", type=Path, help="collect a full profile after successful automatic validation")
+    follow.add_argument("--profile-only", type=Path, help="resume the separate full profile without repeating validation")
     args = parser.parse_args(argv)
+    output = args.profile or args.profile_only
+    if output and (args.overlap != "production" or not output.is_absolute()):
+        parser.error("profiling requires --overlap production and an absolute output directory")
     if args.overlap and not args.checkpoint_series:
         parser.error("--overlap requires --checkpoint-series")
     parent = Path(os.environ.get("OEIS_STORAGE_ROOT", args.work.parent))
     options = dict(candidate=args.checkpoint_series) if args.checkpoint_series else {}
     if args.overlap:
         options["overlap"] = args.overlap
-    result = verify(args.work, parent, args.device, **options)
-    print(json.dumps(result, sort_keys=True))
+    if not args.profile_only:
+        result = verify(args.work, parent, args.device, **options)
+        print(json.dumps(result, sort_keys=True), flush=True)
+    if output:
+        profile(args.work, args.device, args.checkpoint_series, output)
 
 
 # Only preparation requires the original installed wheel. The host imports only the standard library.

@@ -156,7 +156,12 @@ sys.path.insert(0, sys.argv.pop(1))
 from profile_roofline import observe
 # On Linux with Yama scope 1 permit only the supervisor and its children to attach.
 ctypes.CDLL(None).prctl(0x59616d61, os.getppid(), 0, 0, 0)
-observe(Path(sys.argv.pop(1)))
+from profile_report import trace_evaluations
+shapes = Path(sys.argv.pop(1))
+observe(shapes)
+from oeis_learn.cli import main
+with trace_evaluations(shapes.with_name("evaluation.csv.gz")):
+    sys.exit(main(sys.argv[1:]))
 """
 
 
@@ -210,7 +215,7 @@ def command(kind, out, seconds, hip, log):
     if kind == "training":
         return [*python, TRAINING_RUNNER, str(out), str(seconds)], env
     if kind == "python":
-        return [*python, PYTHON_SETUP + RUNNER, str(TOOLS), str(out / "shapes.json")], env
+        return [*python, PYTHON_SETUP, str(TOOLS), str(out / "shapes.json")], env
     return [*python, RUNNER], env
 
 
@@ -219,6 +224,19 @@ def start_spy(pid, out, seconds, log):
                              "--pid", str(pid), "--subprocesses", "--threads", "--idle",
                              "--rate", "20", "--duration", str(seconds), "--format", "speedscope",
                              "-o", str(out / "stacks.json")], stdout=log, stderr=log, start_new_session=True)
+
+
+def final_publications(result, receipts):
+    """A capture in the measured window can finish verifying during shutdown."""
+    observed = result.get("training", {}).get("publications", [])
+    known = {(p["generation"], p["start_ns"]): p for p in observed}
+    result["exit_saves"] = []
+    for row in receipts:
+        key = row["generation"], row["start_ns"]
+        if key in known:
+            known[key].update(row)
+        elif row.get("settled_ns", row["end_ns"]) > result["end_ns"]:
+            result["exit_saves"].append(row)
 
 
 def capture(args, options):
@@ -258,8 +276,6 @@ def capture(args, options):
                 if (out.parent / "STOP").exists() and stage != "save":
                     os.kill(pid, signal.SIGINT)
                     stage, stopping = "save", now
-                if now - last_live > 1800:
-                    raise TimeoutError(f"{kind} stalled in {stage} for 30 min")
                 if gated and stage == "measure" and (out / "window.json").exists():
                     stage, stopping = "save", now
                     last_live, next_log = now, 0
@@ -284,7 +300,9 @@ def capture(args, options):
                         left = f", ~{max(0, args.warmup_seconds - (now-live)):.0f}s left plus worker settling"
                     elif stage == "measure":
                         left = f", ~{max(0, args.seconds - (now-measuring)):.0f}s left"
-                    note(f"{kind} | {stage}, elapsed {now-start:.0f}s{left}, used {report.footprint(state)['state_bytes']/2**30:.2f} GiB")
+                    free = samples.rows[stage][-1]["free_bytes"]
+                    note(f"{kind} | {stage}, elapsed {now-start:.0f}s{left}, "
+                         f"last live {now-last_live:.0f}s ago, free {free/2**30:.2f} GiB")
                     next_log = now + 30
                 try:
                     line = pending.get(timeout=.25)
@@ -372,12 +390,14 @@ def capture(args, options):
             proc.stdout.close()
     if not gated:
         result["training"] = report.training(rows)
+    if kind == "python":
+        result["training"]["evaluation_slices"] = report.slice_costs(
+            out / "evaluation.csv.gz", result["start_ns"], result["end_ns"])
     after = checkpoint(state, result.get("training", {}).get("verification"))
     verify_exit(before, after, last_row, terminal)
     result["terminal"] = {k: terminal[k] for k in ("save_generation", "checkpoint_digest", "model_version")}
     if "coordinator_timing" in terminal:
-        result["exit_saves"] = [save for save in terminal["coordinator_timing"]["publications"]
-                                if save["end_ns"] > result["end_ns"]]
+        final_publications(result, terminal["coordinator_timing"]["publications"])
         result["shutdown"] = terminal.get("shutdown_timing", {})
     import torch
     result["versions"] = dict(torch=str(torch.__version__), hip=torch.version.hip, python=platform.python_version())
@@ -624,7 +644,7 @@ def prepare(state, files, temp):
                 try:
                     copying.wait(timeout=30)
                 except subprocess.TimeoutExpired:
-                    size = report.footprint(Path(temp))
+                    size = report.footprint(Path(temp), inventory=False)
                     note(f"Copying, elapsed {time.monotonic()-start:.0f}s, free {size['free_bytes']/1024**3:.1f} GiB")
             if copying.returncode:
                 raise ValueError("Could not copy the stopped state")
@@ -659,7 +679,10 @@ def collect(args):
         # A new writer database, plus the next sealed work and learner pair.
         publication = identity["publication"]
         learner = identity["files"]["recovery/" + publication["learner_digest"]]
-        reserve = 2 * publication["work_bytes"] + learner["size"]
+        floor = int(os.getenv("OEIS_RESERVE_BYTES", "0"))
+        if floor < 0:
+            raise ValueError("negative operator reserve")
+        reserve = floor + 2 * publication["work_bytes"] + learner["size"]
         kinds = host.schedule(args.mode, args.device)
         runtime = dict(kernel=platform.release(), machine=platform.machine(), cpu_count=os.cpu_count(),
                        affinity=sorted(os.sched_getaffinity(0)), python=platform.python_version(),
@@ -712,7 +735,7 @@ def collect(args):
                     raise ValueError("Shape digest changed")
                 shutil.copyfile(shape, attempt.path / "shapes.json")
                 cmd, env = invocation(local, kind, None, catalog, revision, image)
-                return host.supervise(cmd, env, attempt, start, 0, note)
+                return host.supervise(cmd, env, attempt, start, floor, note)
             host.space(out, total + reserve)
             with tempfile.TemporaryDirectory(prefix=".profile-", dir=out.parent) as temp:
                 clone = Path(temp)

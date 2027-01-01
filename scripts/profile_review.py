@@ -67,6 +67,7 @@ FAMILIES = re.compile(
     r"publication|recovery|loss|slow|deferral|results|proposals|optimizer|proposal|examples|result)"
     r"[a-z0-9_.]{0,96}")
 RESOURCE = re.compile(
+    r"footprint_ns|parquet_(?:bytes|files)|packed_bytes|range_index_bytes|"
     r"tree_(?:cpu|elapsed)_ns|(?:supervisor|helper)\.(?:running|runnable|blocked_estimate|unclassified)_ns|"
     r"(?:(?:fast|solver|check|coordinator)\.)?(?:cpu|memory|io|host|cgroup|other_host|gpu|mem|"
     r"power|temp|freq|fan|wal|state|pss|rss|shared|private|free|minor|major|main|read|write|rchar|"
@@ -145,8 +146,16 @@ def sample_records(rows):
                    report_gap_s=row["report_gap_s"])
 
 
+def slice_summary(data):
+    fields = ("count", "continued", "carried_in", "queue_ns", "worker_ns", "completion_to_commit_ns",
+              "max_worker_ns", "max_queue_ns", "max_to_commit_ns")
+    return {name: numbers(row, fields) for name, row in data.items() if name in workload.QUEUES}
+
+
 def window_record(name, w):
     record = dict(id=name, **numbers(w, WINDOW_FIELDS))
+    if "evaluation_slices" in w:
+        record["evaluation_slices"] = slice_summary(w["evaluation_slices"])
     if "coordination" in w:
         record["coordination"] = numbers(w["coordination"], workload.COORDINATION)
     if "verification" in w:
@@ -235,10 +244,11 @@ def add_pass(root, name, meta, data, tables):
         tables["windows"].append(window_record(name, w))
         for row in w["timeline"]:
             add("timeline", "work", **numbers(row, ("start_ns", "end_ns", "submissions", "updates", "tokens",
-                                                    "waits_s", "saves_s", "failures")),
+                                                    "waits_s", "saves_s", "failures", "pending_generation")),
+                verification=numbers(row.get("verification", {}), workload.WORK | workload.STOPS | set(workload.GAUGES)),
                 queued=numbers(row["queued"], LANES), pending=numbers(row["pending"], LANES),
                 position=numbers(row.get("position", {}), ("catalog_pass", "usable", "released_pages", "submitted")),
-                flow=counters(row.get("flow", {}), re.compile(r"(?:admit|cross_admit|solver|cache)\.[a-z0-9_.]{1,96}")),
+                flow=counters(row.get("flow", {}), re.compile(r"(?:admit|cross_admit|solver|cache|fast|evaluation|check|visible)\.[a-z0-9_.]{1,96}")),
                 phase_ns=phases(row["phase_ns"]),
                 occupancy={k:numbers(v, ("assigned", "service")) for k, v in row["occupancy"].items() if k in POOLS})
         for row in w.get("timeouts", ()):

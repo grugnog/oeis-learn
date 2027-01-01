@@ -425,6 +425,7 @@ class _ArchiveSession:
     compare_rewrites = False
     execution_target = 128 << 20
     attempt_samples = None
+    slice_observer = None
 
     def _recovering(self):
         # Training can recover only an acknowledged pair of work and learner.
@@ -1016,6 +1017,8 @@ class _ArchiveSession:
                     finished = job["sent_ns"] + queue_ns + worker_ns
                     if finished <= committed:
                         record_sample(self.profile, job["lease"].queue, completion_to_commit_ns=committed - finished)
+                        if self.slice_observer is not None:
+                            self.slice_observer(job["lease"], job["sent_ns"], queue_ns, worker_ns, committed)
         if leases:
             if self.sql_profile is not None:
                 self.sql_profile["sql_refill_items"] += len(leases)
