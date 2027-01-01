@@ -8,7 +8,8 @@ are complete. Keep the launcher, checkout, driver files, image and input
 paths at `fde6f6ad` for the existing installation. Retain the preflight
 review, [external review](migration-review.md) and rollback files.
 Keep training stopped. The [automatic retry at `5c8f0265`](checkpoint-followup.md)
-completed T503. Preserve its report and log. A future private comparison
+completed T503. The [repeat at `2e569726`](checkpoint-verification.md)
+also passed. Preserve both reports and logs. Any future private comparison
 requires a separate candidate checkout, the [three-save procedure](checkpoint-costs.md#workstation-procedure)
 and the [evidence and branch gates](convergence-recovery.md).
 The five-save synchronous and fixed-worker trials are complete.

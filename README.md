@@ -289,6 +289,22 @@ threads. Combine it with separately attributed worker effort only when
 both are present. Missing timing or incomplete coverage leaves a gap in
 the report. Keep the stopped source and local capture for recovery.
 
+The work timeline pairs verification queue depths and checkpoint activity
+with interval counts of positions, guest calls, fuel, verdicts and SQL
+work. When a save settles during shutdown the timeline includes its final
+outcome. Detailed pass reports distinguish capture, concurrent verification
+and settlement. Live samples include the current database and WAL.
+Complete inventories of the recovery tree run on stage changes and about
+once per minute. An absent inventory means no measurement at that tick.
+
+The Python pass alone writes a private `python/evaluation.csv.gz` under
+its numbered attempt. The rows give dispatch time, queue delay, worker
+service and commit time in monotonic nanoseconds. Within this file an
+anonymous ID links successive slices of the same work. A slice can serve
+several recipients and a qualification can require many slices. The
+portable review includes queue totals and maxima without identifiers.
+Normal training collects no such trace.
+
 The **full profile** measures at least 65 active minutes in the ordinary
 pass. Separate copies collect idle-inclusive Python stacks, native user
 CPU samples, ROCm activity and a PyTorch training trace. Each learner

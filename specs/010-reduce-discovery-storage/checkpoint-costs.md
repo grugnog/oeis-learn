@@ -197,14 +197,17 @@ From the repository on the same workstation, use a temporary checkout.
   trial=$(mktemp -d)
   git worktree add --quiet --detach "$trial" FETCH_HEAD
   trap 'git worktree remove "$trial"' EXIT
-  log=$(mktemp "${OEIS_STORAGE_ROOT:-$HOME}/oeis-checkpoint.XXXXXXXX.log")
+  root=${OEIS_STORAGE_ROOT:-$HOME}
+  log=$(mktemp "$root/oeis-checkpoint.XXXXXXXX.log")
+  profile="$root/oeis-profile-$(git -C "$trial" rev-parse --short=12 HEAD)"
   echo "Private console log in $log"
   "$trial/scripts/checkpoint-series.sh" --approved-copy \
-    "${OEIS_STORAGE_ROOT:-$HOME}/oeis-migration.ZWnrAr8O" --overlap production 2>&1 | tee "$log"
+    "$root/oeis-migration.ZWnrAr8O" --overlap production --profile "$profile" 2>&1 | tee "$log"
 )
 ```
 
-Upload only the printed `oeis-restart.*/restart.json`. Keep the console
+Upload the printed `oeis-restart.*/restart.json` and the separate
+`oeis-profile-*/review.zip`. Keep the console
 log local. It can contain catalog identifiers and worker error text.
 The option selects the usual HIP workload on the private copy. It
 has no authority to train on the installation or modify the rollback.
@@ -237,11 +240,28 @@ has no authority to train on the installation or modify the rollback.
    immutable prefix, verify the captured learner and make another
    update. Reconcile the report on the host.
 
-The Phase 29 controls imply about 55 minutes before build and
-differences in training load. Subtract the last two periodic cuts
-(951 s) from 4,147 s and allow another 80 s for startup sizing.
-Budget **55–80 minutes including a typical build**. Additional work
-or pressure on storage and workers can extend the run. This is an estimate. With the
+6. Only after successful validation, release the trial copy and
+   recheck the original installation and audit. Run the full
+   [profile](../../README.md#profiling-a-stopped-run) with the same
+   image and catalog. Start each pass from a fresh generation 1 copy.
+   Use automatic sizing for ordinary training and its settled split
+   for the diagnostic passes. The reserve applies on both paths.
+   Have `perf` and `py-spy` available for stack attribution. See the
+   [analysis plan](checkpoint-verification.md#whole-system-profile).
+
+If the checkpoint trial succeeded and the profile was interrupted,
+replace `--profile` with `--profile-only` on the **same revision** and
+output. If the branch advanced, substitute the original commit for
+`FETCH_HEAD` in the worktree command. The profile checks its own inputs
+and reuses matching completed passes. It cannot certify a checkpoint trial.
+
+Budget **80–100 minutes** for validation including a typical build
+based on two measured trials. The full profile adds 98 scheduled
+minutes, five fresh recoveries and exit publications, independent
+image and input checks, copies and any periodic saves. At the last
+355 s restore and 493 s exit rates those two operations alone add
+about 71 minutes. Allow **5–7 hours total**, potentially longer on
+cold storage. This is an estimate. With the
 previous filesystem and reserve, preflight asks for about 315.4 GiB
 of scratch allowance plus 144.2 GiB reserve. The measured peak for
 the longer predecessor was about 115.5 GiB. The launcher recomputes

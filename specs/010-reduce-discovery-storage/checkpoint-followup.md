@@ -2,6 +2,9 @@
 
 ## Decision
 
+The [second automatic trial and follow-up](checkpoint-verification.md)
+now supply the workstation comparison proposed here.
+
 The private HIP retry at `5c8f0265` recovered the exact exit checkpoint
 and learned again. It also exposed expensive captures and a slow first
 rotation. Use it as the baseline for the following CPU changes. It ran
@@ -404,11 +407,10 @@ test doubles, documentation and reviewed pins.
   counters and rejects a partial group. The original full audit and
   installation identities remain unchanged.
 
-For the next private comparison, keep the same installed input and
-automatic settings. Compare useful work during all three checks, first
-and later rotation CPU and I/O, total capture and settlement, exit and
-restart. Inspect the new deferral counts alongside page releases and
-learning. Preserve runs with little or no overlap. T022 and T274 still
+The [second private comparison](checkpoint-verification.md) used the same
+installed input and automatic settings for all three checks, first and
+later rotation, total capture and settlement, exit and restart.
+Defer evaluation intake and throughput work to Spec 011. T022 and T274 still
 need representative rate evidence. T082, T276 and T426 still need
 device peaks, 24-hour growth, fallback, relocation and rollback at scale.
 Keep [branch reconciliation](convergence-recovery.md#branch-reconciliation)

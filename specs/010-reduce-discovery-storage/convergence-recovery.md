@@ -3,10 +3,10 @@
 ## Workstation state and next action
 
 Keep the original format-6 publication and the installed generation 1 stopped.
-The operator completed [one private three-save run](checkpoint-followup.md)
-for T503. Preserve the migration workspace, local image, catalog, pins,
+The operator completed [two private three-save runs](checkpoint-verification.md)
+using the same installation. Preserve the migration workspace, local image, catalog, pins,
 external review, rollback data and previous reports. Do not repeat preparation
-or installation. The candidate ran on its own copy.
+or installation. Each candidate ran on its own copy.
 
 | Revision | Evidence and its limit |
 | --- | --- |
@@ -19,6 +19,7 @@ or installation. The candidate ran on its own copy.
 | `d1ac9a27` | Local diagnostic rehearsals. An injected evaluation exception tested reporting. It supplies no diagnosis of the workstation failure. |
 | `15faa4f5` | The next automatic run stopped on one [short catalog entry](checkpoint-costs.md#diagnosing-a-stopped-trial) while generation 2 was still pending. The run ended before publication. |
 | `5c8f0265` | [Corrected retry](checkpoint-costs.md#diagnosing-a-stopped-trial) in a separate checkout. The CPU rehearsal passed. The [HIP report](checkpoint-followup.md) verified generation 5 and a further update. |
+| `2e569726` | [Repeat with the Phase 33 implementation](checkpoint-verification.md). Generation 5 verified, fresh update passed. Foreground savings and first rotation pressure motivated Phase 34. |
 
 The [generation 48 census](convergence-migration.md#workstation-evidence-and-operator-choice)
 found 107 **waiting**, zero dispatched optional probes. Their retirement
@@ -71,7 +72,7 @@ checks because they take time would invalidate the measurement.
 
 | Decision | Evidence still needed |
 | --- | --- |
-| Checkpoint costs | [Phase 33](checkpoint-followup.md) records T503, T512 and the T515 prototype. Measure capture, useful overlap and exit on the workstation before extrapolating to real saves. |
+| Checkpoint costs | [Phase 33](checkpoint-followup.md) records T503, T512 and the T515 prototype. The [workstation repeat](checkpoint-verification.md) covers capture, useful overlap and exit. The read-ahead and module reuse changes have CPU evidence only. |
 | T022 and T274 | Resolve the inconclusive same-build rate and tail controls, pairing, workload and calibration issues before interpreting release throughput. An ETA or pause objective cannot fail a useful result. |
 | T035, T043, T127 and T275 | Reconcile independent engine and geometry comparisons on held-out, equal-work inputs, including import, recovery, skew and peak storage. Preserve the difference between the generic control and the four checkers selected for this workstation. |
 | T058, T081 and T116 | Compare representative live work, load, pressure and endurance, including routine saves, synchronous exit and restart. Retain the reference result and failed or incomplete comparisons. SC-006 stays optional. Historical lookup latency is diagnostic. |
@@ -82,7 +83,7 @@ checks because they take time would invalidate the measurement.
 
 [PR #91](https://github.com/grugnog/oeis-learn/pull/91) stayed at
 `010-reduce-discovery-storage` on `fde6f6ad` so a pull could not change
-the protected launchers during preparation or installation. Phases 24–33
+the protected launchers during preparation or installation. Phases 24–34
 are on `010-phase-24-local`. The stopped copy is authenticated by local
 `pins.json`, the original image digest and protected files.
 

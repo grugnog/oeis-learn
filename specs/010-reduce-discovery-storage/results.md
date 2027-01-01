@@ -1,8 +1,8 @@
 # Storage decision record
 
 > **Current decision.** Installation and first private restart at `fde6f6ad`
-> are complete. The [automatic checkpoint trial](checkpoint-followup.md)
-> also passed on a private copy. Keep both saves stopped.
+> are complete. Both [automatic checkpoint trials](checkpoint-verification.md)
+> passed on private copies. Keep both saves stopped.
 > See [failure guidance](checkpoint-costs.md#diagnosing-a-stopped-trial),
 > [evidence still needed](convergence-recovery.md#performance-decisions-and-dependencies)
 > and the [PR fast-forward gate](convergence-recovery.md#branch-reconciliation).
@@ -26,7 +26,7 @@ open. The selected layout does not by itself prove that a release meets them.
 | Current publication | 699,093 training winners and 7,027 donor entries. 34,845 winners and 83 entries withheld. The staged 701,768 verdicts map to 701,767 supported assignments. One repeated assignment differs in fuel only and accounts for one new supplier. | Distinct verdicts do not all earn additional credit. Held-out data, memory, policy and revision agree for this repeat. |
 | Learner and work | Model version 14,722,752, compact weights matched, 104 jobs, 13 converted fits, one transfer and no blockers. Preserve 117 unknown proposal versions. The [probe decision](convergence-migration.md#workstation-evidence-and-operator-choice) concerned 107 waiting samplers. | The collector inspects the stage. Execution and learning require a running copy. |
 | Apply | The operator recorded `installed`, 8,987.916 s, no blockers or cleanup. Apply reported 23,542,246,680 stage bytes. The review counted 23,548,658,531 logical and 23,608,524,800 allocated bytes for the whole sealed tree. | The 6,411,851-byte preview manifest exactly explains the difference between apply and the logical total. Keep the original pinned marker and review. |
-| Recovery | The first private restart published generation 2 after one update on 32 examples. A separate synchronous series reached generation 6 with a full history audit. The fixed-worker series reached generation 7. | [The corrected automatic run](convergence-recovery.md#workstation-state-and-next-action) at `5c8f0265` is pending. A stopped attempt proves no save or recovery. |
+| Recovery | The first private restart published generation 2 after one update on 32 examples. A separate synchronous series reached generation 6 with a full history audit. The fixed-worker series reached generation 7. | The [automatic runs](checkpoint-verification.md) at `5c8f0265` and `2e569726` each reopened generation 5 and advanced again. Neither exercise changes the installed save. |
 
 The external review ZIP has SHA-256
 `d1789285ea38e3e5ddcb9d629eb2c61c78806771d5d948d7358c7e71c61bf9ac`.
@@ -38,8 +38,9 @@ not merge later learning.
 the next save, the 24-hour growth forecast, independent fallback,
 relocation and rollback evidence on the real scale. The private series
 omits the rollback tree. The [automatic run and CPU follow-up](checkpoint-followup.md)
-answer T503, T512 and T515. The workload slowed and verification costs
-varied widely. Neither a sustained throughput result nor cutover follows.
+answer T503, T512 and T515. The [second run](checkpoint-verification.md)
+reduced foreground time. Verification costs varied widely. Throughput
+and cutover remain open.
 See [the cleanup dependencies](cleanup.md#phase-26-preparation).
 The historical records below precede these results.
 

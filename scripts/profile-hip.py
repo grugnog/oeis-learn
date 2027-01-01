@@ -135,12 +135,20 @@ sys.exit(main(sys.argv[1:]))
 """
 
 
-def check_window(directory, seconds):
+def check_window(directory, seconds, *, training=False):
     receipt = json.loads((directory / "window.json").read_text())
     elapsed = (receipt["end_ns"] - receipt["start_ns"]) / 1e9
+    # Kineto stops on an optimizer boundary. A slow next batch can put
+    # that boundary well beyond the requested duration on a large save.
+    late = elapsed > seconds + 5
+    if training and late:
+        updates = receipt.get("updates", [])
+        due = receipt["start_ns"] + seconds * 10**9
+        late = not (updates and all(u["end_ns"] < due for u in updates[:-1])
+                    and due <= updates[-1]["end_ns"] <= receipt["end_ns"])
     if (receipt["pid"] != int((directory / "target.pid").read_text())
             or receipt["resume_status"] or receipt["pause_status"]
-            or receipt["seconds"] != seconds or not seconds <= elapsed <= seconds + 5):
+            or receipt["seconds"] != seconds or elapsed < seconds or late):
         raise ValueError("Invalid ROCm trace interval or marker failure")
 
 
@@ -376,7 +384,7 @@ def capture(args, options):
             if proc.wait(timeout=90):
                 raise RuntimeError(f"Learner failed. See {kind}/stderr.log")
             if gated and rows:
-                check_window(out, args.seconds)
+                check_window(out, args.seconds, training=kind == "training")
                 receipt = json.loads((out / "window.json").read_text())
                 stopping = receipt["end_ns"] / 1e9
                 result.update(start_ns=receipt["start_ns"], end_ns=receipt["end_ns"])
@@ -391,8 +399,9 @@ def capture(args, options):
     if not gated:
         result["training"] = report.training(rows)
     if kind == "python":
+        selected, = (part for part in result["training"]["segments"] if part["selected"])
         result["training"]["evaluation_slices"] = report.slice_costs(
-            out / "evaluation.csv.gz", result["start_ns"], result["end_ns"])
+            out / "evaluation.csv.gz", selected["start_ns"], selected["end_ns"])
     after = checkpoint(state, result.get("training", {}).get("verification"))
     verify_exit(before, after, last_row, terminal)
     result["terminal"] = {k: terminal[k] for k in ("save_generation", "checkpoint_digest", "model_version")}
