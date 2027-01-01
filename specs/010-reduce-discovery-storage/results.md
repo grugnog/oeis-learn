@@ -18,7 +18,7 @@ open. The selected layout does not by itself prove that a release meets them.
 | Evidence | Observation | Limit |
 | --- | --- | --- |
 | Original | Generation 48 at `18b930e4`, publication `9f2c82ec1decbe845622c0f960a508910aa91ebbdb956bb24ce7bca32f48dcac`. The source revision comes from `identity.producer` in the sealed review. | `f722d1cf` is a later code-review snapshot. Its diff from the producer contains only the constitution and Spec 008 files. Preserve the actual producing build for rollback. |
-| Preparation | `fde6f6ad`, four checkers, 128 rows × eight groups. The last committed ordinal is 29,970,545. Preflight and preparation took 163,672.248 s. Device 66306 recorded a peak delta of 48,075,915,264 bytes and a minimum of 938,302,521,344 free against 154,863,345,664 reserved. | These are observations through sealing. They cannot price an installation and subsequent rotation. |
+| Preparation | `fde6f6ad`, four checkers, 128 rows × eight groups. The last committed ordinal is 29,970,545. Preflight and preparation took 163,672.248 s. Device 66306 recorded a peak delta of 48,075,915,264 bytes and a minimum of 938,302,521,344 free against 154,863,345,664 reserved. | See [device observations](#device-observations-through-installation) for the separate installation interval. |
 | Ordered history | 15,346,696 limited + 12,850,021 pending + 1,773,828 reusable = 29,970,545. No missing originals, changed splits or quarantined events. The old 733,938 winning structures and 7,110 entries remain available as history. | Pending history and mandatory jobs have different denominators. |
 | Current publication | 699,093 training winners and 7,027 donor entries. 34,845 winners and 83 entries withheld. The staged 701,768 verdicts map to 701,767 supported assignments. One repeated assignment differs in fuel only and accounts for one new supplier. | Distinct verdicts do not all earn additional credit. Held-out data, memory, policy and revision agree for this repeat. |
 | Learner and work | Model version 14,722,752, compact weights matched, 104 jobs, 13 converted fits, one transfer and no blockers. Preserve 117 unknown proposal versions. The [probe decision](convergence-migration.md#workstation-evidence-and-operator-choice) concerned 107 waiting samplers. | The collector inspects the stage. Execution and learning require a running copy. |
@@ -50,7 +50,7 @@ requires a successful independent restore before publishing the directory.
 | Interval | Measured machine time | Accounting |
 | --- | ---: | --- |
 | Guarded preparation | 163,672.248 s | Includes 465.786 s of preflight. No resume. |
-| Apply through publication | 8,987.916 s | Includes the child restore. The summary has no separate restore timer. |
+| Apply through publication | 8,987.916 s | Includes 498.398 s in the fresh-process restore phase. |
 | Total | **172,660.164 s (47.96 h)** | Excludes operator wait and subsequent private trials. |
 
 The original proportional estimate of 29.50–31.64 hours came from two
@@ -60,6 +60,35 @@ so this comparison cannot isolate a checker or engine effect. The later
 [private first open and exhaustive audit](checkpoint-investigation.md#starting-evidence)
 are separate observations. Charging either to apply again would overstate
 the time until the installation was usable.
+
+### Where installation time went
+
+The private apply log has SHA-256
+`e969ab2f7a243bab74ecf9cb9b447ba1ab7b384d6fdf4fa865d47f83812771c3`.
+Its final record matches the operator's installation receipt, including
+the approval digest, 29,970,545 events, stage length and empty blocker list.
+The archive, stage and rollback byte counters reached their respective
+reviewed totals. The run neither resumed nor performed a separate inspection.
+
+| Apply phase | Seconds |
+| --- | ---: |
+| Load and verify the reviewed stage | 7,446.501 |
+| Reconcile the continuation | 139.435 |
+| Publish the recovery pair | 467.085 |
+| Copy the rollback assets | 151.034 |
+| Fresh restore and associated checks | 498.398 |
+| Other input checks, catalog work and remaining time | 285.463 |
+| **Total** | **8,987.916** |
+
+Stage restoration consumed **82.85%** of apply. All 3,992,600 SQLite
+pages had copied 8.35 seconds into that phase. The next 7,438.15 seconds
+used 7,312.72 process CPU seconds, close to one busy core. The
+[pinned stage reader](https://github.com/grugnog/oeis-learn/blob/fde6f6ad8bd738054c30583b9569f0b97e6d98dd/src/oeis_learn/migration_stage.py#L407-L424)
+then checks the embedded inventory and calls the
+[full ordered verification](https://github.com/grugnog/oeis-learn/blob/fde6f6ad8bd738054c30583b9569f0b97e6d98dd/src/oeis_learn/evidence_store.py#L484-L519).
+The log cannot divide that interval between SQL, decoding and validation.
+This cost belongs to the one-time installation. The separate fresh restore
+took about eight minutes including checks.
 
 ### Storage accounting at 29,970,545 events
 
@@ -86,12 +115,35 @@ They used two groups per shard. T275 still requires matched eight-group
 comparisons with one checker. The four-checker production choice answered
 a different question.
 
-**Device and growth.** Device 66306 carried all migration roles. Its
-observed peak increase was 44.77 GiB through preparation. The installation
-summary lacks device samples. Check the original `apply.*.log` for
-`devices`, minimum free bytes and reserve through the final phase.
-Keep the starting free space for each interval. Separate high-water
-deltas cannot be added or applied to a different starting inventory.
+### Device observations through installation
+
+All migration roles used device 66306. The 24 apply records with device
+readings agree on the initial free space and reserve. The [guard](https://github.com/grugnog/oeis-learn/blob/fde6f6ad8bd738054c30583b9569f0b97e6d98dd/src/oeis_learn/migration_capacity.py#L202-L225)
+reports each interval's initial free space minus its running minimum.
+
+| Interval | Starting free, GiB | Minimum free, GiB | Largest observed decrease, GiB |
+| --- | ---: | ---: | ---: |
+| Guarded preparation | 918.64 | 873.86 | 44.77 |
+| Apply including fresh restore | 896.66 | 793.68 | 102.98 |
+| From initial preflight across both sets of readings | 918.64 | 793.68 | 124.95 |
+
+Apply started with 962,785,935,360 bytes free. The lowest reading,
+852,210,339,840 bytes, first appeared after the child restore and held
+through `installed`. That left **649.45 GiB above the 144.23 GiB reserve**.
+Of the 110,575,595,520-byte observed decrease during apply, 65.65 GiB
+occurred during the rollback copy and 37.33 GiB outside it. The
+[post-seal forecast](migration-review.md#disk-arithmetic) allowed
+165.30 GiB for restore in the measured scenario and 524.46 GiB under
+stress. Both covered the observed apply decrease.
+
+The combined decrease was 134,168,096,768 bytes from the original
+preflight baseline. Adding the two interval peaks would count temporary
+preparation space again. Device readings include unrelated writes and
+can miss transient allocations between samples, including during the
+498-second child restore. They cannot supply the installed file inventory
+for SC-002 or a continuous record through the next save.
+
+### Subsequent private saves and growth
 
 The Phase 34 trial's sampled minimum was 516.38 GiB free, 372.15 GiB
 above its reserve. Its own copy excluded the rollback tree. The original
