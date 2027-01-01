@@ -8,7 +8,7 @@ use serde_json::{value::RawValue, Value};
 use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 pub(super) const LIMIT: usize = 8 << 20;
 pub(super) const INVALID: &str = "invalid active publication reference";
@@ -82,9 +82,13 @@ fn parse<'a, T: Deserialize<'a>>(data: &'a str) -> Result<T> {
 
 // Splice only a borrowed token from this very document. A JSON parse and
 // re-encode of the whole document would change escapes or decimal spelling.
+fn token_offset(raw: &str, token: &RawValue) -> usize {
+    token.get().as_ptr() as usize - raw.as_ptr() as usize
+}
+
 fn replace(raw: &str, token: &RawValue, value: &str) -> Result<String> {
+    let start = token_offset(raw, token);
     let token = token.get();
-    let start = token.as_ptr() as usize - raw.as_ptr() as usize;
     let len = raw.len() - token.len() + value.len();
     if len > LIMIT {
         return Err(invalid());
@@ -305,19 +309,18 @@ fn object(c: &rusqlite::functions::Context<'_>, index: usize, kind: usize) -> Re
 }
 
 // Evidence order interleaves bindings that share a module or an offer.
-// Cache only authenticated object contents, up to 1 MiB per scalar per
-// connection. Bindings and proposal projections remain row-specific.
-struct Expansions<T: ?Sized> {
+// Keep at most 1 MiB of object data per scalar on this connection.
+struct Expansions<T> {
     entries: HashMap<[u8; 32], Expansion<T>>,
     bytes: usize,
 }
 
-struct Expansion<T: ?Sized> {
+struct Expansion<T> {
     payload: Box<[u8]>,
-    decoded: Box<T>,
+    decoded: T,
 }
 
-impl<T: AsRef<[u8]> + ?Sized> Expansions<T> {
+impl<T> Expansions<T> {
     fn new() -> Self {
         Self {
             entries: HashMap::new(),
@@ -327,11 +330,11 @@ impl<T: AsRef<[u8]> + ?Sized> Expansions<T> {
 
     fn get(&self, digest: &[u8], payload: &[u8]) -> Option<&T> {
         let entry = self.entries.get(digest)?;
-        (entry.payload.as_ref() == payload).then_some(entry.decoded.as_ref())
+        (entry.payload.as_ref() == payload).then_some(&entry.decoded)
     }
 
-    fn remember(&mut self, digest: &[u8], payload: &[u8], decoded: Box<T>) {
-        let size = digest.len() + payload.len() + decoded.as_ref().as_ref().len();
+    fn remember(&mut self, digest: &[u8], payload: &[u8], bytes: usize, make: impl FnOnce() -> T) {
+        let size = digest.len() + payload.len() + bytes;
         if size > 1 << 20 {
             return;
         }
@@ -343,17 +346,38 @@ impl<T: AsRef<[u8]> + ?Sized> Expansions<T> {
             self.entries.clear();
             self.bytes = 0;
         }
-        if let Some(old) = self.entries.insert(
-            digest,
-            Expansion {
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.entries.entry(digest) {
+            slot.insert(Expansion {
                 payload: payload.into(),
-                decoded,
-            },
-        ) {
-            self.bytes -= digest.len() + old.payload.len() + old.decoded.as_ref().as_ref().len();
+                decoded: make(),
+            });
+            self.bytes += size;
         }
-        self.bytes += size;
     }
+}
+
+struct ExpandedBinding {
+    raw: Box<str>,
+    expanded: Box<str>,
+    module: std::ops::Range<usize>,
+}
+
+// The public module is always a compact JSON array of unsigned bytes.
+// Reuse decimal spellings even when every module in the scan is unique.
+fn module_json(bytes: &[u8]) -> String {
+    static LITERALS: LazyLock<[String; 256]> =
+        LazyLock::new(|| std::array::from_fn(|byte| format!("{byte},")));
+    let literals = &*LITERALS;
+    let mut out = String::with_capacity(2 + 4 * bytes.len());
+    out.push('[');
+    for &byte in bytes {
+        out.push_str(&literals[byte as usize]);
+    }
+    if !bytes.is_empty() {
+        out.pop();
+    }
+    out.push(']');
+    out
 }
 
 pub(super) fn register(db: &Connection, checks: Arc<Mutex<OfferChecks>>) -> Result<()> {
@@ -361,22 +385,36 @@ pub(super) fn register(db: &Connection, checks: Arc<Mutex<OfferChecks>>) -> Resu
     let flags = FunctionFlags::SQLITE_UTF8
         | FunctionFlags::SQLITE_DETERMINISTIC
         | FunctionFlags::SQLITE_DIRECTONLY;
-    let bindings = RefCell::new(Expansions::<str>::new());
+    let bindings = RefCell::new(Expansions::<ExpandedBinding>::new());
     db.create_scalar_function("oeis_binding", 3, flags, move |c| {
         let raw = text(c, 0)?;
         let digest = c.get_raw(1).as_blob().map_err(|_| invalid())?;
         let payload = c.get_raw(2).as_blob().map_err(|_| invalid())?;
-        let token = parse::<Binding>(raw)?.executable.wasm;
-        if let Some(wasm) = bindings.borrow().get(digest, payload) {
-            return replace(raw, token, wasm);
+        if let Some(entry) = bindings.borrow().get(digest, payload) {
+            if raw == entry.raw.as_ref() {
+                return Ok(entry.expanded.to_string());
+            }
+            // Only the authenticated module is common. Reparse the new
+            // binding and preserve every byte outside its own wasm token.
+            let token = parse::<Binding>(raw)?.executable.wasm;
+            return replace(raw, token, &entry.expanded[entry.module.clone()]);
         }
-        let module = object(c, 1, 0)?;
-        let wasm = serde_json::to_string(&module).map_err(|_| invalid())?;
+        let token = parse::<Binding>(raw)?.executable.wasm;
+        let wasm = module_json(&object(c, 1, 0)?);
         let expanded = replace(raw, token, &wasm)?;
-        bindings.borrow_mut().remember(digest, payload, wasm.into());
+        let start = token_offset(raw, token);
+        bindings
+            .borrow_mut()
+            .remember(digest, payload, raw.len() + expanded.len(), || {
+                ExpandedBinding {
+                    raw: raw.into(),
+                    expanded: expanded.as_str().into(),
+                    module: start..start + wasm.len(),
+                }
+            });
         Ok(expanded)
     })?;
-    let offers = RefCell::new(Expansions::<[u8]>::new());
+    let offers = RefCell::new(Expansions::<Box<[u8]>>::new());
     db.create_scalar_function("oeis_offer", 5, flags, move |c| {
         let digest = c.get_raw(3).as_blob().map_err(|_| invalid())?;
         let payload = c.get_raw(4).as_blob().map_err(|_| invalid())?;
@@ -394,7 +432,9 @@ pub(super) fn register(db: &Connection, checks: Arc<Mutex<OfferChecks>>) -> Resu
         }
         let body = object(c, 3, 1)?;
         let expanded = expand(&body)?;
-        offers.borrow_mut().remember(digest, payload, body.into());
+        offers
+            .borrow_mut()
+            .remember(digest, payload, body.len(), || body.into());
         Ok(expanded)
     })?;
     db.create_scalar_function("oeis_result", 3, flags, |c| {

@@ -677,7 +677,8 @@ def test_module_reuse_still_validates_each_binding_and_packed_object():
         try:
             for n in range(257):
                 raw = '{"n":%d, "executable":{"wasm":42}, "cost":1.00}' % n
-                assert expand(raw) == raw.replace('"wasm":42', '"wasm":[0,123,255]')
+                expected = raw.replace('"wasm":42', '"wasm":[0,123,255]')
+                assert expand(raw) == expand(raw) == expected
             for args in [(raw, digest, packed[:-1]+b"x"), (raw, digest[:-1]), (raw[:-1],),
                          ('{"executable":{}}',), (raw, bytes(32))]:
                 with pytest.raises((sqlite3.DatabaseError, ValueError)):
@@ -685,3 +686,18 @@ def test_module_reuse_still_validates_each_binding_and_packed_object():
         finally:
             wasm, _, _, _ = _native.active_decodes(False)
         assert wasm == 1
+
+
+@pytest.mark.parametrize("module", [b"", bytes(range(256)), bytes(reversed(range(256)))])
+def test_module_json_preserves_original_lexemes_and_every_byte(module):
+    import hashlib
+    import json
+
+    payload = b"r"+module
+    digest = hashlib.sha256(payload).digest()
+    array = json.dumps(list(module), separators=(",", ":"))
+    with closing(_native.Store(":memory:")) as db:
+        for token in ("7", "7", "73", "7"):
+            raw = '{"copy":7, "name":"π","executable":{"wasm":'+token+'},"suffix":7.00}'
+            result, = db.execute("SELECT oeis_binding(?,?,?)", (raw, digest, payload)).fetchone()
+            assert result == raw.replace('"wasm":'+token, '"wasm":'+array)
