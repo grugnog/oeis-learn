@@ -1,12 +1,8 @@
 # Storage cleanup decisions
 
-> **Current decision.** Installation and first private restart at `fde6f6ad`
-> are complete. The [automatic checkpoint trial](checkpoint-followup.md)
-> also passed on a private copy. Keep both saves stopped.
-> See [failure guidance](checkpoint-costs.md#diagnosing-a-stopped-trial),
-> [evidence still needed](convergence-recovery.md#performance-decisions-and-dependencies)
-> and the [PR fast-forward gate](convergence-recovery.md#branch-reconciliation).
-> Keep PR #91 pinned pending workstation checkout and rollback checks.
+> **Current decision.** Keep both runs stopped and PR #91 pinned.
+> See the [installation and recovery review](results.md#release-review-after-phase-34)
+> and [remaining dependencies](convergence-recovery.md#performance-decisions-and-dependencies).
 
 [Phase 25](tasks.md#phase-25--cleanup-during-private-preparation) was completed on
 `010-phase-24-local`. [Phase 26](tasks.md#phase-26--cleanup-after-verified-installation)
@@ -180,12 +176,14 @@ assets and original state together. Keep the `fde6f6ad` image, drivers,
 paths, approved stage, installation and rollback tree for one-time
 reproduction. The [earlier audit and fixed-worker trial](convergence-recovery.md#workstation-state-and-next-action)
 have different reader identities. Keep their original reports. The
-automatic retry runs in a separate checkout at
+automatic retry ran in a separate checkout at
 [`5c8f0265`](https://github.com/grugnog/oeis-learn/tree/5c8f0265f6bc30efb1ae8725d62730c676fa4dd0).
 That commit is also the tested control before this cleanup. Preserve the
 matching Rust toolchain and guest, Cargo.lock, Python wheel and test and
 storage dependencies from that revision. Reproduce a report with the
-actual image or installed wheel that produced it.
+actual image or installed wheel that produced it. The later automatic
+trials at `2e569726` and `4c062214` share the approved input. Keep their
+[separate receipts](checkpoint-verification.md#workstation-evidence).
 
 **Last use of checker calibration.** The [original launcher](https://github.com/grugnog/oeis-learn/blob/f4f81606c3346f859a1105b54da00c1038d4a702/scripts/check-storage-hip.sh)
 ran at `f4f81606` with `--retire-loop-probes`, read-only source and
@@ -214,7 +212,7 @@ Real single and multiprocess preview coverage remains in
 
 | Remaining consumer | Last required use |
 | --- | --- |
-| `collect_migration.py`, `verify_migrated_run.py`, `checkpoint-series.sh`, `checkpoint_overlap.py`, `reviewed-audit.json`, the restart and migration drivers | T426 and the follow-up to the [private checkpoint trial](checkpoint-followup.md). Authenticate the original image, source, installed identity and audited history. Verify actual automatic saves, overlaps, shutdown and independent recovery before T450. |
+| `collect_migration.py`, `verify_migrated_run.py`, `checkpoint-series.sh`, `checkpoint_overlap.py`, `reviewed-audit.json`, the restart and migration drivers | The automatic saves, overlap, shutdown and normal restart passed. T426 still needs the protected image, source, installed identity and audited history for independent recovery and rollback before T450. |
 | `checkpoint_scale.py`, paired and range fixtures, recovery readers | T375/T394 and T441–T444. Resolve measured verification and rotation costs. Keep all data-driven readers for real packs and retained scoring assets. |
 | `pilot-storage.sh`, `storage_workstation.py`, `storage_rehearsal.py`, `storage_peak.py`, `evidence_pilot.py`, installed and expanded controls | T035/T043/T127/T275. Preserve earlier 128 × 2 evidence, matched 128 × 8 **one-checker** import, pressure, independent restore, continuation and operation comparisons through T447. The count study cannot settle this comparison. |
 | Rate, live, variety and offline analysis tools | T022/T274, T058/T081/T116 and the reporting and analysis choices. See the [command inventory](#retirement-order-for-study-commands). Retain the detailed profiler and operator diagnostics. |
@@ -271,6 +269,23 @@ initial run alongside migration tests. It passed in isolation and in
 the full serial suite. CI now schedules that test on the serial runner
 without changing the watchdog or its assertion. These checks do not
 establish workstation performance or authorize the remaining retirements.
+
+### Review after the third automatic trial
+
+All 161 focused CPU cases passed on the `f6427e96` installed wheel.
+The package and native sources match the `4c062214` workstation build.
+The run covered storage boundaries, independent relocated shards and
+rollback copies, repack refusal, device pressure, forecasting, overlapping
+verification and the private restart controller. The four protected
+migration drivers still match `fde6f6ad` byte for byte.
+
+The [release review](results.md#release-review-after-phase-34) leaves
+T426 open. The normal restart evidence is complete. Keep the historical
+import and recovery paths for the missing full-size checks. Even after
+recovery, T427 must resolve the comparisons in the inventory above before
+deleting their controls. Removing the split backup writer also requires
+checking for retained packs and their readers. The unselected backup
+experiment and the supported historical page archive share code.
 
 ## Conditions for Phase 26
 

@@ -1,12 +1,8 @@
 # Implementation Plan — Reduce discovery storage
 
-> **Current decision.** Installation and first private restart at `fde6f6ad`
-> are complete. The [automatic checkpoint trial](checkpoint-followup.md)
-> also passed on a private copy. Keep both saves stopped.
-> See [failure guidance](checkpoint-costs.md#diagnosing-a-stopped-trial),
-> [evidence still needed](convergence-recovery.md#performance-decisions-and-dependencies)
-> and the [PR fast-forward gate](convergence-recovery.md#branch-reconciliation).
-> Keep PR #91 pinned pending workstation checkout and rollback checks.
+> **Current decision.** Keep both runs stopped and PR #91 pinned.
+> See the [installation and recovery review](results.md#release-review-after-phase-34)
+> and [remaining dependencies](convergence-recovery.md#performance-decisions-and-dependencies).
 
 > **Cleanup plan.** [Phase 25](tasks.md#phase-25--cleanup-during-private-preparation)
 > removed unused code on `010-phase-24-local`. [Phase 26](tasks.md#phase-26--cleanup-after-verified-installation)
@@ -25,7 +21,7 @@ image. The local module split moves source reading, reporting and cleanup
 accounting behind the existing locks. It changes the build fingerprint.
 Never substitute it for the migration build on an in-progress stage.
 
-Installation and the first private restart succeeded. Phase 27 measures [five private checkpoints](checkpoint-investigation.md).
+Installation, the first private restart and the [five-save study](checkpoint-investigation.md) succeeded.
 The migration build authenticates the original installation. The separate
 candidate receives only a disposable copy and the read-only catalog.
 Keep the existing backup strategy. The operator selected SQLite working
@@ -33,8 +29,8 @@ state and sharded Parquet history. Retain no SQLite-only historical copies
 as supported installations. The tested format-6 importer will live at
 its pinned revision once recovery is confirmed. Keep the format-6
 producer, historical scoring, current readers and current-to-current
-activation. The running private trial owns a separate checkout at
-`5c8f0265`. Do not advance it as cleanup proceeds.
+activation. The [three automatic trials](checkpoint-verification.md) used separate
+checkouts. Retain each report with the build that produced it.
 
 **Input** [Workstation observations and code review](research.md) against
 [merged main](https://github.com/grugnog/oeis-learn/tree/14ddde5e363f8194d209e4d03cd57ccc47c42614).
@@ -659,3 +655,12 @@ learner restore and PyTorch RNG on the owner. Preserve synchronous paths,
 public roots, rollback and the [storage contract](contracts/storage.md#periodic-publication).
 Compare changed saves, old archives, reconstruction and damaged images
 locally. Keep workstation rates, device peaks and release approval separate.
+
+## Phase 34 — Private verification and independent recovery
+
+The [workstation results](checkpoint-verification.md#workstation-evidence)
+support read-ahead on eligible frozen images and bounded module reuse.
+Keep all integrity checks and the current backup format. Use the
+[recovery evidence](results.md#recovery-and-cleanup-boundary) to separate
+successful restart from the remaining fallback, relocation and rollback
+checks before Phase 26 retirement. Review the system profile separately.

@@ -1,24 +1,20 @@
 # Phase 24 — What can be decided during preparation
 
-> **Current decision.** Installation and first private restart at `fde6f6ad`
-> are complete. The [automatic checkpoint trial](checkpoint-followup.md)
-> also passed on a private copy. Keep both saves stopped.
-> See [failure guidance](checkpoint-costs.md#diagnosing-a-stopped-trial),
-> [evidence still needed](convergence-recovery.md#performance-decisions-and-dependencies)
-> and the [PR fast-forward gate](convergence-recovery.md#branch-reconciliation).
-> Keep PR #91 pinned pending workstation checkout and rollback checks.
+> **Current decision.** Keep both runs stopped and PR #91 pinned.
+> See the [installation and recovery review](results.md#release-review-after-phase-34)
+> and [remaining dependencies](convergence-recovery.md#performance-decisions-and-dependencies).
 
 **Keep the migration on `fde6f6ad`.** The protected format-6 save,
 catalog, image and working directory must stay available. Development
 on `010-phase-24-local` uses disposable CPU copies. This branch changes
-the Python build fingerprint. It cannot take over a pending installation.
+the Python build fingerprint. The installed generation remains bound to its original migration build.
 
 | Question | Local answer | What would change the decision |
 | --- | --- | --- |
-| Can we collect one review without starting the importer again? | Yes. [Verify the inactive stage](migration-review.md) once after the operator exits. | Incomplete preparation, different inputs, missing work or conflicting receipts require investigation. Preserve the workspace. |
-| Where does the time go on a save? | Calculating publication roots and independently checking the copy dominate the larger fixtures. | Measure an actual mature population before choosing a different recovery protocol. |
+| Can we collect one review without starting the importer again? | Yes. The [external review](migration-review.md) is complete. | Incomplete preparation, different inputs, missing work or conflicting receipts require investigation. Preserve the workspace. |
+| Where does the time go on a save? | The [three full-size private runs](checkpoint-verification.md) separate capture and settlement from background checks. | Matched work and mature tails remain open. |
 | What else has to fit? | [Rebase the remaining disk forecast](migration-review.md#disk-arithmetic) on measured files and current free space per device. | Measured peak through restore, rotation and maintenance, device reserves and actual growth. No finite training horizon follows from one stage. |
-| Can the installed learner train and restart? | [A disposable CPU installation did](first-restart.md). The workstation check uses the pinned image on a private copy. | Requires a reviewed installation and separate permission for the copy. |
+| Can the installed learner train and restart? | Yes, on both CPU and private workstation copies. | [Independent recovery and rollback at full size](results.md#recovery-and-cleanup-boundary) remain open. |
 | Can the implementation be split safely? | Both readers passed the [compatibility checks](#separation-and-compatibility). | Defer the rest of the changes that depend on final format selection and installation. |
 | Can we release? | [Decisions remain open](#remaining-decisions). | Require the applicable evidence and explicit operator decisions. |
 
@@ -292,7 +288,7 @@ run, threshold waiver, production switch or extra conversion is authorized.
    access and at least 100 observations per applicable mature tail. Report
    cold and warm p95, frequency and absolute cost. Historical latency is
    diagnostic. Real training overhead still counts.
-3. **T081, T082 and T276, decide separately about installation.**
+3. **T081, T082 and T276, reconcile the existing installation.**
    Require the outstanding subset and platform checks and review any
    uncertainty in peak and time forecasts with the operator. Apply
    SC-001, SC-002, SC-004, SC-005 and SC-011. Reconcile every byte, full
@@ -301,12 +297,10 @@ run, threshold waiver, production switch or extra conversion is authorized.
    discovery bytes per event ≤100% of format 6 on each required population.
    Track actual unadjusted peak by device with reserve through restore
    and another save and actual hours through verified installation and cold
-   restore. A positive projection or the stage summary alone cannot supply
-   those facts. Any approved installation must use the reviewed digest
-   and original build. If the operator then authorizes a short check, use
-   one [isolated restart](first-restart.md). It deliberately omits the
-   rollback tree from its copy. Budget its extra space separately. A private
-   save cannot establish the production peak or the 24-hour growth rate.
+   restore. [Preparation and apply](results.md#one-migration-and-its-forecast)
+   already included an independent restore. The [isolated restart](first-restart.md)
+   omitted the rollback tree. Keep the original installation and review.
+   A private save cannot establish the production peak or the 24-hour growth rate.
 4. **T022 and T274, retain the reference.** The [same-build review](validation.md#phase-16-reassessment-of-t022)
    had 12 of 24 inconclusive metric records and incomplete original
    preflight evidence. The 102-sample CPU pilot left save and restore tails

@@ -1,12 +1,14 @@
-# Recovery decisions after the two checkpoint reviews
+# Recovery decisions and outstanding checks
 
 ## Workstation state and next action
 
 Keep the original format-6 publication and the installed generation 1 stopped.
-The operator completed [two private three-save runs](checkpoint-verification.md)
+The operator completed [three private three-save runs](checkpoint-verification.md)
 using the same installation. Preserve the migration workspace, local image, catalog, pins,
 external review, rollback data and previous reports. Do not repeat preparation
-or installation. Each candidate ran on its own copy.
+or installation. Each candidate ran on its own copy. See the
+[release review](results.md#release-review-after-phase-34) for the limits
+of that evidence.
 
 | Revision | Evidence and its limit |
 | --- | --- |
@@ -20,6 +22,7 @@ or installation. Each candidate ran on its own copy.
 | `15faa4f5` | The next automatic run stopped on one [short catalog entry](checkpoint-costs.md#diagnosing-a-stopped-trial) while generation 2 was still pending. The run ended before publication. |
 | `5c8f0265` | [Corrected retry](checkpoint-costs.md#diagnosing-a-stopped-trial) in a separate checkout. The CPU rehearsal passed. The [HIP report](checkpoint-followup.md) verified generation 5 and a further update. |
 | `2e569726` | [Repeat with the Phase 33 implementation](checkpoint-verification.md). Generation 5 verified, fresh update passed. Foreground savings and first rotation pressure motivated Phase 34. |
+| `4c062214` | [Phase 34](checkpoint-verification.md#why-generation-3-matters) verified generation 5 and resumed learning. The first retirement finished sooner. The full-size trials always used an intact newest pair. |
 
 The [generation 48 census](convergence-migration.md#workstation-evidence-and-operator-choice)
 found 107 **waiting**, zero dispatched optional probes. Their retirement
@@ -72,11 +75,11 @@ checks because they take time would invalidate the measurement.
 
 | Decision | Evidence still needed |
 | --- | --- |
-| Checkpoint costs | [Phase 33](checkpoint-followup.md) records T503, T512 and the T515 prototype. The [workstation repeat](checkpoint-verification.md) covers capture, useful overlap and exit. The read-ahead and module reuse changes have CPU evidence only. |
+| Checkpoint costs | [Phase 33](checkpoint-followup.md) records T503, T512 and the T515 prototype. The [workstation comparison](checkpoint-verification.md) includes read-ahead and module reuse. Keep both with full checks. T375 and T394 still need matched mature pause, SQL work and learning evidence. They do not authorize weakening integrity checks. |
 | T022 and T274 | Resolve the inconclusive same-build rate and tail controls, pairing, workload and calibration issues before interpreting release throughput. An ETA or pause objective cannot fail a useful result. |
 | T035, T043, T127 and T275 | Reconcile independent engine and geometry comparisons on held-out, equal-work inputs, including import, recovery, skew and peak storage. Preserve the difference between the generic control and the four checkers selected for this workstation. |
 | T058, T081 and T116 | Compare representative live work, load, pressure and endurance, including routine saves, synchronous exit and restart. Retain the reference result and failed or incomplete comparisons. SC-006 stays optional. Historical lookup latency is diagnostic. |
-| T082, T276 and T426 | Reconcile the **one existing migration** against the approved stage and installed identity. Still require per-device peaks through the next save, independent fallback and continued learning, relocated recovery, rollback and a supported 24-hour growth horizon. The short private trial cannot supply all of these. |
+| T082, T276 and T426 | Reconcile the **one existing migration** against the approved stage and installed identity. Still require per-device peaks through the next save, independent fallback and continued learning, relocated recovery, rollback and a supported 24-hour growth horizon. See [what each observation covers](results.md#recovery-and-cleanup-boundary). |
 | T352, T397, T427–T456, T083 and T175 | [Phase 26 preparation](cleanup.md#phase-26-preparation) covers independent CPU checks and retirement of the completed count study. Verify outstanding dependencies before further retirement. Finish module separation, rerun validation and publish the selected defaults, limits, backups and release instructions. |
 
 ## Branch reconciliation

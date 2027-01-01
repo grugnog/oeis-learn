@@ -7,16 +7,13 @@ guarded preparation, installation and [first restart](first-restart.md)
 are complete. Keep the launcher, checkout, driver files, image and input
 paths at `fde6f6ad` for the existing installation. Retain the preflight
 review, [external review](migration-review.md) and rollback files.
-Keep training stopped. The [automatic retry at `5c8f0265`](checkpoint-followup.md)
-completed T503. The [repeat at `2e569726`](checkpoint-verification.md)
-also passed. Preserve both reports and logs. Any future private comparison
-requires a separate candidate checkout, the [three-save procedure](checkpoint-costs.md#workstation-procedure)
-and the [evidence and branch gates](convergence-recovery.md).
-The five-save synchronous and fixed-worker trials are complete.
-A new conversion is unnecessary.
-See [what remains open](local-recovery.md#remaining-decisions).
-Keep the
-[401,000-event study and both earlier workstation samples](results.md#reconciliation-of-the-two-workstation-reviews)
+Keep training stopped. The synchronous and fixed-worker trials and all
+[three automatic trials](checkpoint-verification.md) passed. Retain their
+reports and logs. No repeat conversion or checkpoint trial is due.
+Check the [release review](results.md#release-review-after-phase-34)
+and [branch requirements](convergence-recovery.md#branch-reconciliation)
+before considering further workstation work.
+Preserve the [401,000-event study and both earlier workstation samples](results.md#reconciliation-of-the-two-workstation-reviews)
 and the [third rehearsal](results.md#phase-17--layout-selection-from-the-third-workstation-cut).
 Earlier commands remain here for reproduction. Local development needs no training save.
 
@@ -36,11 +33,11 @@ distinction between checker calibration and the open engine comparison.
 
 ### Read-only format-6 preflight
 
-Leave training stopped on the same publication. In a clean checkout of
-`010-reduce-discovery-storage` on the workstation run only
+This step is complete for generation 48. For reproduction use a clean,
+detached checkout of `fde6f6ad` with the same stopped publication.
 
 ```bash
-git pull --ff-only && ./scripts/migrate-storage.sh --preflight
+./scripts/migrate-storage.sh --preflight
 ```
 
 Allow **10–25 minutes** for planning, plus image setup if needed. This
@@ -102,21 +99,19 @@ workspace with another build or a different retirement decision.
 
 ### Guarded preparation
 
-Keep training stopped and the original independent backup. In a clean
-checkout of `010-reduce-discovery-storage` use the same input paths and
-output volume as the successful study. Running this command consents to
+Generation 48 completed this step on `fde6f6ad`. Preserve its workspace
+and independent backup. The following is the historical command for
+that build. Do not repeat it on the installed run. Running it consents to
 retire **only** authenticated optional loop waits and dispatches from
 the new continuation. Omit `--retire-loop-probes` to keep that hold.
 
 ```bash
-git pull --ff-only && OEIS_CHECKERS=4 ./scripts/migrate-storage.sh --retire-loop-probes --prepare-if-ready 7cdf8f01f24dea0072a172933ecf7203b3c75054dca50803065518759e39fd8f
+OEIS_CHECKERS=4 ./scripts/migrate-storage.sh --retire-loop-probes --prepare-if-ready 7cdf8f01f24dea0072a172933ecf7203b3c75054dca50803065518759e39fd8f
 ```
 
-Allow about 24–30 hours for private preparation, including a new
-read-only census. The previous scan took 7 minutes 51 seconds. New
-checks and cold caches can add time. The preview scales to 22.2 hours
-on the measured small sample. Neither estimate is a timeout. The
-command cannot install or start training.
+Guarded preparation took [45.46 hours](results.md#one-migration-and-its-forecast)
+including preflight, exceeding the original 24–30 hour estimate. The
+estimate was advisory. The command cannot install or start training.
 
 Use the fingerprint of the reviewed rehearsal. To reproduce it from the
 original rehearsal archive, set `REVIEW` to that ZIP and run
@@ -167,8 +162,9 @@ separate counts. A missing producer winner snapshot is reported as unknown.
 
 ### Later operator decisions
 
-Do not chain commands on preflight exit status. After a successful
-guarded build, proceed to review in step 2.
+The reviewed stage was installed once. Keep the following instructions
+for separate, authorized recovery. Do not chain commands on preflight
+exit status. After a successful guarded build, review starts at step 2.
 
 Never remove a second hard link, orphan or temporary file merely
 because its name looks familiar. If a sealed file changes before
@@ -218,11 +214,12 @@ and inspect its current head. A hard kill can preclude a status update.
 
 ### Rehearse on the stopped workstation
 
-Leave training stopped. From a clean checkout of
-`010-reduce-discovery-storage` on the workstation, run
+The [held-out rehearsal](results.md#phase-17--layout-selection-from-the-third-workstation-cut)
+is complete. Reproduce only in a separate checkout of `5d47f928` with
+training stopped.
 
 ```bash
-git pull --ff-only && ./scripts/pilot-storage.sh --compare-format6 --rehearse
+./scripts/pilot-storage.sh --compare-format6 --rehearse
 ```
 
 Use the same stopped format-6 publication and catalog as the two earlier
@@ -474,7 +471,9 @@ event. These repeated cases cannot establish a fit for the workstation.
 
 ### Run the 401,000-event comparison on the HIP workstation
 
-Use an idle workstation with Podman, Git, Bash and host Python 3.
+The [earlier comparison](results.md#reconciliation-of-the-two-workstation-reviews)
+ran at `6d6f29ee`. Use a separate checkout of that revision for historical
+reproduction. It requires Podman, Git, Bash and host Python 3.
 The launcher selects or builds the revision-pinned `storage-comparison`
 image with PyArrow. Leave `OEIS_HIP_IMAGE` and `OEIS_STORAGE_RETRY` unset.
 This diagnostic uses the CPU and disk. It mounts only the scripts,
@@ -482,8 +481,6 @@ fixtures and fresh output directory. It has no access to the GPU, the
 training save or the operator catalog.
 
 ```bash
-git switch 010-reduce-discovery-storage &&
-git pull --ff-only &&
 bash scripts/pilot-storage.sh --long-positions 2048 401000
 ```
 
@@ -897,8 +894,8 @@ private marker manually.
 
 ### Private HIP checkpoint overlap check
 
-Keep both the original save and installed migration stopped. From a
-checkout of the repository, use the [private procedure](checkpoint-overlap.md#workstation-procedure)
+The fixed-worker study is complete. Keep both saves stopped. For
+reproduction see the [private procedure](checkpoint-overlap.md#workstation-procedure)
 with the reviewed audit. The launcher builds a separate image and
 writes a compact restart.json under the printed output directory.
 No original migration program or workstation training configuration
@@ -907,9 +904,8 @@ longer.
 
 ### Short private checkpoint check with ordinary workers
 
-For the same stopped workstation installation, follow the
-[three-save procedure](checkpoint-costs.md#workstation-procedure).
-Use `--overlap production` to select automatic sizing and the standard
-HIP batches on a disposable copy. It rechecks the reviewed import
-identity, includes exit and fresh restart and produces a single
-`restart.json`. The option never starts training on the installed save.
+The [three-save procedure](checkpoint-costs.md#workstation-procedure)
+at `4c062214` used automatic sizing and the standard HIP batches on a
+disposable copy. Its `restart.json` covers exit and fresh restart. Keep
+the separate profile output for later analysis. Neither operation trains
+on the installation.

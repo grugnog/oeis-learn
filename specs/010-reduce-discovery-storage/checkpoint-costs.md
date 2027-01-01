@@ -1,12 +1,8 @@
 # Checkpoint costs under changing training data
 
-> **Current decision.** Installation and first private restart at `fde6f6ad`
-> are complete. The [automatic checkpoint trial](checkpoint-followup.md)
-> also passed on a private copy. Keep both saves stopped.
-> See [failure guidance](checkpoint-costs.md#diagnosing-a-stopped-trial),
-> [evidence still needed](convergence-recovery.md#performance-decisions-and-dependencies)
-> and the [PR fast-forward gate](convergence-recovery.md#branch-reconciliation).
-> Keep PR #91 pinned pending workstation checkout and rollback checks.
+> **Current decision.** Keep both runs stopped and PR #91 pinned.
+> See the [installation and recovery review](results.md#release-review-after-phase-34)
+> and [remaining dependencies](convergence-recovery.md#performance-decisions-and-dependencies).
 
 ## Workstation control
 
@@ -186,6 +182,11 @@ because a particular synchronous phase is expensive.
 
 ## Workstation procedure
 
+The [checkpoint part of this procedure](checkpoint-verification.md#workstation-evidence)
+passed at `4c062214` in 61 minutes 13 seconds excluding build. Keep the
+procedure for reproduction. Reviewing the separate profile does not
+require a new checkpoint trial.
+
 Leave the original and migrated training runs stopped. Keep the
 approved migration folder, installed image and prior rollback files.
 From the repository on the same workstation, use a temporary checkout.
@@ -255,10 +256,10 @@ output. This command pins the measured revision even if the branch
 advances. The profile checks its own inputs
 and reuses matching completed passes. It cannot certify a checkpoint trial.
 
-Budget **80–100 minutes** for validation including a typical build
-based on two measured trials. The full profile adds 98 scheduled
+The original **80–100 minute** validation estimate included a typical
+build and used the two earlier trials. The full profile adds 98 scheduled
 minutes, five fresh recoveries and exit publications, independent
-image and input checks, copies and any periodic saves. At the last
+image and input checks, copies and any periodic saves. At the earlier
 355 s restore and 493 s exit rates those two operations alone add
 about 71 minutes. Allow **5–7 hours total**, potentially longer on
 cold storage. This is an estimate. With the

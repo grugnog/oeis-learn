@@ -1,15 +1,12 @@
 # Storage decision record
 
-> **Current decision.** Installation and first private restart at `fde6f6ad`
-> are complete. Both [automatic checkpoint trials](checkpoint-verification.md)
-> passed on private copies. Keep both saves stopped.
-> See [failure guidance](checkpoint-costs.md#diagnosing-a-stopped-trial),
-> [evidence still needed](convergence-recovery.md#performance-decisions-and-dependencies)
-> and the [PR fast-forward gate](convergence-recovery.md#branch-reconciliation).
-> Keep PR #91 pinned pending workstation checkout and rollback checks.
-> Reconcile this single migration through T426. Independent fallback,
-> relocation, rollback, peak allocation by device and the 24-hour growth
-> horizon still need evidence. Retain the earlier decisions below.
+> **Current decision.** All three [automatic checkpoint trials](checkpoint-verification.md)
+> passed on private copies. Keep the format-6 source and the installed
+> generation 1 stopped. Keep the original build at `fde6f6ad` and PR #91
+> pinned. See the [release review](#release-review-after-phase-34),
+> [failure guidance](checkpoint-costs.md#diagnosing-a-stopped-trial)
+> and [branch checks](convergence-recovery.md#branch-reconciliation).
+> No repeat preparation, installation or checkpoint speed trial is due.
 
 ## Generation 48 through private restart
 
@@ -26,7 +23,7 @@ open. The selected layout does not by itself prove that a release meets them.
 | Current publication | 699,093 training winners and 7,027 donor entries. 34,845 winners and 83 entries withheld. The staged 701,768 verdicts map to 701,767 supported assignments. One repeated assignment differs in fuel only and accounts for one new supplier. | Distinct verdicts do not all earn additional credit. Held-out data, memory, policy and revision agree for this repeat. |
 | Learner and work | Model version 14,722,752, compact weights matched, 104 jobs, 13 converted fits, one transfer and no blockers. Preserve 117 unknown proposal versions. The [probe decision](convergence-migration.md#workstation-evidence-and-operator-choice) concerned 107 waiting samplers. | The collector inspects the stage. Execution and learning require a running copy. |
 | Apply | The operator recorded `installed`, 8,987.916 s, no blockers or cleanup. Apply reported 23,542,246,680 stage bytes. The review counted 23,548,658,531 logical and 23,608,524,800 allocated bytes for the whole sealed tree. | The 6,411,851-byte preview manifest exactly explains the difference between apply and the logical total. Keep the original pinned marker and review. |
-| Recovery | The first private restart published generation 2 after one update on 32 examples. A separate synchronous series reached generation 6 with a full history audit. The fixed-worker series reached generation 7. | The [automatic runs](checkpoint-verification.md) at `5c8f0265` and `2e569726` each reopened generation 5 and advanced again. Neither exercise changes the installed save. |
+| Recovery | The first private restart published generation 2 after one update on 32 examples. A separate synchronous series reached generation 6 with a full history audit. The fixed-worker series reached generation 7. | The [automatic runs](checkpoint-verification.md) at `5c8f0265`, `2e569726` and `4c062214` each reopened generation 5 and advanced again. The installation stayed at generation 1. |
 
 The external review ZIP has SHA-256
 `d1789285ea38e3e5ddcb9d629eb2c61c78806771d5d948d7358c7e71c61bf9ac`.
@@ -34,15 +31,109 @@ Keep it with the launch pins and receipts. The rollback inventory lists
 52 assets totaling 70,493,652,393 bytes. A return to the original will
 not merge later learning.
 
-**Still open.** T082/T276/T426 require the installed device peaks through
-the next save, the 24-hour growth forecast, independent fallback,
-relocation and rollback evidence on the real scale. The private series
-omits the rollback tree. The [automatic run and CPU follow-up](checkpoint-followup.md)
-answer T503, T512 and T515. The [second run](checkpoint-verification.md)
-reduced foreground time. Verification costs varied widely. Throughput
-and cutover remain open.
-See [the cleanup dependencies](cleanup.md#phase-26-preparation).
-The historical records below precede these results.
+## Release review after Phase 34
+
+**The private copies resumed learning and restarted normally.**
+Keep the existing backup strategy. T082, T276 and T426 remain open.
+Do not repeat the migration. The next recovery check should isolate each
+surviving save at this scale. All three trials started with intact files.
+
+### One migration and its forecast
+
+Preflight and the external review agree on the source, rehearsal and
+settings. The installation summary agrees on event count and stage size
+after excluding the preview manifest. The preflight ZIP
+has SHA-256 `6b0df7a5a66d5f588317abbf20ef4ff4f6d3aff730adb20e20657b3cb2c0a17a`.
+Both uploaded copies contain the same preflight. The [pinned installer](https://github.com/grugnog/oeis-learn/blob/fde6f6ad8bd738054c30583b9569f0b97e6d98dd/src/oeis_learn/migration.py#L1234-L1263)
+requires a successful independent restore before publishing the directory.
+
+| Interval | Measured machine time | Accounting |
+| --- | ---: | --- |
+| Guarded preparation | 163,672.248 s | Includes 465.786 s of preflight. No resume. |
+| Apply through publication | 8,987.916 s | Includes the child restore. The summary has no separate restore timer. |
+| Total | **172,660.164 s (47.96 h)** | Excludes operator wait and subsequent private trials. |
+
+The original proportional estimate of 29.50–31.64 hours came from two
+groups per shard. Actual time exceeded that range by 16.32–18.46 hours
+(52–63%). It had no upper bound. The inputs, geometry and scale changed,
+so this comparison cannot isolate a checker or engine effect. The later
+[private first open and exhaustive audit](checkpoint-investigation.md#starting-evidence)
+are separate observations. Charging either to apply again would overstate
+the time until the installation was usable.
+
+### Storage accounting at 29,970,545 events
+
+| What the reports measured | Bytes | Bytes per event |
+| --- | ---: | ---: |
+| Logical format-6 archive | 36,517,691,392 | 1,218.45 |
+| Logical format-6 lineage | 32,253,808,640 | 1,076.18 |
+| Logical full sealed stage | 23,548,658,531 | 785.73 |
+| Allocated stage image and shards | 23,421,730,816 | 781.49 |
+| Allocated full sealed stage | 23,608,524,800 | 787.72 |
+
+The stage used 34.2% of the combined archive and lineage size in logical
+bytes. Treat this as a rough comparison. The 70,493,814,784 allocated source
+bytes also include the checkpoint and scoring files.
+The stage includes its preview, learner and prompts. Neither inventory
+isolates the [matched discovery allocation](contracts/measurement.md#format-6-comparison)
+on both sides after installation. Count zero extra-fact allowance. Until
+the source and installed inventories reconcile ordinary dependencies,
+shared bytes, indexes, any journal, fixed costs and recovery-only copies,
+the full raw and adjusted SC-002 ratios are unknown. Preserve the
+[401,000-event control](#reconciliation-of-the-two-workstation-reviews)
+and [held-out measurements](#phase-17--layout-selection-from-the-third-workstation-cut).
+They used two groups per shard. T275 still requires matched eight-group
+comparisons with one checker. The four-checker production choice answered
+a different question.
+
+**Device and growth.** Device 66306 carried all migration roles. Its
+observed peak increase was 44.77 GiB through preparation. The installation
+summary lacks device samples. Check the original `apply.*.log` for
+`devices`, minimum free bytes and reserve through the final phase.
+Keep the starting free space for each interval. Separate high-water
+deltas cannot be added or applied to a different starting inventory.
+
+The Phase 34 trial's sampled minimum was 516.38 GiB free, 372.15 GiB
+above its reserve. Its own copy excluded the rollback tree. The original
+installation and other workstation files still affected free space.
+This covers the trial volume only. It cannot establish the production
+peak through the first ordinary save.
+
+- The saved SQLite image grew from 15.23 to 16.96 GiB through exit.
+  The first save copied 7,008,198,940 history bytes. The following saves
+  reused them. Rotation wrote 12.15 GiB in ranges and indexes, of which
+  9.67 GiB belonged to the initial retirement. The two later retirements
+  added 2.47 GiB together. Old images were reclaimed. These are distinct
+  costs and cannot be summed as net growth.
+- The [24-hour forecast](forecasts.md#prepare-matched-observations)
+  remains **unknown**. Three forced saves with different amounts of
+  background work do not measure growth at ordinary cadence. Use at least
+  three consecutive representative post-retirement inventories with work
+  counts, interval peaks, bursts and reserve on each device. Check the
+  next save separately. A forecast horizon does not require a 24-hour
+  benchmark. No headroom calculation assumes deletion of the rollback.
+
+### Recovery and cleanup boundary
+
+| Requirement | Evidence | Remaining decision or observation |
+| --- | --- | --- |
+| SC-004 and SC-011, normal recovery | The [first restart](first-restart.md) and three [automatic trials](checkpoint-verification.md#workstation-evidence) start at the same generation 1. The automatic runs verified publication through generation 5 and a fresh update. The [full audit](reviewed-audit.json) covers the imported prefix. | The automatic runs reuse that audit. Repeated success on the same starting state does not extend the duration or coverage of one trial. |
+| Independent fallback and relocation | The [local fault cases](checkpoint-verification.md#independent-recovery-and-allocation) continued from either survivor with the source offline. The 18,122-event rehearsal also covered damage and recovery. | On separate relocated full-size copies, make each recent pair unavailable in turn. Verify the survivor, parent, history, replay, scores, learning and next save without the original paths. The first restart rejects fallback and copies only generation 1. |
+| Format-6 rollback | The installer protected 52 rollback assets. The [local drill](checkpoint-verification.md#independent-recovery-and-allocation) reopened a detached tree. | Reopen an isolated copy of the actual rollback with its producing reader and catalog. Confirm generation 48, publication, required dependencies and scores. Verify the originals stayed unchanged. Rollback discards later learning. |
+| SC-006, optional backup replacement | [Five-save controls](checkpoint-verification.md#five-save-studies) reduced Parquet peak increments by about 8% on one update and 7.5% on eight. Other [split trials](recovery.md#five-saves-after-direct-import) increased peak. | Retain standalone backups. The 30% target applies to replacing them. Current checkpoint timing cannot qualify a replacement. |
+| SC-003, SC-005, SC-007–009 | The [same-build review](validation.md#phase-16-reassessment-of-t022) left 12 of 24 metrics inconclusive. The three automatic trials differ in work and duration. | T022/T274 and T275 still lack calibration in both run orders, live growth, equal work, rate bounds and comparable mature tails. Historical lookup latency remains diagnostic. Keep controls for these decisions. |
+| SC-010 and SC-012 | [Synthetic count trials](validation.md#held-out-synthetic-counts) and [retention checks](live.md#terminal-attempts-and-diagnostics) cover local behavior. | Keep exact counts by default and report optional diagnostics separately. Trials confer no approval for a precision or retention change. |
+
+T426 stops here. [Phase 26](cleanup.md#conditions-for-phase-26) requires
+the recovery and capacity evidence before T427 can retire readers, writers
+or their controls. Reuse the recorded checks and [escalate missing evidence](contracts/measurement.md#unresolved-thresholds).
+Keep comparisons, source and rollback available. Neither training cutover
+nor a change to PR #91 follows from this review.
+
+## Historical decisions
+
+The sections below preserve the original decisions and estimates. Use the
+[release review](#release-review-after-phase-34) for current status.
 
 ## Status on 2026-12-28
 

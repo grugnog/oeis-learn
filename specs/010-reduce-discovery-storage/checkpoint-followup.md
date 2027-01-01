@@ -2,8 +2,8 @@
 
 ## Decision
 
-The [second automatic trial and follow-up](checkpoint-verification.md)
-now supply the workstation comparison proposed here.
+The [three automatic trials](checkpoint-verification.md) now include the
+workstation comparison proposed here and the Phase 34 follow-up.
 
 The private HIP retry at `5c8f0265` recovered the exact exit checkpoint
 and learned again. It also exposed expensive captures and a slow first

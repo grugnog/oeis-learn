@@ -1,14 +1,16 @@
 # First restart on a private copy
 
-> **Current decision.** Installation and first private restart at `fde6f6ad`
-> are complete. The [automatic checkpoint trial](checkpoint-followup.md)
-> also passed on a private copy. Keep both saves stopped.
-> See [failure guidance](checkpoint-costs.md#diagnosing-a-stopped-trial),
-> [evidence still needed](convergence-recovery.md#performance-decisions-and-dependencies)
-> and the [PR fast-forward gate](convergence-recovery.md#branch-reconciliation).
-> Keep PR #91 pinned pending workstation checkout and rollback checks.
+> **Current decision.** Keep both runs stopped and PR #91 pinned.
+> See the [installation and recovery review](results.md#release-review-after-phase-34)
+> and [remaining dependencies](convergence-recovery.md#performance-decisions-and-dependencies).
 
-Use this check **only after separate approval and successful installation** at
+The [first restart](checkpoint-investigation.md#starting-evidence) passed.
+The trial copied one intact generation. It checked the rollback inventory
+in place but omitted that tree from the copy. It cannot test independent
+fallback, reopening the detached rollback, peak allocation through the
+production save or sustained growth. See the [remaining recovery evidence](results.md#recovery-and-cleanup-boundary).
+
+For reproduction, use this check **only after separate approval and successful installation** at
 `$WORK/new`, followed by permission for this short training exercise. Keep the
 original run stopped, the installation idle at generation 1 and the independent
 backup intact. Keep the [original migration checkout and image](quickstart.md#later-operator-decisions)

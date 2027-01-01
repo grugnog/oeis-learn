@@ -1435,6 +1435,11 @@ decide the open engine, live, scoring or performance comparisons.
 
 ### Evidence and support decisions
 
+The [Phase 34 release review](results.md#release-review-after-phase-34)
+records the verified migration time, private restarts and outstanding
+full-size evidence. [Focused CPU checks](cleanup.md#review-after-the-third-automatic-trial)
+passed. T426 and dependent retirements remain open.
+
 - [ ] T426 Reconcile T082/T276 in `specs/010-reduce-discovery-storage/results.md` using the original approved stage, the installation record, measured peak by device through the next save, cold restore, learning, save, fresh restart, fallback, relocation and rollback evidence. Identify what `specs/010-reduce-discovery-storage/first-restart.md` omits. Stop on a missing decision, unresolved blocker or mismatched build. Never repeat full preparation for cleanup.
 - [ ] T427 After T426, record the disposition of each writer, reader, report, engine, live trial and runner in `specs/010-reduce-discovery-storage/cleanup.md`. Bind the last required comparison, evidence, producing revision, build dependencies, outstanding stages and supported recovery cases to each removal. Use T022/T035/T043/T058/T081/T116/T127/T274/T275 and the existing escalation rule. Trace [each command group](cleanup.md#retirement-order-for-study-commands) and freeze reproducible controls before deletion. Separate outstanding operational use from disposable study copies. Protect backups and rollback independently of the current source tree.
 
@@ -1742,7 +1747,10 @@ decisions. No policy, public format or installation change is authorized.
 
 ## Phase 34 — Checkpoint reads, archive size and independent recovery
 
-Use the two verified automatic-worker reports as evidence. Restrict experiments
+The [third automatic run](checkpoint-verification.md#workstation-evidence)
+verified the checkpoint changes. The separate profile awaits review.
+
+Use the two earlier verified automatic-worker reports as evidence. Restrict experiments
 to disposable copies and local CPU runs. Leave evaluation throughput, intake,
 worker scheduling and search policy to Spec 011. Keep the protected checkout,
 installation, rollback and two independent resumable saves intact.

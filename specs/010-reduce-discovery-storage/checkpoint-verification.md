@@ -2,78 +2,109 @@
 
 ## Decision
 
-The automatic HIP comparison for [Phase 33](checkpoint-followup.md)
-completed. The two private runs both restored generation 5 and learned
-again. The newer one spent **265 seconds less in foreground saves**.
-Its first rotation still waited heavily on storage. Keep every integrity
-and evidence check. Phase 34 targets the cost of those checks. Evaluation
-throughput belongs to Spec 011.
+The Phase 34 private run at `4c062214` passed. It reopened generation 5
+and applied another update. Keep sequential read-ahead on eligible private
+images, module reuse within a scan, full verification, 64 KiB frames and
+the existing two independent saves. The longest verification fell from
+1,711 to 693 seconds while training continued. Foreground savings were
+much smaller. No further checkpoint speed trial is needed for this review.
 
-The changes below have local CPU evidence. Neither HIP run includes
-them. Keep 64 KiB recovery frames, the existing two independent saves and
-the protected installation. No new preparation or installation is needed.
+The [storage and recovery decision](results.md#release-review-after-phase-34)
+remains open. Keep the original and installed runs stopped. The separate
+system profile and Spec 011 evaluation analysis are outside this result.
 
 ## Workstation evidence
 
-T530 matched each final console JSON line to the uploaded
-`restart.json` and checked the complete file digest. It then revalidated the initial checkpoint, ordered save receipts, final
-publication, fresh restore and summary using the production reader.
-The SHA-256 digests of the reports are
+The production reader revalidated the approved initial state, ordered
+save receipts, exit, fresh restore and recomputed summaries. Each report
+matched its console JSON. For Phase 34 the matching line was 329, before
+the separate profile. The SHA-256 digests of the complete reports are
 
 - `5c8f0265` — `f13be3a2ef8fac2344bb13136a157f6ecfd2733a7b24ea794530bee1d14d5c52`
 - `2e569726` — `c4869eff5bf8ea2e92814eb94cb168874ef1ee518e3244ca320d123c018041dd`
+- `4c062214` — `a369f8b9366f0e94b0b5cedc1cd6a39c9dfeeb2b1aca066d2a5d985911360c73`
 
-Both used the same approved installation at `fde6f6ad`, device, initial
-checkpoint and prior audit. The input has 29,970,545 events in 234,725
-blocks and 29,341 immutable shards. Both runs reported 2 fast, 12 solver
-and 16 check workers before each periodic save. They trained on different
-continuations for different lengths of time.
+The last run used candidate image
+`75032a639e38b8c0019a2cac34c0665565afee1276e996c524f9f9c11b7eff25`.
+All three used the same approved installation at `fde6f6ad`, device,
+generation 1, inventory and [prior full audit](reviewed-audit.json).
+The immutable prefix has 29,970,545 events in 234,725 blocks and 29,341
+shards. All three reported 2 fast, 12 solver and 16 check workers before
+each periodic save. Each ran a different continuation.
 
-| Private run | Earlier | Later |
-| --- | ---: | ---: |
-| Elapsed excluding build, s | 4,982.34 | 4,790.46 |
-| Capture for generations 2, 3 and 4, s | 254.29 / 170.19 / 180.72 | 165.32 / 83.52 / 95.78 |
-| Settlement for the same saves, s | 20.44 / 23.53 / 24.48 | 19.73 / 22.32 / 21.76 |
-| Total foreground including settlement, s | 673.65 | 408.43 |
-| Total background verification, s | 2,534.64 | 2,671.67 |
-| Training updates during verification / total | 315 / 397 | 384 / 462 |
-| Examples | 12,704 | 14,784 |
-| Cgroup reads / writes during verification, GiB | 116.9 / 110.9 | 160.5 / 130.4 |
-| Exit publication, s | 561.13 | 492.90 |
-| Fresh restore, s | 354.89 | 355.94 |
-| Observed free space decrease / minimum free, GiB | 123.75 / 566.53 | 125.97 / 538.54 |
+| Private run | `5c8f0265` | `2e569726` | `4c062214` |
+| --- | ---: | ---: | ---: |
+| Elapsed excluding build, s | 4,982.34 | 4,790.46 | 3,673.26 |
+| Capture for generations 2, 3 and 4, s | 254.29 / 170.19 / 180.72 | 165.32 / 83.52 / 95.78 | 155.90 / 72.86 / 79.29 |
+| Settlement for the same saves, s | 20.44 / 23.53 / 24.48 | 19.73 / 22.32 / 21.76 | 19.81 / 21.33 / 22.69 |
+| Total foreground including settlement, s | 673.65 | 408.43 | 371.87 |
+| Background verification, s | 2,534.64 | 2,671.67 | 1,578.86 |
+| Training updates during verification / total | 315 / 397 | 384 / 462 | 293 / 377 |
+| Updates during each background check | 91 / 177 / 47 | 126 / 191 / 67 | 109 / 91 / 93 |
+| Examples | 12,704 | 14,784 | 12,064 |
+| Exit selector entries / capacity | 1,776,534 / 1,835,008 | 1,776,938 / 3,670,016 | 1,776,471 / 3,670,016 |
+| Fresh model version after one update | 14,723,150 | 14,723,215 | 14,723,130 |
+| Cgroup reads / writes during verification, GiB | 116.88 / 110.93 | 160.46 / 130.39 | 38.98 / 92.89 |
+| Exit publication, s | 561.13 | 492.90 | 518.33 |
+| Fresh restore, s | 354.89 | 355.94 | 348.72 |
+| Observed free space decrease / minimum free, GiB | 123.75 / 566.53 | 125.97 / 538.54 | 122.36 / 516.38 |
 
-Capture plus settlement fell 39.4%. Background work overlaps training.
-Adding these times would double count wall time. The later trial made
-126, 191 and 67 updates during verification. Its fresh process advanced
-from version 14,723,214 to 14,723,215. The exit receipt recorded 1,776,938
-of 3,670,016 selector entries. Neither run needed to repair evidence.
-These are operational checks. The two observations cannot establish
-steady-state throughput, the five-save storage criterion or a device peak
-that includes rollback.
+[Phase 33](checkpoint-followup.md) reduced foreground time by 39.4%.
+Phase 34 saved another 36.55 seconds (8.9%) across the three pauses.
+Exit took 25.42 seconds longer, including a SQLite backup that rose
+from 29.76 to 77.85 seconds. The latest run had one synchronous exit
+write, no evidence repairs and no outstanding retirement bytes.
+
+The three background checks took 373.31, 693.48 and 512.07 seconds.
+Training completed 293 of 377 updates (77.7%) during those checks.
+The initial open took 461.81 seconds. The model
+advanced from 14,722,752 to 14,723,129. A fresh process took 386.16
+seconds including restore and advanced to 14,723,130. The run skipped
+one short prompt and recorded no new solver timeouts.
+
+Elapsed time fell 23.3% from the preceding run, with 85 fewer updates.
+Verification overlaps training and a shorter check leaves less time for
+concurrent work. Do not add background time to training time or interpret
+these unequal runs as a throughput comparison.
 
 ### Why generation 3 matters
 
-Generation 3 first retires a complete working image. The archive wrote
-9,887.96 MiB of compressed data and 18.09 MiB of index for generation 1.
-The next two retirements wrote 1,189.44 + 18.39 MiB and 1,373.35 + 19.11
-MiB. The first rotation coincided with large reads across several passes.
+The first retirement compressed generation 1 into 9,887.96 MiB plus
+18.09 MiB of index. The subsequent retirements reflect new work.
 
-| Later run | Ledger wall / thread CPU, s | Ledger charged reads, GiB | Foreign keys wall / CPU, s | Foreign keys reads, GiB | Evidence expansion wall, s |
+| Compressed data + index, MiB | Phase 33 | Phase 34 |
+| --- | ---: | ---: |
+| Retired generation 2 | 1,189.44 + 18.39 | 1,203.51 + 18.41 |
+| Retired generation 3 | 1,373.35 + 19.11 | 1,293.28 + 19.03 |
+
+The SQLite integrity statement at the first retirement took 419.91,
+578.71 and 127.86 seconds in successive trials. The first trial's
+foreign-key check took 752.31 seconds. Expansion was still in the
+foreground for that build (79.45, 70.23 and 84.77 seconds).
+On the Phase 33 run the ledger check spent about
+419 seconds off CPU and charged more input than the image size.
+Phase 34 spent under a second off CPU in that pass. Across the same
+verification window, cgroup reads fell from 117.86 to 11.12 GiB.
+Packing took 255.90 seconds versus 250.72 previously. Generation 3
+verification fell by 1,017.49 seconds, accounting for most of the
+observed 1,092.81 second reduction across all three background checks.
+
+| Build and generation | Ledger wall / thread CPU, s | Ledger charged reads, GiB | Foreign keys wall / thread CPU, s | Foreign keys charged reads, GiB | Expansion wall / thread CPU, s |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Gen 2 | 131.87 / 131.06 | 0.035 | 45.08 / 44.88 | 0 | 111.35 |
-| Gen 3 | 578.79 / 159.97 | 29.899 | 122.65 / 63.35 | 10.224 | 394.20 |
-| Gen 4 | 132.23 / 131.72 | 0 | 50.28 / 50.10 | 0 | 104.13 |
+| Phase 33, 2 | 131.87 / 131.06 | 0.035 | 45.08 / 44.88 | 0 | 111.35 / unknown |
+| Phase 33, 3 | 578.79 / 159.97 | 29.899 | 122.65 / 63.35 | 10.224 | 394.20 / unknown |
+| Phase 33, 4 | 132.23 / 131.72 | 0 | 50.28 / 50.10 | 0 | 104.13 / unknown |
+| Phase 34, 2 | 126.01 / 123.71 | 0.282 | 45.01 / 44.80 | 0.001 | 106.28 / 105.37 |
+| Phase 34, 3 | 127.90 / 127.33 | 0 | 45.39 / 45.22 | 0 | 97.65 / 96.97 |
+| Phase 34, 4 | 129.40 / 128.86 | 0 | 47.65 / 47.47 | 0 | 99.56 / 98.63 |
 
-On generation 3, the SQLite integrity statement alone took 578.71 s,
-up from 419.92 s. Foreign-key checks fell from 752.31 to 122.65 s.
-About 419 s of ledger wall time went by off CPU. The charged input is
-larger than the 16.1 GiB image. These are strong signs of repeated
-reads and cache pressure. Scheduling and concurrent training can also
-contribute to the difference between wall and CPU time. The earlier
-trial lacks these thread counters. Both reports lack thread attribution
-for expansion. Its earlier foreground times were 79.45, 70.23 and
-84.77 s. There is no evidence that all 394 seconds went to decoding.
+Read-ahead requested 15.50, 16.03 and 16.50 GiB in about 0.02 seconds
+each. The issuing thread was charged zero input blocks for the hints.
+Those counts cannot establish how many pages the kernel fetched. Thread
+charges, cgroup I/O and requested bytes have different scopes. Cache
+residency, scheduling and concurrent work can all change. This observation
+supports retaining the changes without attributing the gain to either
+one alone. The earlier run lacked thread counters for expansion.
 
 ## Integrity scans
 
@@ -113,8 +144,8 @@ It issues 1 MiB hints because the kernel can truncate one large request.
 It skips the hint if host or cgroup headroom is unknown or smaller than
 the image. The kernel decides what to retain. Unsupported or refused hints
 leave the same verification path in place. A warm image can still incur
-hint overhead. Check the sum of hint and ledger costs and competing reads
-on the next useful trial. Keep the existing live writer cache and the
+hint overhead. The [workstation measurements](#why-generation-3-matters)
+include the hint cost and concurrent reads. Keep the existing live writer cache and the
 64 MiB cache for the immutable reader's subsequent reference checks.
 
 `checkpoint_prefetch_bytes` counts requested bytes. The `prefetch` and
@@ -337,8 +368,8 @@ width study. No backup or format switch follows from these numbers.
 
 ## Whole-system profile
 
-Use the [combined procedure](checkpoint-costs.md#workstation-procedure)
-once. The checkpoint report tests progression, publication and restart.
+The [combined procedure](checkpoint-costs.md#workstation-procedure)
+produced the checkpoint report above. Review the profile separately.
 The second receipt measures ordinary training and independent diagnostics
 on copies of the original generation. Neither advances the installation.
 A failure in the first step prevents the second. Keep the validated
