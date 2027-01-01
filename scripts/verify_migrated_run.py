@@ -833,6 +833,12 @@ def completions(run):
     return {s: flow[s+".completed"] for s in run.workers.stages}
 
 
+def source_faults(run):
+    # Compare deltas within this open run. The original installation image
+    # predates separate accounting and retains its stricter check.
+    return run.source_errors - getattr(run, "short_prompt_skips", 0)
+
+
 def interval(run, root, space, before, total):
     points = run.archive.points
     previous = points.head
@@ -842,7 +848,7 @@ def interval(run, root, space, before, total):
     # images still to come, allowing for deferred retirement.
     remaining = space["after_copy"]-image if generation == 1 else (2 + 3*(total-generation+1))*image
     inodes = space["save_inodes"] if generation == 1 else 256
-    failures = run.worker_failures, run.source_errors
+    failures = run.worker_failures, source_faults(run)
     initial = completions(run)
     print(f"Training before save {generation}/{total}", flush=True)
     started = time.monotonic()
@@ -858,7 +864,7 @@ def interval(run, root, space, before, total):
                 and (generation <= 2 or counts["evaluation"] > initial["evaluation"])):
             break
     if (run.execution_full or completions(run) == initial or run.writer.version <= before["model_version"]
-            or failures != (run.worker_failures, run.source_errors)):
+            or failures != (run.worker_failures, source_faults(run))):
         raise ValueError("no clean worker and learning interval")
     print(f"Publishing private save {generation}/{total}", flush=True)
     before_write(root, space, generation, total-generation+1)
@@ -869,7 +875,7 @@ def interval(run, root, space, before, total):
     observations.update(save_observations(run.timing, counters, generation+1))
     after = snapshot(run)
     if (points.head["parent"] != [generation, previous["work"]]
-            or failures != (run.worker_failures, run.source_errors)):
+            or failures != (run.worker_failures, source_faults(run))):
         raise ValueError("failed worker or incorrect recovery parent")
     completed = {k: v-initial[k] for k, v in completions(run).items()}
     progress(before, after, after, completed, generation=generation)

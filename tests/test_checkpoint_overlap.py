@@ -81,9 +81,69 @@ def test_reuse_recomputes_prefix_and_rechecks_shards(monkeypatch):
 def run():
     workers = SimpleNamespace(stages=overlap.STAGES, flow={stage+".completed": 0 for stage in overlap.STAGES})
     return SimpleNamespace(archive=SimpleNamespace(generation=1), workers=workers, execution_full=False,
-                           worker_failures=9, source_errors=3, worker_failure_causes={"worker_loss": 9},
+                           worker_failures=9, source_errors=3, short_prompt_skips=0,
+                           last_unexpected_source_error=None, worker_failure_causes={"worker_loss": 9},
                            last_worker_failure=None, last_source_error=None,
                            training_metrics=dict(optimizer_steps=0, examples=0, released_pages=0))
+
+
+def test_checkpoint_continues_past_short_prompts_in_the_pinned_catalog(tmp_path, catalog):
+    from contextlib import closing
+    from oeis_learn.run import Run
+
+    root = catalog({"A000001": [(0, 7)], "A000002": [(0, 2), (1, 3)], "A000003": [(0, 1)]})
+    with closing(Run(root, tmp_path/"state", "cpu")) as trial:
+        future = Future()
+        seen = []
+
+        def batch():
+            if seen:
+                future.set_result(None)
+                return
+            seen.extend(p["entry"] for p in trial.catalog_pages(1)[0])
+
+        trial.batch = batch
+        before = overlap.health(trial)
+        window = overlap.train(trial, tmp_path, 0, pending=future, phase="verification", generation=2)
+        assert seen == ["A000002"] and trial.source_errors == 2
+        assert window["short_prompt_skips"] == 2 and overlap.health(trial) == before
+        assert not (tmp_path/"failure.json").exists()
+        # The skip counter is local to a process. A restored historical total
+        # must not count as a new failure or excuse a later one.
+        trial.save()
+    with closing(Run(root, tmp_path/"state", "cpu")) as restored:
+        assert restored.source_errors == 2 and restored.short_prompt_skips == 0
+        prior = overlap.health(restored)
+        assert [p["entry"] for p in restored.catalog_pages(1)[0]] == seen
+        assert restored.source_errors == 4 and overlap.health(restored) == prior
+
+
+@pytest.mark.parametrize("reason, pinned", [
+    ("insufficient terms", None),
+    ("insufficient terms", "other"),
+    ("missing original b-file", "insufficient terms"),
+    ("indexed projection digest mismatch", "indexed projection digest mismatch"),
+    ("insufficient terms (unexpected)", "insufficient terms"),
+])
+def test_short_prompt_cannot_hide_a_source_fault_in_the_same_batch(tmp_path, run, reason, pinned, capsys):
+    import json
+    from oeis_learn.run import Run
+
+    run.cursor = ""
+    run.pass_usable = 0
+    unavailable = {"A000002": "insufficient terms"}
+    if pinned is not None:
+        unavailable["A000001"] = pinned
+    run.archive.snapshot = {"coverage": {"unavailable": unavailable}}
+    rows = [dict(entry="A000001", prompt=None, error=reason),
+            dict(entry="A000002", prompt=None, error="insufficient terms")]
+    run.reader = SimpleNamespace(page=lambda *_: json.dumps(rows))
+    run.batch = lambda: Run.catalog_pages(run, 1)
+    with pytest.raises(ValueError, match="source_errors"):
+        overlap.train(run, tmp_path, 0, pending=Future())
+    failure = overlap.read_failure(tmp_path)
+    assert failure["changes"] == {"source_errors": 1, "short_prompt_skips": 1}
+    assert "A000001" in capsys.readouterr().err and "A000001" not in str(failure)
 
 
 def test_activity_stops_counting_at_boundary_and_propagates_verification_failure(tmp_path, run):
@@ -213,7 +273,7 @@ def fixture_report():
                     optimizer_steps=i, examples=i*32)
 
     work = dict(fast=1, solver=0, evaluation=0)
-    active = dict(**work, optimizer_steps=1, examples=32, pages=1, solver_timeouts=0, wall_ns=56,
+    active = dict(**work, optimizer_steps=1, examples=32, pages=1, solver_timeouts=0, short_prompt_skips=0, wall_ns=56,
                   process_cpu_ns=4, batches=3, max_batch_ns=9)
     empty = dict.fromkeys(active, 0)
     saves = []
@@ -518,6 +578,8 @@ def detailed_report():
     lambda s, f: s[2]["receipt"].update(offer_receipts=11),
     lambda s, f: s[2]["boundary"]["crossing"].update(solver_timeouts=1),
     lambda s, f: s[1]["at_capture"].update(solver=1),
+    lambda s, f: s[1]["at_capture"].update(short_prompt_skips=1),
+    lambda s, f: s[1]["during"].pop("short_prompt_skips"),
     lambda s, f: f["writes"][0]["observations"].update(verify_ledger_ns=23),
     lambda s, f: f["observations"].update(verify_ledger_ns=23),
     lambda s, f: f["writes"][0]["receipt"].update(parent=1),

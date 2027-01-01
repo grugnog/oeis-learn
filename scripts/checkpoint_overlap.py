@@ -115,15 +115,19 @@ def sample(gauges):
         pass
 
 
+ACTIVITY = (*STAGES, "optimizer_steps", "examples", "solver_timeouts", "pages", "short_prompt_skips")
+
+
 def activity(run):
     state = run.training_metrics
     return dict(**base.completions(run), optimizer_steps=state["optimizer_steps"], examples=state["examples"],
-                pages=state["released_pages"], solver_timeouts=run.worker_failure_causes.get("solver_wall_timeout", 0))
+                pages=state["released_pages"], short_prompt_skips=run.short_prompt_skips,
+                solver_timeouts=run.worker_failure_causes.get("solver_wall_timeout", 0))
 
 
 def health(run):
     # A solver deadline has its own ordinary receipt and may need an exit save.
-    return run.source_errors, run.worker_failures-run.worker_failure_causes.get("solver_wall_timeout", 0)
+    return base.source_faults(run), run.worker_failures-run.worker_failure_causes.get("solver_wall_timeout", 0)
 
 
 def delta(current, previous):
@@ -143,7 +147,7 @@ def failure_counts(run):
     # Restored runs include earlier failures. A single poll can deliver several
     # errors, including a solver deadline that overwrites last_worker_failure.
     sources, workers = health(run)
-    return dict(source_errors=sources, unexpected_worker_failures=workers,
+    return dict(source_errors=sources, short_prompt_skips=run.short_prompt_skips, unexpected_worker_failures=workers,
                 **{k: run.worker_failure_causes.get(k, 0) for k in CAUSES},
                 **{k: run.workers.flow.get(k, 0) for k in STAGE_ERRORS})
 
@@ -210,7 +214,8 @@ def record_failure(root, run, baseline, phase, generation, *, pending=None, erro
         row["exception"] = kinds[-1] if kinds and kinds[-1] in ERROR_TYPES else "other"
     print("Checkpoint trial stopped", json.dumps(row, sort_keys=True), file=sys.stderr, flush=True)
     if changes.get("source_errors"):
-        print("Catalog error", ascii(str(run.last_source_error)[-1024:]), file=sys.stderr, flush=True)
+        fault = run.last_unexpected_source_error or run.last_source_error
+        print("Catalog error", ascii(str(fault)[-1024:]), file=sys.stderr, flush=True)
     if changes.get("handler_error") and worker.get("detail"):
         print("Worker error", ascii(worker["detail"][-4096:]), file=sys.stderr, flush=True)
     try:
@@ -244,9 +249,8 @@ def read_failure(root):
         if "execution_occupancy" in row:
             numeric(row["execution_occupancy"], ("bytes", "owners", "idle"))
         numeric({"generation": row["generation"], "line": row.get("line", 0)}, {"generation", "line"})
-        numeric(row["changes"], (), {*CAUSES, *STAGE_ERRORS, "source_errors", "unexpected_worker_failures"})
-        numeric(row["progress"], (), {*STAGES, "optimizer_steps", "examples", "pages", "solver_timeouts",
-                                      "batches", "wall_ns", "batch_ns", "save_ns", "worker_elapsed_ns"})
+        numeric(row["changes"], (), {*CAUSES, *STAGE_ERRORS, "source_errors", "short_prompt_skips", "unexpected_worker_failures"})
+        numeric(row["progress"], (), {*ACTIVITY, "batches", "wall_ns", "batch_ns", "save_ns", "worker_elapsed_ns"})
         return row
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return None
@@ -677,12 +681,16 @@ def numeric(row, required, optional=()):
         raise ValueError("invalid overlap measurements")
 
 
-def window(row, *, quiet=False, production=False):
+def window(row, *, quiet=False, production=False, detailed=False):
     busy = ("gpu_busy_percent", "mem_busy_percent")
     required = WORKLOAD if production and isinstance(row, dict) and row.get("batches") else set()
-    numeric(row, {*required, *STAGES, "optimizer_steps", "examples", "pages", "solver_timeouts", "wall_ns", "process_cpu_ns",
-                  "batches", "max_batch_ns"},
-            {"counter_span_ns", "workload_sample_ns", "cpu_usec", "read_bytes", "write_bytes", "memory_pressure_usec", "io_pressure_usec",
+    # Early series without cut receipts predate the separate skip count.
+    counters = set(ACTIVITY)
+    if not detailed:
+        counters.remove("short_prompt_skips")
+    numeric(row, {*required, *counters, "wall_ns", "process_cpu_ns", "batches", "max_batch_ns"},
+            {"short_prompt_skips", "counter_span_ns", "workload_sample_ns", "cpu_usec", "read_bytes", "write_bytes",
+             "memory_pressure_usec", "io_pressure_usec",
              "peak_memory_bytes", *(name+suffix for name in busy for suffix in ("_sum", "_samples"))})
     if (not quiet and (not row["optimizer_steps"] or not sum(row[k] for k in STAGES))
             or row.get("workload_sample_ns", row["wall_ns"]) < row["wall_ns"]
@@ -698,13 +706,6 @@ def window(row, *, quiet=False, production=False):
         if ((name+"_samples" in row) != (name+"_sum" in row)
                 or row.get(name+"_sum", 0) > 100*row.get(name+"_samples", 0)):
             raise ValueError("invalid utilization samples")
-
-
-ACTIVITY = (*STAGES, "optimizer_steps", "examples", "solver_timeouts", "pages")
-
-
-def totals(window):
-    return {k: window[k] for k in ACTIVITY}
 
 
 def reconcile_activity(cut, previous, end, before, progress, carried):
@@ -780,7 +781,7 @@ def validate(result, fresh, proof, *, production=False):
     if set(fresh) != {"restarted", "restore_ns", field, "continued", "learner"}:
         raise ValueError("missing fresh restart evidence")
     numeric({k: fresh[k] for k in (field, "restore_ns")}, (field, "restore_ns"))
-    window(fresh["continued"], production=production)
+    window(fresh["continued"], production=production, detailed=detailed)
     if (not all(obs.values()) or not fresh[field] or not fresh["restore_ns"]
             or fresh[field]+fresh["restore_ns"]+fresh["continued"]["wall_ns"] > obs["fresh_process_ns"]
             or not isinstance(saves, list) or len(saves) != count):
@@ -816,7 +817,9 @@ def validate(result, fresh, proof, *, production=False):
         progress = base.progress(prior, point, fresh["restarted"] if exit_save else point, completed,
                                  generation=i, late_receipt=exit_save and final["late_receipt"])
         before = cut["after"] if exit_save else cut["before"]
-        window(before, production=production)
+        window(before, production=production, detailed=detailed)
+        if not exit_save:
+            window(cut["during"], quiet=True, production=production, detailed=detailed)
         if detailed:
             carried = reconcile_activity(cut, opening, cut["at_capture"], before, progress, carried)
             opening = cut["at_capture"]
@@ -833,7 +836,6 @@ def validate(result, fresh, proof, *, production=False):
         if not exit_save:
             size = measurements(cut["observations"], first["events"], size)
             during = cut["during"]
-            window(during, quiet=True, production=production)
             if production:
                 obs = cut["observations"]
                 if (not SETTLEMENT <= obs.keys() or "checkpoint_settle_ns" not in obs
