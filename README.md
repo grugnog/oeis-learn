@@ -617,8 +617,14 @@ NEW="$WORK/new"
 ./scripts/migrate-storage.sh --preview "$WORK" >"$WORK/review.json"
 ```
 
+If preview is interrupted, keep the workspace and all inputs intact.
+Run `./scripts/migrate-storage.sh --resume "$WORK" >"$WORK/recovered.json"`.
+This continues partial preparation. If the preview was already sealed,
+it verifies the stage, finishes retiring owned scratch and returns the
+same approval digest. Repeating resume never installs the result.
+
 Inspect the estimates, blockers, changes in membership and digest.
-Resume a partial preview with `--resume "$WORK"`. Once approved, use
+Once approved, use
 `./scripts/migrate-storage.sh --apply "$WORK" "$REVIEWED_DIGEST"`.
 This installs only at `$NEW`. It leaves the selected run untouched.
 See the [activation guide](specs/010-reduce-discovery-storage/quickstart.md#current-command-map)

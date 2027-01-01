@@ -2,7 +2,7 @@
 
 The operator completed the one-time migration and stopped directory
 exchange. [The current implementation](cleanup.md#retired-and-retained-components)
-on `010-phase-24-local` supports current publications and later catalog
+on `010-reduce-discovery-storage` supports current publications and later catalog
 activations. The [retained evidence](results.md#post-exchange-cleanup)
 separates code retirement from release comparisons. The original
 preparation ran at `fde6f6ad`. Historical instructions below belong to

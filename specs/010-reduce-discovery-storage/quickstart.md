@@ -36,7 +36,14 @@ See [what was verified](results.md#post-exchange-cleanup) and
 
 From the repository root with the current wheel installed, use
 `python -m scripts.profile_storage "$RUN" --stopped-databases` for a
-stopped inventory. Use `python -m scripts.diagnose_storage --progress "$JSONL"`
+stopped inventory of the standalone working databases, including
+`executions.sqlite` when present. Keep sidecars intact. Stop the writer
+cleanly before inspection. The growth profiler counts physical allocations
+once across hard links. Pinned bytes describe a subset held by recovery.
+If the profiler cannot verify those dependencies, it reports unknown pins.
+Free space cannot be inferred by subtracting pins from allocation.
+
+Use `python -m scripts.diagnose_storage --progress "$JSONL"`
 for a training log or its directory. This reads progress without opening
 live databases. For a proposed catalog activation, save the estimate
 below as JSON. Run `python -m scripts.storage_forecast "$ESTIMATE" --template`,
@@ -67,7 +74,14 @@ Review [capacity and uncertainty](capacity.md), including unknown peaks,
 simultaneous copies, later saves and [growth](../../scripts/storage_forecast.py).
 An estimate confers no permission to install. On space pressure stop,
 free unrelated space and resume with `--preview --resume` on the same
-private workspace. A finished stage requires the reviewed digest.
+private workspace. To recover a missing preview report, use
+`oeis-learn migrate "${args[@]}" --preview --resume >"$WORK/recovered.json"`.
+A sealed stage is authenticated again against its original inputs. Resume
+checks the private scratch inventory and finishes any pending retirement.
+If that fails, keep both directories and resolve the reported error before
+retrying. Successful recovery returns the same digest. Installation still
+requires explicit approval.
+
 Check the pending blockers, eligibility changes and membership export
 before using `oeis-learn migrate "${args[@]}" --apply "$REVIEWED_DIGEST"`.
 The current implementation authenticates staged v2, geometry, modules

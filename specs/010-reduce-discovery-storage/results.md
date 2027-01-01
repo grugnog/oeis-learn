@@ -40,8 +40,46 @@ was required to remove code. Keep the original backup and its revision.
   evidence at the cost of background work. No new performance claim follows.
 
 For the selected runtime see [retirement decisions](cleanup.md#retired-and-retained-components)
-and the [current commands](quickstart.md#current-command-map). Detailed
-records below describe the earlier builds.
+and the [current commands](quickstart.md#current-command-map).
+
+### Phase 37 verification
+
+The installed Python 3.12 wheel used the native library built at
+`11bed9e5`. All 70 packaged Python modules matched the working sources
+in `c724aacf`. The only runtime edit between those commits removed an
+unused import in rewrite replay. Shell syntax, the installed guest and
+startup, CLI help, the stopped storage commands and the profile launcher
+passed their smoke checks. Changed Python files passed Pyflakes and
+changed Rust files passed rustfmt. The complete PR passed `git diff --check`.
+
+A relocated ten-event copy from before retirement matched its recorded
+score, replay, publication roots and continuation. The next activation
+classified nine events as reusable and one as pending. The successor
+verified all ten events and located both prior epochs with its source
+and stage offline. This exercised the installed format on disposable
+copies. It did not read the workstation or repeat the original import.
+
+| Local check | Result |
+| --- | --- |
+| Rust workspace and PyO3 library | 136 and 29 passed |
+| Python collection before and after reorganizing the tests | Same 1,506 cases |
+| Parallel CPU group | 1,399 passed at first, nine required fixture corrections |
+| Worker transport in isolation | 48 passed |
+| Serial CPU group | 42 passed, including the 8,193-job recovery test |
+| Offline AMD compilation and Triton interpreter | One and five passed |
+
+The first parallel pass found five tests assuming older checkpoint
+return values, three publication cases with absent readers or links
+and a child process that lacked the parent fixture's occurrence data.
+The tests now assert the new return values and the refusals explicitly.
+The interruption check opens real shards in both processes.
+All twelve parameter cases for the affected tests then passed in
+isolation. All 126 parallel cases in those six modules passed together
+with four workers. That covers 1,504 distinct CPU cases across runs.
+The two hardware-only tests were excluded. Triton warned about a future
+change to its default for floating-point fusion. The settings are unchanged.
+
+The following records describe earlier builds.
 
 ### Verification on the cleaned CPU build
 

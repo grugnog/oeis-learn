@@ -7,7 +7,8 @@ for opening format 6 in this tree. [Phase 26](tasks.md#phase-26--cleanup-after-v
 therefore closes code retirement separately from the outstanding
 [release measurements](results.md#post-exchange-cleanup). No deletion of
 a user's files, old installation, image, study, catalog or backup is implied.
-The checkout under review remains `010-phase-24-local`.
+PR #91 now includes the work from `010-phase-24-local` through `f19ca306`.
+Use `010-reduce-discovery-storage` for the consolidated implementation.
 
 | Component | Disposition and reason |
 | --- | --- |
@@ -19,6 +20,30 @@ The checkout under review remains `010-phase-24-local`.
 | Analysis | Delete comparison, transfer-study, DuckDB scanner, read-mix and workstation control suites and one-off restart, probe and audit launchers. Retain normal progress, retention, disk and growth inspection, `profile-hip`, CPU and accelerator support and the three decoder implementations. Profiling measurements belong to the selected runtime. |
 | Reporting | Exact template membership remains the default. Keep explicit estimated reporting, its transition receipt and prior exact history. This is a supported operator choice with different semantics. Remove synthetic trial switches. The estimate cannot restore exact later membership. |
 | Deferred alternatives | Do not pin an analytics engine into training. Keep PyArrow as the optional CPU storage dependency and in the workstation image. Newly initialized CPU runs can omit it. Loaded Parquet evidence, activation and verification need it. |
+
+### Phase 37 review
+
+* A preview can be complete even if its caller lost the result during
+  scratch retirement. Resume can recover that result. The install path
+  requires the operator's digest and rechecks the stage under lock.
+  The [current commands](quickstart.md#future-catalog-activations)
+  replace instructions for the old trial tools.
+* Readers resolve an installed audit through its exact occurrence ordinal.
+  A projection is sufficient for ranking. Opening the audit also requires
+  the matching shard record and original owner. Tests of mutable schedules
+  use separate fixture records. Installation tests exercise real shards.
+* A fresh run has plain active tables. Activation creates the compact
+  version 2 layout directly. Retired intermediate layouts are rejected.
+  The normal wheel keeps the thread-local decode counter disabled by
+  default. Tests enable it to detect expensive scans of unrelated records
+  against the same native library that ships.
+* The verifier receives a captured generation and returns its proofs,
+  dependencies and retirement proposal. The coordinator rechecks the
+  live publication before committing and owns all retirement. This
+  preserves verification overlap and failure handling.
+* Growth reports use the recovery inventory at stopped boundaries.
+  Standalone SQLite reports charge indexes to their owning tables.
+  Neither inspection runs on the training tick.
 
 ### Reproducing the retired controls
 
