@@ -394,3 +394,82 @@ fn wide_signed_aliases_observe_every_ordered_write() {
         Some(expected.to_string())
     );
 }
+
+#[path = "support/qualification_oracle.rs"]
+mod qualification_oracle;
+
+#[test]
+fn independent_signed_ends_and_late_failures() {
+    let sources: Vec<Vec<_>> = [None, Some(79), Some(39), Some(1)]
+        .into_iter()
+        .map(|miss| {
+            (0..80)
+                .map(|k| (2 * k - 15, 2 * k - 15 + i32::from(miss == Some(k))))
+                .collect()
+        })
+        .collect();
+    let (root, catalog, prompts) = streams("independent-ends", &sources);
+    let exe = lower(&parse(IDENTITY, false).unwrap()).unwrap();
+    let mut runtime = Runtime::new(GUEST).unwrap();
+    let mut checks = Checks::new(
+        runtime.owner(IDENTITY, &[], &exe).unwrap(),
+        &catalog,
+        prompts,
+    );
+    let answer = json!(checks.advance(1000));
+    for (i, terms) in sources.iter().enumerate() {
+        let (matched, failure) = qualification_oracle::ordered(IDENTITY, terms);
+        let actual = &answer["checks"][format!("A{i:06}")];
+        assert_eq!(actual["matched"], matched);
+        assert_eq!(actual["eligible"], failure.is_none());
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn paid_and_reused_sparse_answers_keep_earlier_signed_failure() {
+    use oeis_core::runtime::GrantPolicy;
+    let terms: Vec<_> = (0..1000)
+        .map(|i| {
+            let n = 3 * i - 75;
+            (n, n + i32::from(i == 151 || i == 999))
+        })
+        .collect();
+    let (root, catalog, prompts) = streams("protected-sparse", std::slice::from_ref(&terms));
+    let exe = lower(&parse(IDENTITY, false).unwrap()).unwrap();
+    let owner = Runtime::new(GUEST)
+        .unwrap()
+        .owner(IDENTITY, &[], &exe)
+        .unwrap();
+    let mut checks = Checks::new(owner.clone(), &catalog, prompts.clone());
+    checks.escalating = true;
+    checks
+        .direct(GrantPolicy::V1, BTreeMap::new(), None)
+        .unwrap();
+    assert_eq!(json!(checks.advance(100))["pending"]["A000000"], 100);
+    let calls = owner.stats().calls;
+    assert!(!checks.probe_compatible("A000000", 999).unwrap());
+    assert_eq!(owner.stats().calls, calls);
+    owner.execute(&terms[999].0.to_string());
+    assert!(checks.probe_compatible("A000000", 999).unwrap());
+    assert!(!checks.probe_compatible("A000000", 999).unwrap());
+    assert_eq!(owner.stats().calls, calls + 1);
+    let saved = checks.checkpoint().unwrap();
+    let fresh = Runtime::new(GUEST)
+        .unwrap()
+        .owner(IDENTITY, &[], &exe)
+        .unwrap();
+    let mut resumed = Checks::restore(fresh, &catalog, prompts, &saved).unwrap();
+    let result = json!(resumed.advance(1000));
+    let receipt = &result["sparse"]["A000000"][0];
+    assert_eq!(receipt["ordinal"], 999);
+    assert_eq!(receipt["index"], terms[999].0.to_string());
+    assert_eq!(receipt["issue"]["prefix"], 100);
+    assert_eq!(receipt["issue"]["fuel"], 16_000_000);
+    assert_eq!(receipt["issue"]["grant"]["limit"], 64_000_000);
+    let expected = qualification_oracle::ordered(IDENTITY, &terms);
+    assert_eq!(result["checks"]["A000000"]["matched"], expected.0);
+    assert_eq!(result["checks"]["A000000"]["first_failure"]["ordinal"], 151);
+    assert_eq!(result["new_calls"], 52);
+    fs::remove_dir_all(root).unwrap();
+}

@@ -16,6 +16,9 @@ use std::collections::BTreeSet;
 const V4_VERSION: &str = "typed-rewrite/v4";
 const V5_VERSION: &str = "typed-rewrite/v5";
 pub const DISCOVERY_VERSION: &str = "typed-rewrite/v6";
+// Explicit studies only. Selection is independent of discovery and novelty.
+const TRIAL_VERSION: &str = "typed-rewrite/v7";
+const LOOP_PROOFS: &[&str] = &["loop-counter", "loop-range", "loop-bound"];
 
 pub fn discovery_rules() -> Vec<String> {
     V5_RULES
@@ -28,8 +31,12 @@ pub fn discovery_rules() -> Vec<String> {
 pub fn rule_version(names: &[String]) -> Result<&'static str, String> {
     let mut version = V4_VERSION;
     for name in names {
-        if DISCOVERY_ADDITIONS.contains(&name.as_str()) {
-            version = DISCOVERY_VERSION;
+        if LOOP_PROOFS.contains(&name.as_str()) {
+            version = TRIAL_VERSION;
+        } else if DISCOVERY_ADDITIONS.contains(&name.as_str()) {
+            if version != TRIAL_VERSION {
+                version = DISCOVERY_VERSION;
+            }
         } else if !V5_RULES.contains(&name.as_str()) {
             return Err(format!("unknown rewrite rule {name}"));
         } else if version == V4_VERSION && STRUCTURAL_RULES.contains(&name.as_str()) {
@@ -116,6 +123,7 @@ pub(super) struct Pass<'a> {
     rules: &'a [String],
     binding: Option<&'a [String]>,
     has_loop: bool,
+    loop_proofs: bool,
     slot_ranks: Vec<usize>,
     trace: Vec<String>,
     term_limit: bool,
@@ -285,6 +293,7 @@ pub fn normalize(
     let rules = V5_RULES
         .iter()
         .chain(DISCOVERY_ADDITIONS)
+        .chain(LOOP_PROOFS)
         .filter(|r| selected.iter().any(|n| n == **r))
         .map(|r| r.to_string())
         .collect();
@@ -396,6 +405,7 @@ fn normalize_once(
         rules: &policy.rules,
         binding,
         has_loop: false,
+        loop_proofs: policy.version == TRIAL_VERSION,
         slot_ranks: Vec::new(),
         trace: Vec::new(),
         term_limit: false,

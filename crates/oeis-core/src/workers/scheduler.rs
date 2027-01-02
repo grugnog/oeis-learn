@@ -138,6 +138,34 @@ impl Scheduler {
         }
         i
     }
+    /// The owner first drains transport replies. Gate the acknowledgement
+    /// on the slot incarnation, old lane, remaining pool and queued work in
+    /// one operation, including previews that raced the move.
+    pub fn reassign(&mut self, i: usize, id: u64, source: &str, destination: &str) -> bool {
+        if !matches!(
+            (source, destination),
+            ("solver", "check") | ("check", "solver")
+        ) || self.next_stage(source).is_some()
+            || self
+                .slots
+                .iter()
+                .flatten()
+                .filter(|s| s.lane == source)
+                .count()
+                <= 1
+        {
+            return false;
+        }
+        let Some(Some(seat)) = self.slots.get_mut(i) else {
+            return false;
+        };
+        if id != seat.incarnation || seat.lane != source || !seat.active.is_empty() {
+            return false;
+        }
+        seat.stage.clear();
+        seat.lane = destination.into();
+        true
+    }
     pub fn unsent(&mut self, i: usize, id: u64) -> Option<()> {
         let seat = self.slots.get_mut(i)?.as_mut()?;
         if seat.incarnation != id || seat.active.is_empty() {

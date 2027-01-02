@@ -63,3 +63,44 @@ fn bounded_incremental_frames() {
         assert!(d.next(9).is_err());
     }
 }
+
+#[test]
+fn idle_moves_acknowledge_only_the_current_owner_and_preserve_batch_tails() {
+    let mut s = Scheduler::default();
+    let i = s.open(11, "solver".into());
+    s.open(12, "solver".into());
+    s.open(13, "check".into());
+    s.open(14, "fast".into());
+    assert!(!s.reassign(3, 14, "fast", "check"));
+    assert!(!s.reassign(2, 13, "check", "solver"));
+    assert!(s.submit("solver", 1));
+    assert!(!s.reassign(i, 11, "solver", "check")); // pending work
+    s.assign(i, 11, "solver".into(), vec![1]).unwrap();
+    assert!(!s.reassign(i, 11, "solver", "check")); // uncollected
+    assert_eq!(s.complete(i, 11), Some(1));
+    assert!(s.reassign(i, 11, "solver", "check"));
+    assert!(!s.reassign(i, 11, "solver", "check")); // duplicate
+    assert_eq!(s.complete(i, 11), None);
+    s.submit("solver", 2);
+    assert!(s.assign(i, 11, "solver".into(), vec![2]).is_none());
+    for key in 3..=5 {
+        s.submit("evaluation", key);
+    }
+    s.assign(i, 11, "evaluation".into(), vec![3, 4, 5]).unwrap();
+    assert_eq!(s.complete(i, 11), Some(3));
+    s.retire(i, 11).unwrap();
+    assert_eq!(s.snapshot("evaluation"), [4, 5]);
+    assert_eq!(s.open(15, "check".into()), i);
+    assert!(!s.reassign(i, 11, "check", "solver"));
+    s.assign(i, 15, "evaluation".into(), vec![4, 5]).unwrap();
+    assert_eq!(s.complete(i, 11), None);
+    assert_eq!(s.complete(i, 15), Some(4));
+    assert!(!s.reassign(i, 15, "check", "solver"));
+    assert_eq!(s.complete(i, 15), Some(5));
+    assert!(s.reassign(i, 15, "check", "solver"));
+    s.assign(i, 15, "solver".into(), vec![2]).unwrap();
+    assert_eq!(s.complete(i, 15), Some(2));
+    assert!(s
+        .pending(vec!["solver".into(), "evaluation".into()])
+        .is_empty());
+}

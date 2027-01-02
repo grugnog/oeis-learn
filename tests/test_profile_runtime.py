@@ -292,3 +292,56 @@ def test_model_and_worker_intersection_count_each_interval_once(profile_cli):
     with pytest.raises(ValueError):
         overlap([(2, 1)], service, (2, 16))
     assert profile_cli.report.scheduler(dict(start=2), dict(start=3), 100) is None
+
+
+def test_qualification_trial_is_private_reusable_and_sealed(tmp_path, stopped_profile, profile_cli):
+    from argparse import Namespace
+    from zipfile import ZipFile
+    import profile_qualification as trial
+    import profile_capture as host
+    from profile_recovery import read
+
+    state, catalog = stopped_profile
+    with Run(catalog, state, "cpu") as run:
+        run.decode_pages()
+    args = Namespace(state=state, catalog=catalog, device="cpu", output=tmp_path/"study",
+                     render_node=None, seconds=2, warmup_seconds=0)
+    original = host.files_digest(state, [p for p in state.rglob("*") if p.is_file()])
+    trial.collect(profile_cli, args)
+    with ZipFile(args.output/"review.zip") as z:
+        assert z.namelist() == ["study.json"]
+        raw = z.read("study.json")
+        assert str(tmp_path).encode() not in raw
+        report = json.loads(raw)
+    assert len(report["inventory"]["generations"]) == 2
+    assert [r["arm"] for r in report["completed"]] == ["direct", "integrated"]
+    assert all(r["after"] > r["before"] and r["window"]["active_seconds"] > 0
+               for r in report["completed"])
+    assert report["completed"][0]["before"] == report["completed"][1]["before"]
+    for row in report["completed"]:
+        assert row["state_bytes"][0] > 0 and row["state_bytes"][1] > 0
+        assert "measure" in row["storage"] and "python" in row["versions"]
+        assert "by_need" in row["window"]["qualification_service"]
+        assert "eligible_seconds" in row["window"]["learning_exposure"][-1]["opening"]
+    assert original == host.files_digest(state, [p for p in state.rglob("*") if p.is_file()])
+    manifest = read(args.output/"manifest.json")
+    trial.collect(profile_cli, args)
+    assert read(args.output/"manifest.json") == manifest
+    args.seconds += 1
+    with pytest.raises(ValueError, match="changed"):
+        trial.collect(profile_cli, args)
+    args.seconds -= 1
+    (args.output / manifest["completed"]["integrated"]["path"] / "result.json").write_text("{}")
+    with pytest.raises(ValueError, match="changed"):
+        trial.collect(profile_cli, args)
+
+
+def test_qualification_clone_preserves_transition_receipts(tmp_path, stopped_profile, profile_cli):
+    from oeis_learn import consolidate
+    from profile_capture import committed_files
+    state, _ = stopped_profile
+    receipts = {state / name for name in (consolidate.MAP, consolidate.RECEIPT)}
+    for path in receipts:
+        path.write_text("placeholder")
+    _, paths = committed_files(state)
+    assert receipts <= set(paths)

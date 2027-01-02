@@ -30,7 +30,10 @@ class Checker:
         """Create a detached receipt for the same executable without fitting it."""
         from .migration import provenance
 
-        batch = matching.FittedBatch(self.index, self.snapshot, rules=[], policy=self.policy)
+        # Re-attestation retains the policy which authorized the observed
+        # attempts. A different prospective default cannot reprice this proof.
+        policy = check["grants"][-1]["grants"][-1]["policy"] if check.get("grants") else self.policy
+        batch = matching.FittedBatch(self.index, self.snapshot, rules=[], policy=policy)
         origin, version, attempted = provenance(data, self.index, entry, self.model_version)
         owner = data.get("comparison_owner", identity)
         proposal = batch.register(run=f"reattest/{owner}/{attempted}", cursor=0, entry=attempted, origin=origin,

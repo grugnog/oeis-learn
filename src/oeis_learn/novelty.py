@@ -20,6 +20,15 @@ MAX_ENTRIES = 8192
 MAX_BYTES = 8 << 20
 
 
+def independent_draws(inputs, selected):
+    """Keep the search seed schedule fixed even when an opportunity is released."""
+    if all(selected):
+        return _native.draws(inputs)
+    requests = [job for job, use in zip(inputs, selected, strict=True) if use]
+    draws = iter(_native.draws(requests) if requests else ())
+    return [next(draws) if use else None for use in selected]
+
+
 def estimate_metadata(period):
     return dict(method=ESTIMATOR, period=period, estimated=True,
                 scope="independent pre-fit templates",

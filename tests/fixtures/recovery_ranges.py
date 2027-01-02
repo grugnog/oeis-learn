@@ -55,3 +55,13 @@ def verified_history(points, *, deep=False):
 
 def checkpoint_study(catalog, tmp_path):
     return catalog({"A000001": [(i, i) for i in range(30)]}), tmp_path / "study"
+
+
+def before_recipient_turns(db):
+    """Recreate earlier schemas without any new service or intake state."""
+    for kind in ("trigger", "index", "table"):
+        names = [name for name, in db.execute(
+            """SELECT name FROM sqlite_schema WHERE type=?
+               AND (name GLOB 'service_*' OR name GLOB 'screen_*') ORDER BY name DESC""", (kind,))]
+        for name in names:
+            db.execute(f'DROP {kind} "{name}"')

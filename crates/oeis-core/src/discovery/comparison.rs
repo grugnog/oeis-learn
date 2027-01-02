@@ -12,7 +12,10 @@ pub fn comparison_outcome(
 ) -> &'static str {
     if current == "rejected" || difference || observation == "rejected" {
         "rejected"
-    } else if current == "inconclusive" || !complete || observation == "inconclusive" {
+    } else if current != "accepted"
+        || !complete
+        || !matches!(observation, "improvement" | "agreement")
+    {
         "inconclusive"
     } else {
         "accepted"
@@ -46,6 +49,20 @@ mod tests {
         assert_eq!(
             comparison_outcome("inconclusive", "rejected", true, true),
             "rejected"
+        );
+        for mode in ["unchecked", "pending", "unknown"] {
+            assert_eq!(
+                comparison_outcome("accepted", mode, false, true),
+                "inconclusive"
+            );
+            assert_eq!(
+                comparison_outcome(mode, "agreement", false, true),
+                "inconclusive"
+            );
+        }
+        assert_eq!(
+            comparison_outcome("accepted", "improvement", false, true),
+            "accepted"
         );
         assert!(detach_audit(false, true, false, true, true));
         assert!(!detach_audit(true, true, false, true, true));

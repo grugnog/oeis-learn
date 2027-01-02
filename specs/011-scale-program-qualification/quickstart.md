@@ -2,8 +2,10 @@
 
 Use Linux, Bash, Python 3.12, the pinned Rust toolchain and the CPU
 PyTorch wheel. Keep test state, compiler caches and timing runs separate.
-The baseline and optional collection run on this planning branch. The
-planned acceptance sections describe later work before any live cutover.
+Follow the [trial record](trials.md) for CPU reproduction and the
+[device guide](device.md) for the first private comparison. Training
+can stay live during the optional panel collection only. No installation
+or change to a production save is part of this guide.
 
 ## Existing baseline
 
@@ -139,7 +141,7 @@ python -m pytest -q -m 'serial and not hip' -n 0
 Use only a stopped **disposable** copy. Set `SOURCE` and `CATALOG` to
 absolute paths. Check space for both checkpoint pairs, working state,
 WAL and staging before running. The report lives outside the source.
-`consolidate` and its machine-readable report are proposed in
+`consolidate` and its machine-readable report are described in
 [operations](contracts/operations.md).
 
 ```bash
@@ -192,13 +194,13 @@ a retry. Verify periodic saves separately by driving the save boundary.
 
 ## Conditional HIP study
 
-No workstation run is needed to review the plan. Once implemented and
-only for a remaining device question, use the proposed profile mode with
-a stopped source. Review the estimated setup time and unresolved contrast
-first.
+For the remaining device question use the existing profiler on the
+stopped source. Read [the device guide](device.md) before running.
+Set `STUDY` to a new directory outside the source and catalog. Both arms
+start from a private preparation and finish on separate private copies.
 
 ```bash
-python3 scripts/profile-hip.py --qualification-study \
+OEIS_COMPARE_REWRITES=0 python3 scripts/profile-hip.py --qualification-study \
   --state "$SOURCE" --catalog "$CATALOG" --output "$STUDY"
 ```
 

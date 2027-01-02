@@ -13,13 +13,13 @@ from oeis_learn import _native, attribution, evidence, matching, publication, qu
 from fixtures.publication import create_history
 from oeis_learn.tested import TestedStore as Results
 
-def group_for(root, tmp_path, entry, program=IDENTITY, assignment=()):
+def group_for(root, tmp_path, entry, program=IDENTITY, assignment=(), *, policy="prefix-fuel/v1"):
     path = tmp_path / "projection"
     manifest = matching.project_catalog(root, path)
     receipt = matching.build_ranges(path, manifest)
     with matching.open_ranges(path, receipt) as mapping:
         index = _native.CatalogIndex(mapping, receipt["digest"])
-    batch = matching.FittedBatch(index, manifest, rules=[], policy="prefix-fuel/v1")
+    batch = matching.FittedBatch(index, manifest, rules=[], policy=policy)
     batch.register(run="receipts", cursor=1, entry=entry, origin=attribution.origin("model"),
                    model_version=1, solver="fixed", policy="test", rng_ref="rng",
                    structure=program, assignment=list(assignment))
@@ -243,7 +243,16 @@ def test_raised_visible_fuel_advances_with_a_one_call_slice(catalog, tmp_path):
     group.work.allowance(1)
     first = group.advance(1)
     assert first["new_calls"] == 1 and not first["complete"]
-    assert group.advance(1)["complete"]
+    repaired = group.advance(1)
+    assert repaired["complete"]
+    assert repaired["origins"][LONG] == initial["origins"][LONG]
+    assert repaired["origins"][LONG]["outcomes"] == ["fuel_exhausted"] * 2
+    # An inherited request predating base-only feedback retains its exact
+    # scoring semantics on the same repaired inputs.
+    group.work.allowance(1, legacy_origin=True)
+    prior = group.advance(1)
+    assert prior["origins"][LONG]["outcomes"] == ["value"] * 2
+    group.work.allowance(1)
     with closing(Results(tmp_path / "cache")) as cache:
         verifier = qualification.OriginalVerifier(root, manifest, cache)
         cursor = verifier.start(group, escalating=True, exclusive=True, allowance=1)
@@ -579,6 +588,9 @@ def test_trainer_resume_rebuilds_damaged_execution_bucket_and_keeps_neighbor(cat
 
     with closing(Run(root, state, "cpu", seed=21, **options)) as trainer:
         archive = trainer.archive
+        # Force worker visits. Reusing a complete screen would leave both
+        # execution buckets untouched, including the deliberately bad one.
+        archive.share_screens = False
         archive.enqueue(arrivals(1))
         drain_checks(archive)
         archive.refresh()
@@ -795,3 +807,136 @@ def test_step_history_checks_reattestation_for_each_recipient(catalog, tmp_path)
             training_snapshot.step_coverage(db)
         with pytest.raises(ValueError, match="history"):
             training_snapshot.learning_step(db, 1)
+
+
+def test_sparse_grants_cannot_be_forged_by_resealing_the_page(catalog, tmp_path):
+    import copy
+
+    root = catalog({LONG: [(i, i) for i in range(1200)]})
+    group, manifest = group_for(root, tmp_path, LONG)
+    assert group.advance(20)["complete"]
+    with closing(Results(tmp_path / "cache")) as store:
+        verifier = qualification.OriginalVerifier(root, manifest, store)
+        opts = dict(escalating=True, direct=True)
+        pending = verifier.start(group, **opts)
+        delta = pending.advance(1000, target_ns=1)
+        assert 0 < delta["pending"][LONG] < 1000
+        saved = pending.previous
+        resumed = verifier.start(group, checkpoint=saved, **opts)
+        check = resumed.advance(1200)["checks"][LONG]
+        assert check["grants"][-1]["attempts"] == [[256_000_000, "value"]]
+        assert not check["retries"]
+    with closing(_native.Store(":memory:")) as db:
+        publisher = publication.Publisher(db, manifest)
+        for mutate in (lambda runs: runs.pop(1),
+                       lambda runs: runs[-1].update(end=1199),
+                       lambda runs: runs[1]["grants"][0].update(limit=16_000_000),
+                       lambda runs: runs[-1]["attempts"][0].__setitem__(0, 128_000_000),
+                       lambda runs: runs[-1]["attempts"].insert(0, [16_000_000, "fuel_exhausted"]),
+                       lambda runs: runs[1]["attempts"][0].__setitem__(1, "fuel_exhausted")):
+            forged = copy.deepcopy(check)
+            mutate(forged["grants"])
+            qualification.attest(group, LONG, forged)
+            with pytest.raises(ValueError, match="grant|attempt"):
+                publisher.publish(publication.prepare(group, {LONG: forged}))
+            with pytest.raises(ValueError, match="grant|attempt"):
+                evidence._coverage(forged, LONG, manifest["revision"], 20, 16_000_000)
+        assert publisher.generation == 0
+        publisher.publish(publication.prepare(group, {LONG: check}))
+        assert publisher.training().entry_ids == [LONG]
+
+
+@pytest.mark.parametrize("staircase", [False, True])
+def test_deliberate_upgrade_preserves_actual_attempts_at_the_gap(catalog, tmp_path, staircase):
+    root = catalog({LONG: [(i, i) for i in range(1000)] + [(800_000, 800_000)]})
+    group, manifest = group_for(root, tmp_path, LONG, EXPENSIVE, ["1002"])
+    assert group.advance(20)["complete"]
+    args = str(root), manifest["revision"], [LONG]
+    old = group.work.check(*args, escalating=True, release_completed=True,
+                           grant_policy=None if staircase else "prefix-fuel/v1")
+    progress = json.loads(old.advance(1010))
+    assert progress["checks"][LONG]["first_unresolved"] == 1000
+    saved = progress["suspended"][LONG]
+    index = group.index
+    del group, old
+    worker = index.start(EXPENSIVE, ["1002"], _native.frozen_package(EXPENSIVE, ["1002"]), [LONG])
+    assert json.loads(worker.advance(20))["complete"]
+    options = dict(escalating=True, checkpoint=saved, release_completed=True)
+    # A parked v1 gap is still exhausted on reopening with identical rights.
+    again = worker.check(*args, **options, grant_policy=None if staircase else "prefix-fuel/v1")
+    assert json.loads(again.advance(1))["new_calls"] == 0
+    new = worker.check(*args, **options, grant_policy="prefix-fuel/v2", priority={LONG: (0, False, 13)})
+    final = json.loads(new.advance(1))
+    assert final["new_calls"] == 1 and final["checks"][LONG]["eligible"]
+    if staircase:
+        assert final["inherited"][LONG] == 1000
+    row = final["grants"][LONG][-1]
+    assert row["start"] == 1000 and row["end"] == 1001
+    assert row["grants"][-1]["priority"] == [0, False, 13]
+    assert row["attempts"] == ([[16_000_000, "fuel_exhausted"], [64_000_000, "fuel_exhausted"]]
+                                if staircase else []) + [[256_000_000, "fuel_exhausted"], [1_024_000_000, "value"]]
+
+
+def test_authorized_input_keeps_a_priority_grant_across_support_changes(catalog, tmp_path):
+    rows = [(i, i) for i in range(1000)] + [(i, i) for i in range(3_000_000, 3_000_300)]
+    root = catalog({LONG: rows})
+    group, manifest = group_for(root, tmp_path, LONG, EXPENSIVE, ["1002"])
+    assert group.advance(20)["complete"]
+    options = dict(escalating=True, release_completed=True, grant_policy="prefix-fuel/v2")
+    args = str(root), manifest["revision"], [LONG]
+    first = group.work.check(*args, priority={LONG: (0, False, 10)}, **options)
+    result = json.loads(first.advance(1001))
+    original = result["grants"][LONG][-1]
+    assert original["grants"][-1]["limit"] == 1_024_000_000
+    assert result["checks"][LONG]["first_unresolved"] == 1000
+    index = group.index
+    del first, group
+    worker = index.start(EXPENSIVE, ["1002"], _native.frozen_package(EXPENSIVE, ["1002"]), [LONG])
+    assert json.loads(worker.advance(20))["complete"]
+    resumed = worker.check(*args, priority={LONG: (3, False, 11)}, checkpoint=result["suspended"][LONG], **options)
+    again = json.loads(resumed.advance(100))
+    assert again["new_calls"] == 0 and again["grants"][LONG][-1] == original
+    assert again["checks"][LONG]["first_unresolved"] == 1000
+
+
+def test_changed_source_retains_only_compatible_direct_attempts(catalog, tmp_path):
+    rows = [(i, i) for i in range(1_250)]
+    root = catalog({LONG: rows[:1_200]}, name="previous", revision="previous")
+    mode = _native.PREFIX_FUEL_V2
+    group, manifest = group_for(root, tmp_path / "previous-index", LONG, policy=mode)
+    assert group.advance(20)["complete"]
+    with closing(Results(tmp_path / "old-cache")) as store:
+        verifier = qualification.OriginalVerifier(root, manifest, store)
+        options = dict(escalating=True, priority={LONG: (1, False, 7)})
+        check = verifier.start(group, **options).advance(1_200)["checks"][LONG]
+        manual = verifier.start(group, **options, allowance=1).advance(1_200)["checks"][LONG]
+    old = _native.CatalogReader(str(root))
+    prompt = group.index.prompt(LONG)
+    assert [r["end"] for r in check["grants"]] == [20, 1_000, 1_080, 1_200]
+
+    def assess(target, prior):
+        return evidence.reassess(
+            target, LONG, prompt, group.binding, prior, previous_prompt=prompt, previous_binding=group.binding,
+            guest=_native.guest_bytes(), history=group.proposals[0]["rewrite"], old_reader=old)
+
+    # A complete re-attestation preserves explicit grants. They cannot
+    # authorize a single new call on a different source.
+    assert assess(old, manual)["check"]["grants"] == manual["grants"]
+    for length, prefix in [(1_140, 1_026), (1_250, 1_080)]:
+        target = catalog({LONG: rows[:length]}, name=f"next-{length}", revision=f"next-{length}")
+        current = _native.CatalogReader(str(target))
+        no_import = assess(current, manual)
+        assert no_import["prefix"] == 0 and no_import["checkpoint"] is None
+        decision = assess(current, check)
+        assert decision["status"] == "pending" and decision["prefix"] == prefix
+        saved = json.loads(decision["checkpoint"])[1]["pending"][LONG]
+        prior = check["grants"][:3]
+        assert saved["grants"] == [*prior[:2], dict(prior[2], end=prefix)]
+        resumed, snapshot = group_for(target, tmp_path / f"next-index-{length}", LONG, policy=mode)
+        assert resumed.advance(20)["complete"]
+        with closing(Results(tmp_path / f"cache-{length}")) as store:
+            verifier = qualification.OriginalVerifier(target, snapshot, store)
+            cursor = verifier.start(resumed, checkpoint=decision["checkpoint"], **options)
+            delta = cursor.advance(length - prefix)
+            assert delta["positions"] == length - prefix
+            assert delta["checks"][LONG]["matched"] == length and delta["checks"][LONG]["eligible"]

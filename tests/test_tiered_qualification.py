@@ -465,3 +465,76 @@ def test_evaluation_deadline_includes_blocked_dispatch(monkeypatch):
                 break
         assert result[0][3]["cause"] == "transport_timeout"
         assert not child.is_alive() and not pool.pending()
+
+
+def deep_case(iterations, invalid=False):
+    suffix = ("(to_bigint (to_control (select (get $q0) (sub (int 0) (int 1)) (int 0))))"
+              if invalid else "(select (get $q0) (int 1) (int 0))")
+    return (f"(program (local $c0 control) (local $q0 bool) "
+            f"(if (eq $index (int 20000)) (then (loop $c0 (to_control (int {iterations})) "
+            f"(set $q0 (select (get $q0) (false) (true))))) (else )) "
+            f"(return (add (add (mul $index (int 4)) (int 2)) {suffix})))")
+
+
+@pytest.mark.parametrize("iterations,invalid,reason", [
+    (100_000_000, False, "source_end"),
+    (100_000_001, False, "mismatch"),
+    (100_000_001, True, "invalid_operation"),
+    (250_000_000, False, "fuel_exhausted"),
+])
+def test_automatic_deep_grant_and_short_signed_sibling(catalog, tmp_path, iterations, invalid, reason):
+    deep, sibling = "A016825", "A000001"
+    root = catalog({deep: [(i, 4*i+2) for i in range(20_001)],
+                    sibling: [(i, 4*i+2) for i in [*range(-90, -10, 2), 20_000]]})
+    index, snapshot = indexed(root, tmp_path / "index")
+    program, slots = binding(deep_case(iterations, invalid))
+
+    def visible():
+        work = index.start(program, slots, _native.frozen_package(program, slots), [deep, sibling])
+        assert sorted(json.loads(work.advance(100))["survivors"]) == [sibling, deep]
+        return work
+
+    options = dict(escalating=True, release_completed=True, grant_policy="prefix-fuel/v2",
+                   priority={deep: (4, False, 7), sibling: (0, False, 7)})
+    args = str(root), snapshot["revision"], [deep, sibling]
+    work = visible()
+    checks = work.check(*args, **options)
+    # Stop just before the shared final input. Reopen without execution scratch.
+    assert json.loads(checks.advance(20_040))["pending"] == {deep: 20_000, sibling: 40}
+    saved = checks.checkpoint()
+    del checks, work
+    work = visible()
+    resumed = work.check(*args, **options, checkpoint=saved)
+    result = json.loads(resumed.advance(4))
+    assert result["new_calls"] == 2
+    assert result["checks"][sibling]["first_unresolved"] == 40
+    assert result["checks"][sibling]["stop_reason"] == "fuel_exhausted"
+    assert result["grants"][sibling][-1]["grants"][-1]["limit"] == 64_000_000
+    check = result["checks"][deep]
+    assert check["stop_reason"] == reason and check["executed"] == 20_001
+    assert check["matched"] == 20_000 + int(reason == "source_end")
+    assert check["eligible"] is (reason == "source_end")
+    assert bool(check["weight"]) is check["eligible"]
+    assert result["grants"][deep][-1]["grants"][-1]["limit"] == 2_048_000_000
+    if reason in ("mismatch", "invalid_operation"):
+        assert (check["first_failure"]["ordinal"], check["first_failure"]["index"]) == (20_000, "20000")
+        assert check["first_failure"]["actual"] == (None if invalid else "80003")
+    else:
+        assert check["first_failure"] is None
+    if reason == "fuel_exhausted":
+        parked = result["suspended"][deep]
+        del resumed, work
+        retry = visible().check(*args[:2], [deep], checkpoint=parked, **options)
+        assert json.loads(retry.advance(10))["new_calls"] == 0
+
+
+def test_soft_turn_and_hard_watchdog_are_independent():
+    assert qualification.turn_limit(64, 1, 64, 256, 500_000_000) == 128
+    assert qualification.turn_limit(10, 1_000_000_000, 64, 256, 500_000_000) == 5
+    assert qualification.turn_limit(1, 1_000_000_000, 1, 256, 500_000_000) == 1
+    transport = 300_000_000_000
+    for allowance, extra in ((1, 8), (2, 16), (4, 64), (8, 256)):
+        assert _native.evaluation_watchdog_ns(transport, allowance) == transport + extra * 1_000_000_000
+    for invalid in (0, 3, 16):
+        assert _native.evaluation_watchdog_ns(transport, invalid) is None
+    assert _native.evaluation_watchdog_ns(2**64 - 1, 1) is None

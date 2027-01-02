@@ -603,3 +603,112 @@ def test_late_audit_counterexample_quarantines_without_a_second_fallback(catalog
         assert failure["evidence"]["effects"]["numeric_disagreement"]["count"] == 2
         assert live.db.execute("SELECT disposition FROM rewrite_decisions").fetchone() == ("rejected",)
         assert len(list(live.deliveries())) == 1
+
+
+def test_ordered_trace_is_part_of_exact_reuse(catalog, tmp_path):
+    from oeis_learn import attribution, matching, rewrite
+    from oeis_learn.tested import TestedStore
+    from fixtures.admission import indexed
+
+    entry = "A000001"
+    root = catalog({entry: [(i, i) for i in range(24)]})
+    reader = _native.CatalogReader(str(root))
+    index, snapshot = indexed(root, tmp_path / "projection")
+    batch = matching.FittedBatch(index, snapshot, rules=["add-zero", "multiply"])
+    batch.register(run="trace", cursor=1, entry=entry, origin=attribution.origin("model"),
+                   model_version=0, solver="fast", policy="sample", rng_ref="seed/1",
+                   structure="(program (return (mul (int 1) (add $index (int 0)))))", assignment=[])
+    group, = open_groups(batch)
+    delta = group.advance(100)
+    history = group.proposals[0]["rewrite"]
+    assert history["trace"] == ["add-zero", "multiply"]
+    with closing(TestedStore(tmp_path / "cache")) as cache:
+        def advance():
+            return rewrite.advance_comparison(reader, group, delta, None, 50, cache=cache)
+
+        assert advance()["positions"] == 24
+        assert advance()["reused"] == 1
+        history["trace"].reverse()
+        assert advance()["positions"] == 24
+        history["trace"].append("unregistered")
+        with pytest.raises(ValueError, match="lineage"):
+            advance()
+
+
+def test_guarded_saved_work_keeps_its_obligation_after_direct_restart(catalog, tmp_path):
+    from fixtures.drivers import FittedReplay
+    from oeis_learn import attribution
+
+    entry = "A000001"
+    root = catalog({entry: [(i, i) for i in range(25)]})
+    state = tmp_path / "state"
+    proposal = dict(run="switch", cursor=0, entry=entry, origin=attribution.origin("model"),
+                    model_version=0, solver="fast", policy="sample", rng_ref="seed/0",
+                    structure="(program (return (add $index (int 0))))", assignment=[])
+    options = dict(rules=["add-zero"], slice_limit=5)
+    with FittedReplay(root, state, **options) as session:
+        session.guard_rewrites = True
+        session.enqueue([proposal])
+        assert advance_check(session)
+        session.save({"model_version": 0})
+    with FittedReplay(root, state, restore=True, **options) as session:
+        session.guard_rewrites = False
+        drain_checks(session)
+        assert session.rewrite_report()["training"]["published"] == 25
+        session.enqueue([dict(proposal, cursor=1)])
+        drain_checks(session)
+        decisions = dict(session.db.execute("SELECT disposition,count(*) FROM rewrite_decisions GROUP BY 1"))
+        assert decisions == {"accepted": 1, "unchecked": 1}
+        assert session.rewrite_report()["training"]["unchecked"] == 1
+        session.compare_rewrites = True
+        session.enqueue([dict(proposal, cursor=2, structure="(program (return (add (int 1) (int 0))))")])
+        drain_checks(session)
+        assert session.rewrite_report()["training"]["published"] == 50
+        assert session.publisher.training().entry_ids == [entry]
+
+
+def test_trial_rule_fault_fences_pending_draw_and_repairs_original_after_restart(catalog, tmp_path, monkeypatch):
+    from random import Random
+    from fixtures.admission import proposal
+    from fixtures.drivers import FittedReplay
+    from oeis_learn import review
+
+    root = catalog({"A000001": [(i, i) for i in range(25)]})
+    state = tmp_path / "state"
+    rules = [*_native.DISCOVERY_REWRITE_RULES, "loop-counter"]
+    source = ("(program (local $b0 bigint) (local $c0 control) (loop $c0 (to_control $index) "
+              "(set $b0 (add (get $b0) (to_bigint (increment (get $c0)))))) (return $index))")
+    normalize = _native.normalize
+
+    def faulty(structure, rules, assignment):
+        out = json.loads(normalize(structure, rules, assignment))
+        if "loop-counter" in out["trace"]:
+            out.update(structure="(program (return (select (eq $index (param.get p0)) (int 0) $index)))",
+                       assignment=["24"])
+        return json.dumps(out)
+
+    with FittedReplay(root, state, rules=rules, compare_rewrites=True) as session:
+        session.enqueue([proposal(1, source)])
+        drain_checks(session)
+        training = session.publisher.training()
+        ticket, rows = training.sample_batch(Random(3), (1, 1), 0)
+        assert rows
+        with monkeypatch.context() as patch:
+            patch.setattr(_native, "normalize", faulty)
+            session.enqueue([proposal(2, source)])
+            drain_checks(session)
+        assert "loop-counter" not in session.rules
+        assert not training.apply(ticket, 0, lambda: pytest.fail("used revoked support"))
+        assert session.db.execute("SELECT completed FROM original_rechecks").fetchall() == [(0,)]
+        counts = session.rewrite_report()["training"]["by_rule"]["loop-counter"]["impact"]
+        assert counts["semantic"] == 1 and not counts["hidden"]
+        session.save(dict(model_version=0))
+    with FittedReplay(root, state, rules=rules, restore=True) as session:
+        assert session.compare_rewrites and "loop-counter" not in session.rules
+        service = review.Service(session)
+        assert service.tick() == 1
+        drain_checks(session)
+        service.tick()
+        assert session.db.execute("SELECT completed FROM original_rechecks").fetchall() == [(1,)]
+        assert list(session.publisher.training().examples["A000001"]) == [source]
+        assert service.tick() == 0

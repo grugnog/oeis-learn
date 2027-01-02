@@ -62,6 +62,16 @@ pub(super) fn expression(p: &Pass, op: &str, a: &[Expr]) -> Option<(&'static str
 pub(super) const MAX: i64 = i32::MAX as i64;
 
 pub(super) fn interval(e: &Expr) -> Option<(i64, i64)> {
+    interval_with(e, &|_| None)
+}
+
+type Range = (i64, i64);
+
+fn interval_with(e: &Expr, known: &impl Fn(&Expr) -> Option<Range>) -> Option<Range> {
+    if let Some((lo, hi)) = known(e) {
+        return (lo >= -MAX && hi <= MAX).then_some((lo, hi));
+    }
+    let bounds = |child: &Expr| interval_with(child, known);
     let (lo, hi) = match e {
         Expr::Control(n) => (i64::from(*n), i64::from(*n)),
         Expr::Int(s) => {
@@ -71,19 +81,19 @@ pub(super) fn interval(e: &Expr) -> Option<(i64, i64)> {
         // The parser canonicalizes the typed name before normalization.
         Expr::Get(n) if n.starts_with("$c") => (0, MAX),
         Expr::Call(op, a, _) => match op.as_str() {
-            "to_control" | "to_bigint" => interval(&a[0]).unwrap_or((0, MAX)),
+            "to_control" | "to_bigint" => bounds(&a[0]).unwrap_or((0, MAX)),
             "increment" => {
-                let (l, h) = interval(&a[0])?;
+                let (l, h) = bounds(&a[0])?;
                 (l + 1, h + 1)
             }
             "select" => {
-                let (l, h) = interval(&a[1])?;
-                let (x, y) = interval(&a[2])?;
+                let (l, h) = bounds(&a[1])?;
+                let (x, y) = bounds(&a[2])?;
                 (l.min(x), h.max(y))
             }
             "add" | "sub" | "mul" => {
-                let (l, h) = interval(&a[0])?;
-                let (x, y) = interval(&a[1])?;
+                let (l, h) = bounds(&a[0])?;
+                let (x, y) = bounds(&a[1])?;
                 match op.as_str() {
                     "add" => (l + x, h + y),
                     "sub" => (l - y, h - x),
@@ -172,4 +182,102 @@ fn proven_range(pass: &Pass, e: &Expr) -> Option<(i64, i64)> {
         _ => return None,
     };
     (lo >= -MAX && hi <= MAX).then_some((lo, hi))
+}
+
+/// Only lexical counter facts survive arbitrary body writes. A checked
+/// bound is reusable inside its body only when no local can change it.
+#[derive(Default, Clone)]
+pub(super) struct LoopScope<'a> {
+    active: Vec<(&'a str, i64)>,
+    checked: Vec<&'a Expr>,
+}
+
+impl<'a> LoopScope<'a> {
+    pub(super) fn enter(&self, pass: &Pass, name: &'a str, bound: &'a Expr) -> Self {
+        if !pass.loop_proofs {
+            return Self::default();
+        }
+        let mut nested = self.clone();
+        // The high endpoint is conditional on normal evaluation. Preserve
+        // the actual pre-reset bound unless it has a separate proof.
+        let high = self.range(pass, bound, true).map_or(MAX, |(_, h)| h);
+        nested.active.push((name, (high - 1).max(0)));
+        if pass.enabled("loop-bound") {
+            let mut reads = Default::default();
+            super::locals::reads(bound, &mut reads);
+            if reads.is_empty() {
+                nested.checked.push(bound);
+            }
+        }
+        nested
+    }
+
+    fn range(&self, pass: &Pass, e: &Expr, counters: bool) -> Option<Range> {
+        interval_with(e, &|leaf| match leaf {
+            Expr::Param(_) => {
+                let value = pass.integer(leaf)?.parse().ok()?;
+                Some((value, value))
+            }
+            Expr::Get(name) if counters => self
+                .active
+                .iter()
+                .find(|(n, _)| name == *n)
+                .map(|(_, high)| (0, *high)),
+            _ => None,
+        })
+    }
+
+    /// The fixed-point scan asks only whether a proof exists. Record its
+    /// exact dependencies only if the final pass actually discards the use.
+    pub(super) fn proof(&self, pass: &Pass, e: &Expr) -> Option<Vec<&'static str>> {
+        let mut trace = Vec::new();
+        if !pass.total(e) && (self.active.is_empty() || !self.check(pass, e, &mut trace)) {
+            return None;
+        }
+        Some(trace)
+    }
+
+    pub(super) fn discard(&self, pass: &mut Pass, e: &Expr) -> bool {
+        if let Some(rules) = self.proof(pass, e) {
+            for name in rules {
+                pass.record(name);
+            }
+            return true;
+        }
+        false
+    }
+
+    fn check(&self, pass: &Pass, e: &Expr, trace: &mut Vec<&'static str>) -> bool {
+        let Expr::Call(op, a, _) = e else { return true };
+        if self.checked.contains(&e) {
+            trace.push("loop-bound");
+            return true;
+        }
+        // Includes the condition AND both arms of an eager select.
+        if !a.iter().all(|x| self.check(pass, x, trace)) {
+            return false;
+        }
+        let ceiling = match op.as_str() {
+            "increment" if matches!(a[0], Expr::Control(n) if n < MAX as u32) => return true,
+            "increment" => MAX - 1,
+            "to_control" if pass.in_control_range(&a[0]) => return true,
+            "to_control" => MAX,
+            _ => return true,
+        };
+        let direct = matches!(a[0], Expr::Get(_)) && op == "increment";
+        if !direct && !pass.enabled("loop-range") {
+            return false;
+        }
+        let inside = |(l, h): Range| l >= 0 && h <= ceiling;
+        if !self.range(pass, &a[0], false).is_some_and(inside) {
+            if !pass.enabled("loop-counter") || !self.range(pass, &a[0], true).is_some_and(inside) {
+                return false;
+            }
+            trace.push("loop-counter");
+        }
+        if !direct {
+            trace.push("loop-range");
+        }
+        true
+    }
 }

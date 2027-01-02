@@ -584,6 +584,8 @@ def test_backfill_legacy_reservations_counts_each_distinct_object_once(db, legac
     expected = ledger.stats()["active_bytes"]
     for name, in db.execute("SELECT name FROM sqlite_schema WHERE type='trigger'").fetchall():
         db.execute(f'DROP TRIGGER "{name}"')
+    from fixtures.recovery_ranges import before_recipient_turns
+    before_recipient_turns(db)
     db.execute("PRAGMA user_version=0")
     db.execute("DROP TABLE continuation_checks")
     db.execute("DROP TABLE work_flow")
@@ -613,3 +615,34 @@ def test_backfill_legacy_reservations_counts_each_distinct_object_once(db, legac
         copy.verify_ledger()
     assert db.execute("SELECT count(*) FROM work_items").fetchone() == (1,)
     assert not db.execute("SELECT 1 FROM sqlite_schema WHERE name='work_flow'").fetchone()
+
+
+def test_stale_sparse_reply_cannot_replace_earlier_debt(catalog, tmp_path):
+    from fixtures.admission import proposal
+    from fixtures.drivers import FittedReplay, advance_check, drain_checks
+
+    entry = "A000001"
+    root = catalog({entry: [(i, i + int(i in {110, 999})) for i in range(1_000)]})
+    state = tmp_path / "state"
+    with FittedReplay(root, state, slice_limit=30) as archive:
+        archive.enqueue([proposal()], probes=[(entry, 999)])
+        assert advance_check(archive)
+        assert advance_check(archive)
+        assert not archive.publisher.training().entry_ids
+        lease = archive.claim()
+        stale = archive.worker.advance(lease)
+        archive.ledger.interrupt(lease)
+        with pytest.raises(StaleLease):
+            archive.receive(lease, stale)
+        archive.save({})
+    for name in ("executions.sqlite", "cache.sqlite"):
+        (state / name).unlink(missing_ok=True)
+    with FittedReplay(root, state, slice_limit=30, restore=True) as archive:
+        assert not archive.publisher.training().entry_ids
+        drain_checks(archive)
+        assert not archive.ledger.pending()
+        verdict, = archive.db.execute("SELECT id FROM recipient_verdicts").fetchone()
+        result = archive.publisher.verdict(verdict)["check"]
+        assert result["matched"] == 110 and result["first_failure"]["ordinal"] == 110
+        assert result["sparse"][0]["ordinal"] == 999
+        assert not archive.publisher.training().entry_ids

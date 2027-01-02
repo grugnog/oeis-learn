@@ -28,9 +28,8 @@ from .attribution import Attribution, CurrentDiscovery, origin, reference, valid
 from .evaluation import CurrentArchive
 from .learning import Learner
 from .matching import completed_fit_inputs, visible_parents
-from .novelty import Novelty
-from .obligations import WorkPressure
-from .training_snapshot import pending_draws
+from .novelty import Novelty, independent_draws
+from .training_snapshot import pending_draws, Exposure, LearningRotation
 from .state import replay, reconcile_draws, restore_allocation, restore_retry_seed, saved_status, timed_summary
 from .timing import CoordinatorTiming, RecoveryTimer, Substeps, record_sample
 from .workers import RecoveryInterrupted, RecoveryWorker, Workers, validate_worker_count
@@ -61,22 +60,32 @@ class Run:
 
     def __init__(
         self, catalog, state, device, *, fast_workers=None, solver_workers=None, check_workers=None,
-        auto_workers=False,
+        auto_workers=False, worker_trial=None,
         proposal_batch_size=DEFAULT_PROPOSAL_BATCH_SIZE, training_batch_size=TRAINING_DRAW_SIZE,
-        archive_transfer=None, compare_rewrites=False, seed=None,
+        archive_transfer=None, compare_rewrites=False, guard_rewrites=False, seed=None,
         solver_fit_seconds=DEFAULT_SOLVER_FIT_SECONDS,
         clock=time.monotonic, started=None, stopped=lambda: False,
         writer_backend="reference", writer_variant=None,
         maintenance=None, review_workers=None, review_bytes=None, drain=False, retry=False, extra_tiers=0,
-        attempt_sample_hours=24,
+        attempt_sample_hours=24, allocation_study=None, learning_rotation=False,
     ):
         self.worker_scaler = None
+        self.worker_trial = worker_trial
+        self.intake_wait = None
+        self.rotation = LearningRotation() if learning_rotation else None
+        if worker_trial is not None and (not auto_workers or device != "cpu"):
+            raise ValueError("worker study requires automatic CPU sizing")
         if auto_workers:
             from .autoscale import StartupScaler
             from .timing import WorkerResources
             if any(n is not None for n in (fast_workers, solver_workers, check_workers)):
                 raise ValueError("--auto-workers cannot be combined with fixed worker counts")
-            self.worker_scaler = StartupScaler(WorkerResources.cpu_capacity() or 1)
+            capacity = WorkerResources.cpu_capacity() or 1
+            if worker_trial is None:
+                self.worker_scaler = StartupScaler(capacity)
+            else:
+                from .autoscale import ContinuingScaler
+                self.worker_scaler = ContinuingScaler(capacity, worker_trial)
             fast_workers, solver_workers, check_workers = self.worker_scaler.split
         else:
             fast_workers = DEFAULT_FAST_WORKERS if fast_workers is None else fast_workers
@@ -93,6 +102,7 @@ class Run:
             raise ValueError("--training-batch-size must be 8, 16 or 32")
         self.training_batch_size = training_batch_size
         self.requested_transfer = archive_transfer
+        self.requested_study = allocation_study
         if writer_backend not in ("reference", "device"):
             raise ValueError("invalid writer backend")
         from .writer_variants import DEFAULT_VARIANT, VARIANTS
@@ -126,6 +136,7 @@ class Run:
         require_current(state)
         self.archive = CurrentArchive(self.catalog_path, state, detailed=self.timing.details, timing=self.timing)
         self.archive.compare_rewrites |= compare_rewrites
+        self.archive.guard_rewrites = guard_rewrites
         try:
             from .attempt_samples import Examples
 
@@ -252,17 +263,21 @@ class Run:
         self.tags = Attribution(prior, gen)
         self.settings_history = list(prior.get("settings_history", []))
         self.allocation, self.archive_transfer = restore_allocation(
-            bundle, prior, state, archive_transfer=self.requested_transfer)
+            bundle, prior, state, archive_transfer=self.requested_transfer, study=self.requested_study)
         self.current_discovery = CurrentDiscovery(self.archive.db)
         allocation = self.allocation.report()
         settings = dict(archive_transfer=self.archive_transfer, discovery_policy=self.allocation.identity,
-                        allocation=allocation["policy"], independent_draw_rate=allocation["rate"],
+                        allocation=allocation["policy"], independent_draw_rate=allocation["policy"]["independent_floor"],
                         random_proposal_policy="observe", new_program_fuel=_native.DEFAULT_FUEL,
                         fast_workers=self.fast_workers, solver_workers=self.solver_workers, check_workers=self.check_workers,
                         proposal_batch_size=self.proposal_batch_size, training_batch_size=self.training_batch_size,
                         solver_fit_seconds=self.solver_fit_seconds, **self.archive.rewrite_settings())
         if self.worker_scaler:
             settings["auto_workers"] = True
+            if self.worker_trial is not None:
+                settings["worker_policy"] = self.worker_scaler.policy()
+                self.worker_scaler.restore(prior.get("worker_scaling"))
+                self.fast_workers, self.solver_workers, self.check_workers = self.worker_scaler.split
         if not self.settings_history or self.settings_history[-1]["settings"] != settings:
             self.settings_history.append(dict(from_generation=gen + 1, settings=settings))
         saved_sources = (summary or {}).get("proposal_sources", {})
@@ -280,6 +295,10 @@ class Run:
         clock_state = prior.get("discovery_clock", {})
         self.active_base = clock_state.get("active_seconds", 0.)
         self.active_from = clock_state.get("from_generation", gen + 1)
+        if self.archive.detailed:
+            self.archive.view.exposure = Exposure(self.archive.entry_ids, self.active_base)
+            self.archive.view.active_time = lambda: self.active_base + (
+                self.clock()-self.active_start if self.active_start is not None else 0)
         self.save_stalls = clock_state.get("save_stalls", 0.)
         return timer, bundle, summary, pending
 
@@ -384,6 +403,8 @@ class Run:
             self.last_source_error = search.get("last_source_error")
             self.ready_fits = search.get("ready_fits", [])
             self.learn_due = search["learn_due"]
+            if search.get("learning_rotation") is not None:
+                self.rotation = LearningRotation(*search["learning_rotation"])
             pending = search.get("pending_training_examples", 0)
             self.pending_training_draws = reconcile_draws(pending, len(self.archive.entry_ids))
             self.proposal_version = search.get("proposal_version")
@@ -450,6 +471,7 @@ class Run:
             catalog_order_cursor=position,
             pending_search=dict(
                 learn_due=self.learn_due,
+                learning_rotation=self.rotation.snapshot() if self.rotation else None,
                 pending_training_examples=sum(draws) if len(draws) <= 1 else draws.copy(),
                 submitted=self.submitted,
                 transfer_ready=list(self.transfer_ready),
@@ -754,6 +776,9 @@ class Run:
                 kind = ("refit" if job[-1] else "refine" if i in retry_positions else
                         "insert" if tags["operation"] == "stateful_mutation" else "expression")
                 tags["operator"] = dict(kind=kind, structure=job[0], seed=job[2])
+                if (self.allocation.study == "double"
+                        and tags["operation"] in ("expression_mutation", "stateful_mutation")):
+                    change = self.allocation.second_edit(change, tags, job[1])
             if change is not None and i in retry_positions:
                 change = (*change, retry_positions[i])
             edits[i] = prompt, change, tags
@@ -867,20 +892,8 @@ class Run:
             self.transfer_metrics["solver_fits"] += 1
         if outcome in {"invalid_source", "invalid_operation", "resource_exhausted", "indeterminate"}:
             self.execution_failures[outcome] += 1
-        constrained = (outcome == "needs_solver" and job.get("fast_only", False)
-                       and self.workers.depth("fast", "solver") >= FIT_BACKLOG_LIMIT)
-        action = _native.fit_action(outcome, bool(constrained),
-                                    bool(constrained and self.workers.depth("solver") >= self.solver_workers),
-                                    1 < len(job["subset"]) == len(job["prompt"]["terms"]))
-        if action == "deferred":
-            self.solver_capacity_skips += 1
-            self.allocation.counts["solver_deferrals"] += 1
-            self.allocation.counts["fit_attempts"] += 1
-            if transfer:
-                self.transfer_metrics["solver_capacity_skips"] += 1
-            return
-        if action in ("solver", "recovered"):
-            self.solver_capacity_recoveries += action == "recovered"
+        action = _native.fit_action(outcome, 1 < len(job["subset"]) == len(job["prompt"]["terms"]))
+        if action == "solver":
             self.workers.submit("solver", job)
             self.allocation.counts["solver_handoffs"] += 1
         elif action == "retry":
@@ -935,6 +948,10 @@ class Run:
         first = not self.archive.entry_ids
         changed, _ = self.archive.refresh()
         if changed:
+            if self.archive.view.exposure is not None:
+                self.archive.view.exposure.offer(
+                    (e for e in changed if e in self.archive.examples), self.archive.view.active_time(),
+                    withdrawn=(e for e in changed if e not in self.archive.examples))
             if first and self.archive.entry_ids:
                 self.first_verified_version = self.writer.version
             if self.donors is not None:
@@ -943,20 +960,8 @@ class Run:
         if self.execution_full:
             return
         if self.ready_fits:
-            n = len(self.ready_fits)
-            while n:
-                try:
-                    self.archive.enqueue(self.ready_fits[:n])
-                except WorkPressure:
-                    self.archive.count(pressure_events=1)
-                    if n == 1 and not self.archive.ledger.stats()["runnable"] and not self.archive.feedback_ready():
-                        if self.draining:
-                            break
-                        raise
-                    n //= 2
-                else:
-                    del self.ready_fits[:n]
-                    break
+            accepted = self.archive.admit_ready(self.ready_fits, draining=self.draining)
+            del self.ready_fits[:accepted]
         if not getattr(self, "_finishing", False):
             if time.monotonic() >= self.next_review:
                 self.service.tick(draining=self.draining)
@@ -988,9 +993,7 @@ class Run:
             del draws[:len(batch)]
 
     def propose(self, prompt, structure, subset=None, retry_position=None, *, source=None, tags=None):
-        # Reserve against the combined backlog. Unreserved proposals can still
-        # use spare solver capacity when their fast fit returns.
-        self.submit(prompt, structure, subset, retry_position, fast_only=self.workers.depth("fast", "solver") >= FIT_BACKLOG_LIMIT,
+        self.submit(prompt, structure, subset, retry_position,
                     source=source, tags=tags)
 
     def decode_pages(self):
@@ -1057,6 +1060,11 @@ class Run:
         scaler = self.worker_scaler
         if scaler is None or scaler.settled:
             return
+        if self.worker_trial is not None:
+            disturbed = "storage" if self.execution_full else "publication" if self.archive.points.pending else None
+            scaler.advance(self.workers, self.timing.handoffs, disturbed=disturbed)
+            self.fast_workers, self.solver_workers, self.check_workers = scaler.split
+            return
         scaler.advance(self.workers, self.timing.handoffs)
         if scaler.split != (self.fast_workers, self.solver_workers, self.check_workers):
             self.fast_workers, self.solver_workers, self.check_workers = scaler.split
@@ -1080,12 +1088,26 @@ class Run:
         self.poll_results()
         if self.worker_scaler and not self.worker_scaler.settled:
             self.scale_workers()
-        self.train_pending()
         depth = self.workers.depth(*self.ordinary_stages)
         waiting = self.archive.ledger.ready_training()
         backlog = depth + waiting > FIT_BACKLOG_LIMIT
         defer = self.archive.defer_intake(waiting, self.check_workers, backlog=backlog,
                                           fitting=self.workers.depth("fast"))
+        # Throttle before the next page. An accepted fit already owns its
+        # solver handoff, even if other workers complete in a different order.
+        if self.workers.depth("solver") > FIT_BACKLOG_LIMIT:
+            defer = defer or "solver"
+        self.intake_wait = defer or None
+        if self.rotation:
+            turn, owners, progress = self.archive.db.execute("""SELECT turn,active,
+                coalesce((SELECT n FROM evaluation_counts WHERE key='positions'),0)
+                FROM work_clock CROSS JOIN work_flow""").fetchone()
+            if self.rotation.observe(turn, owners, progress, blocked=bool(
+                    (defer or self.ready_fits) and not self.draining and self.archive.entry_ids)):
+                self.learn_due = True
+                key = "rotation_opportunities"
+                self.training_metrics[key] = self.training_metrics.get(key, 0) + 1
+        self.train_pending()
         if defer or self.ready_fits:
             if self.timing.handoffs:
                 self.timing.handoffs.deferred(self.workers, self.ordinary_stages,
@@ -1128,10 +1150,14 @@ class Run:
         prompts, model = zip(*self.decoded_pages.popleft())
         rows = [i for i, prompt in enumerate(prompts) if prompt["entry"] in self.parents]
         start = self.allocation.counts["model_opportunities"]
+        selected, decisions = [], []
         for i in range(len(prompts)):
-            self.allocation.model(i in rows)
+            if self.allocation.study:
+                decisions.append(dict(availability=self.allocation.availability,
+                                      has_parent=i in rows, rate=self.allocation.rate))
+            selected.append(self.allocation.model(i in rows))
         draw_inputs = [(self.budget(), self.rng.getrandbits(64)) for _ in prompts]
-        draws = _native.draws(draw_inputs)
+        draws = independent_draws(draw_inputs, selected)
         if detail:
             detail.finish("draws")
         edits = self.edit_proposals(prompts, rows)
@@ -1141,18 +1167,21 @@ class Run:
             position = start + i + 1
             entry = prompt["entry"]
             model_tags = dict(origin("model"), earlier=self.decoded_history.pop(entry, None), opportunity=position)
+            if decisions:
+                model_tags["allocation"] = dict(decisions[i], independent=selected[i])
             self.propose(prompt, structure, source="model", tags=model_tags)
             budget, seed = draw_inputs[i]
-            fast_only = self.workers.depth("fast", "solver") >= FIT_BACKLOG_LIMIT
+            fast_only = False
             if detail:
                 detail.finish("submit")
-            self.novelty.record(prompt, budget, draw, (self.solver_fit_seconds, self.solver_work_limit, fast_only),
-                                allocation=self.allocation)
-            if detail:
-                detail.finish("novelty")
-            tags = dict(origin("independent", self.tags.milestones.get(entry)),
-                        opportunity=position, operator=dict(kind="draw", budget=budget, seed=seed))
-            self.propose(prompt, draw, source="independent", tags=tags)
+            if draw is not None:
+                self.novelty.record(prompt, budget, draw, (self.solver_fit_seconds, self.solver_work_limit, fast_only),
+                                    allocation=self.allocation)
+                if detail:
+                    detail.finish("novelty")
+                tags = dict(origin("independent", self.tags.milestones.get(entry)),
+                            opportunity=position, operator=dict(kind="draw", budget=budget, seed=seed))
+                self.propose(prompt, draw, source="independent", tags=tags)
             if i in edits:
                 target, change, tags = edits[i]
                 if change is None:
@@ -1241,7 +1270,7 @@ class Run:
         allocation = self.allocation.report()
         counts.update(current_progress(self.archive.db, self.archive.stats(), live=self.archive,
                                        events=self.current_discovery.membership))
-        from .discovery_windows import coordinator_state
+        from .discovery_windows import coordinator_state, next_actions
         stages = dict(counts["pending_by_stage"], admission=len(self.ready_fits))
         counts["coordinator_state"] = coordinator_state(counts["verification"], stages,
                                                         self.draining, self.execution_full)
@@ -1254,10 +1283,15 @@ class Run:
                       independent_draw_rate=allocation["rate"])
         if self.archive.detailed:
             counts["evaluation_profile"] = self.archive.profile
+            if self.archive.view.exposure is not None:
+                counts["learning_exposure"] = self.archive.view.exposure.report(self.archive.view.active_time())
         counts["attempt_samples"] = self.archive.attempt_samples.report()
         counts["maintenance"] = self.maintenance
         counts["reviews"] = [self.service.report(job) for job, in
                              self.archive.db.execute("SELECT id FROM review_jobs WHERE state!='complete'")]
+        if self.intake_wait and not self.draining:
+            counts["intake_wait"] = self.intake_wait
+        counts["next_actions"] = list(next_actions(counts))
         if self.clean_source:
             counts["clean_source"] = self.clean_source
         if self.rebuild_source:
@@ -1386,7 +1420,7 @@ def dispatch_command(args, started=None):
                     solver_fit_seconds=args.solver_fit_seconds,
                     attempt_sample_hours=args.attempt_sample_hours,
                     archive_transfer=args.archive_transfer,
-                    compare_rewrites=args.compare_rewrites,
+                    compare_rewrites=args.compare_rewrites, guard_rewrites=args.guard_rewrites,
                     writer_backend=args.writer_backend, writer_variant=args.writer_variant,
                     started=started, stopped=lambda: stop,
                 )) as run,

@@ -498,6 +498,8 @@ def test_delivery_upgrade_failure_cannot_replace_working_copy(catalog, tmp_path)
     # Reproduce an authenticated predecessor. A modern live writer refuses
     # a changed trigger set before publishing the image.
     with closing(sqlite3.connect(image)) as db, db:
+        from fixtures.recovery_ranges import before_recipient_turns
+        before_recipient_turns(db)
         db.executescript("""
           PRAGMA user_version=0;
           DELETE FROM continuation_checks WHERE kind>5;

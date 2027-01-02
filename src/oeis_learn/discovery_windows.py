@@ -4,16 +4,29 @@ CURRENT_BANDS = ("20-99", "100-999", "1000-9999", "10000-99999", "100000+")
 SERVICE_CLASSES = ("fresh", "group", "visible", "check", "rare", "maintenance", "compare")
 VERIFICATION_COUNTERS = ("new_verdicts", "new_eligible", *("service_" + key for key in SERVICE_CLASSES),
                          "pairs", "positions", "checked", "sparse", "reused", "retries", "guest_calls",
+                         "fuel", "comparison_fuel", "direct_calls", "pressure_events", "turn_yields",
                          "recipient_pages", "recipient_page_bytes", "recipient_opens", "first_historical", "first_current",
                          "restoration", "withdrawal", "improvement", "alternative", "repeat",
                          "losses", "reclassifications", "extension_calls", "extension_reused",
                          "extension_failures", "programs", "work_added", "work_removed",
-                         "work_parked", "work_reactivated", "work_discarded_parked")
+                         "work_parked", "work_reactivated", "work_discarded_parked",
+                         "screen_owners", "screen_attachments", "origin_jobs", "claims", "check_claims",
+                         "oldest_claims", "charged_ns", "offered_entries", "sampled_entries", "used_entries")
 
 SETTINGS = ("run_id", "catalog_revision", "source_revision", "fast_workers", "solver_workers",
             "check_workers", "proposal_batch_size", "training_batch_size", "solver_fit_seconds",
             "discovery_policy", "independent_draw_rate", "settings_history", "qualification_policy",
             "catalog_snapshot", "policy_epoch")
+
+
+def _compatible_workers(start, end):
+    # Continuing policy moves change effective counts inside a settings
+    # period. Keep fixed splits and startup policy boundaries explicit.
+    a, b = (row.get("worker_scaling") or {} for row in (start, end))
+    if any(a.get(k) != b.get(k) for k in ("policy", "budget", "ceiling")):
+        return False
+    return a.get("policy") == "continuing/v1" or all(
+        start.get(k) == end.get(k) for k in ("solver_workers", "check_workers"))
 
 
 def verification_window(start, end):
@@ -41,6 +54,17 @@ def verification_window(start, end):
         result[key] = after[key] - before[key]
         if result[key] < 0:
             raise ValueError(f"counter reset for {key}")
+    if before.get("claim_session") is not None and before["claim_session"] == after.get("claim_session"):
+        for key in ("empty_claims", "empty_claim_ns"):
+            if key in before and key in after and after[key] >= before[key]:
+                result[key] = after[key] - before[key]
+    left, right = (row.get("training_metrics") or {} for row in (start, end))
+    if left.get("from_generation") == right.get("from_generation"):
+        for key in ("optimizer_steps", "rotation_opportunities", "backlog_optimizer_steps"):
+            if left.get(key) is not None and right.get(key) is not None:
+                result[key] = right[key] - left[key]
+                if result[key] < 0:
+                    raise ValueError(f"counter reset for {key}")
     # Outstanding work is a gauge. Completion and cancellation decrease it.
     for key in set(before) | set(after):
         if key.startswith("pending_") or key in ("pending", "ready", "blocked", "parked", "leased", "runnable"):
@@ -53,7 +77,8 @@ def verification_window(start, end):
 
 def window(start, end):
     """Summarize two cumulative endpoints without crediting inherited work."""
-    if not start.get("run_id") or any(start.get(k) != end.get(k) for k in SETTINGS):
+    if (not start.get("run_id") or not _compatible_workers(start, end)
+            or any(start.get(k) != end.get(k) for k in SETTINGS if k not in ("solver_workers", "check_workers"))):
         raise ValueError("different run or settings period")
 
     def delta(a, b):
@@ -179,7 +204,8 @@ def benchmark(state, start, end):
 
 def allocation_window(start, end):
     """Pair actual active time, including routine stalls, with terminal fit attempts."""
-    if any(start.get(k) != end.get(k) for k in SETTINGS):
+    if (not _compatible_workers(start, end)
+            or any(start.get(k) != end.get(k) for k in SETTINGS if k not in ("solver_workers", "check_workers"))):
         raise ValueError("different proposal period")
 
     def change(a, b):
@@ -222,3 +248,26 @@ def coordinator_state(work, stages, draining, storage_blocked):
     if work["parked"]:
         return "suspended"
     return "drained" if draining else "idle"
+
+
+def next_actions(report):
+    """Advice at one observation. No cumulative counter implies a live fault."""
+    work = report.get("verification", {})
+    state = report.get("coordinator_state")
+    if state == "storage full" or work.get("pending_storage_pressure") or work.get("pending_execution_full"):
+        yield "Storage pressure. Free disk space, then resume with --retry-verification."
+    if work.get("pending_unavailable") or work.get("pending_stale"):
+        yield "Source blocked. Restore the pinned source, then use --retry-verification."
+    if work.get("pending_fuel_exhausted"):
+        yield "Fuel exhausted. Review the grant before a retry with --extra-fuel-tiers N."
+    if any(work.get("pending_" + key) for key in ("memory_exhausted", "worker_failure", "interrupted")):
+        yield "Worker interrupted. Check failures and memory before --retry-verification."
+    if report.get("intake_wait") or report.get("waiting_fits") or state == "waiting for capacity":
+        reason = report.get("intake_wait") or "capacity"
+        yield f"Intake waiting for {reason}. Let pending work retire or use --drain."
+    if work.get("pending_screen_waiters"):
+        yield "Visible delivery waiting. Let the owning screen finish before retrying."
+    elif work.get("pending_visible"):
+        yield "Visible delivery pending. Let ordered feedback finish before stopping."
+    if any(job.get("state") == "paused" for job in report.get("reviews", ())):
+        yield "Review paused. Resume the review to release held work."

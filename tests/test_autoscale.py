@@ -382,3 +382,118 @@ def test_service_ends_at_worker_loss_even_if_owner_pauses():
     slot.account(totals, 10_000)
     assert totals["service_ns"] == 25
     assert totals["assigned_ns"] == 9950
+
+
+def demand(lane, wait=25.):
+    rows = frame(**{lane: .95}, wait=wait)
+    for name, row in rows.items():
+        row.update(completed=10 if name == lane else 0, queue_end=3 if name == lane else 0)
+        if name != lane:
+            row.update(p95_queue_ms=None, median_service_ms=None)
+    return rows
+
+
+def continuing(split=(2, 2, 2), ceiling=16):
+    from oeis_learn.autoscale import ContinuingScaler
+
+    scaler = ContinuingScaler(sum(split) - 2, ceiling)
+    scaler.restore(dict(scaler.policy(), split=list(split), startup_done=True))
+    return scaler
+
+
+def test_trial_starts_with_startup_grows_first_and_rechecks_moves():
+    from oeis_learn.autoscale import ContinuingScaler
+
+    scaler = ContinuingScaler(4, 16)
+    events = []
+    for _ in range(4):
+        scaler.observe(frame(), FREE, pytest.fail, pytest.fail)
+    assert scaler.startup.settled and scaler.split == (2, 2, 1)
+    for _ in range(2):
+        scaler.observe(demand("check"), FREE, events.append, pytest.fail)
+    assert events == ["check"] and scaler.split == (2, 2, 2)
+    # Leave new capacity a full window. Continuous pressure without any
+    # improvement must not keep taking seats from the other stage.
+    for _ in range(5):
+        scaler.observe(demand("check"), FREE, pytest.fail, pytest.fail)
+    assert scaler.split == (2, 2, 2)
+    move = lambda a, b: events.append((a, b)) or True
+    for _ in range(3):
+        scaler.observe(demand("check", wait=10.), FREE, pytest.fail, move)
+    assert events[-1] == ("solver", "check") and scaler.split == (2, 1, 3)
+    for _ in range(3):
+        scaler.observe(demand("solver"), FREE, pytest.fail, move)
+    assert events[-1] == ("check", "solver") and scaler.split == (2, 2, 2)
+
+
+@pytest.mark.parametrize("cause", ["pause", "gc", "storage", "publication", "missing", "loss",
+                                   "no_sample", "late", "memory", "busy_donor", "short"])
+def test_continuing_sizing_resets_streak_on_disturbance(cause):
+    scaler = continuing()
+    scaler.observe(demand("check"), FREE, pytest.fail, pytest.fail)
+    rows, resources = demand("check"), dict(FREE)
+    if cause == "loss":
+        rows["solver"]["failures"] = {"worker_loss": 1}
+    if cause == "missing":
+        del rows["solver"]
+    if cause == "no_sample":
+        rows["check"]["median_service_ms"] = None
+    if cause == "late":
+        rows["check"]["p95_collection_ms"] = 900.
+    if cause == "memory":
+        resources["minimum_available_bytes"] = None
+    if cause == "busy_donor":
+        rows["solver"].update(assigned_worker_s=9., queue_end=12)
+    if cause == "short":
+        rows["check"]["seconds"] = .5
+    disturbed = cause if cause in {"gc", "pause", "storage", "publication"} else None
+    scaler.observe(rows, resources, pytest.fail, pytest.fail, disturbed=disturbed)
+    scaler.observe(demand("check"), FREE, pytest.fail, pytest.fail)
+    assert scaler.split == (2, 2, 2)
+    scaler.observe(demand("check"), FREE, pytest.fail, lambda a, b: False)
+    assert scaler.split == (2, 2, 2) and scaler.report()["windows"][-1]["reason"] == "no_idle_owner"
+
+
+def test_continuing_sizing_preserves_budget_caps_and_manual_settings():
+    from oeis_learn.autoscale import ContinuingScaler
+    from oeis_learn.run import Run
+
+    for split in ((2, 1, 2), (2, 5, 16)):
+        scaler = continuing(split)
+        for _ in range(6):
+            scaler.observe(demand("check"), FREE, pytest.fail, pytest.fail)
+        assert scaler.split == split
+    with pytest.raises(ValueError):
+        ContinuingScaler(5, 28)
+    with pytest.raises(ValueError):
+        Run(None, None, "cpu", worker_trial=16, solver_workers=1)
+    with pytest.raises(ValueError):
+        Run(None, None, "cpu", worker_trial=16, auto_workers=True, solver_workers=1)
+    with pytest.raises(ValueError):
+        continuing((2, 20, 8))
+
+
+def test_trial_moves_restore_the_effective_split_without_a_false_settings_period(tmp_path, catalog, monkeypatch):
+    from oeis_learn.run import Run
+    from oeis_learn.timing import WorkerResources
+
+    monkeypatch.setattr(WorkerResources, "cpu_capacity", staticmethod(lambda: 4))
+    root = catalog({"A000001": [(i, i) for i in range(40)]})
+    dest = tmp_path / "state"
+    with Run(root, dest, "cpu", auto_workers=True, worker_trial=16) as run:
+        scaler = run.worker_scaler
+        for _ in range(4):
+            scaler.observe(frame(), FREE, pytest.fail, pytest.fail)
+        for wait in (25., 25., 25., 10., 10.):
+            scaler.observe(demand("check", wait), FREE, run.workers.add_worker, run.workers.transfer_idle)
+        run.scale_workers()
+        assert run.check_workers == 3 and run.solver_workers == 1
+        periods = list(run.settings_history)
+        run.save()
+    with Run(root, dest, "cpu", auto_workers=True, worker_trial=16) as run:
+        assert run.worker_scaler.split == (2, 1, 3)
+        assert run.settings_history == periods
+        assert sum(slot.lane == "check" for slot in run.workers.slots) == 3
+    with Run(root, dest, "cpu", solver_workers=2, check_workers=1) as run:
+        assert run.worker_scaler is None and run.check_workers == 1
+        assert run.settings_history[-1]["settings"] != periods[-1]["settings"]

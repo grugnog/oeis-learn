@@ -112,9 +112,12 @@ def test_learning_and_publication_while_a_recipient_check_is_in_flight(catalog, 
         run.submit(next_page(run)[0], "(program (return $index))")
         drain_run(run)
         version = run.writer.version
+        # A repeat of the first binding can attach to its settled screen.
+        # Keep an independent check in flight while learning and saving.
+        other = "(program (return (to_bigint (to_control $index))))"
         run.archive.enqueue([dict(run="pending", cursor=1, entry=entry, solver="fast",
                                   model_version=version, policy="fixed", origin=origin("model"),
-                                  rng_ref="seed", structure="(program (return $index))", assignment=[])])
+                                  rng_ref="seed", structure=other, assignment=[])])
         lease = run.archive.claim("stalled")
         assert lease
         run.update_learner(1)
@@ -597,3 +600,55 @@ def test_ordered_optimizer_permit(catalog, tmp_path, monkeypatch, change):
             assert learner.writer.version == 0 and not learner.optimizer.state and not calls
             assert all(torch.equal(p, q) and q.grad is None for p, q in zip(before, learner.parameters))
             assert db.execute("SELECT step,sampled,used FROM learning_state").fetchone() == (0, 2, 0)
+
+def test_blocked_rotation_needs_work_and_never_replays_on_restart():
+    from oeis_learn.training_snapshot import LearningRotation
+    arm = LearningRotation()
+    assert not arm.observe(7, 4, 20)
+    assert not arm.observe(11, 4, 20)
+    assert arm.observe(12, 4, 24)
+    restored = LearningRotation(*arm.snapshot())
+    assert not restored.observe(12, 4, 24)
+    assert not restored.observe(14, 4, 26)
+    assert restored.observe(16, 4, 26)
+    assert not restored.observe(17, 4, 27, blocked=False)
+    assert not restored.observe(100, 1, 35)
+    assert restored.observe(101, 1, 36)
+
+
+def test_learning_cohorts_separate_sample_from_success_and_leave_prior_age_unknown():
+    from oeis_learn.training_snapshot import Exposure
+    rows = Exposure(["A000001", "A000002"])
+    rows.offer(["A000003"], 100)
+    rows.sample(["A000003", "A000003", "A000001"], 105)
+    assert rows.report(110)["new"]["used"] == 0
+    rows.applied(["A000001"], 115)
+    rows.applied(["A000003"], 120)
+    rows.applied(["A000003"], 125)
+    observed = rows.report(128)
+    assert observed["new"]["recurrent"] == 1
+    assert observed["new"]["oldest_use_s"] == 3
+    assert observed["opening"]["unknown"] == 1
+    assert observed["opening"]["oldest_use_s"] == 13
+
+
+def test_exposure_separates_withdrawal_replacement_and_first_use():
+    from oeis_learn.training_snapshot import Exposure
+
+    rows = Exposure(["a", "b"], now=10)
+    rows.offer(["b", "c"], 12, withdrawn=["a"])
+    rows.sample(["a", "c"], 14)  # the model did not commit this step
+    rows.sample(["c"], 15)
+    rows.applied(["c"], 16)
+    rows.offer(["a"], 18)
+    rows.sample(["b", "a"], 19)
+    rows.applied(["b", "a"], 20)
+    data = rows.report(22)
+    assert data["opening"]["continuous"] == 1
+    assert data["opening"]["restored"] == data["opening"]["replaced"] == 1
+    assert data["opening"]["eligible_seconds"] == 18
+    assert data["opening"]["first_use_s"] is None
+    assert data["new"]["first_use_s"]["p50"] == 4
+    assert data["new"]["first_use_steps"]["p99"] == 1
+    assert data["new"]["eligible_seconds"] == 10
+    assert data["new"]["unknown"] == 0

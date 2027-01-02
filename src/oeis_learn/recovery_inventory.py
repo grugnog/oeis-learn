@@ -201,6 +201,10 @@ def walk(points, purpose, *, deep=False, epoch=None, before_image=None, restored
     inbox = root / "requests.sqlite"
     if purpose == Purpose.PORTABLE and (inbox.exists() or inbox.is_symlink()):
         paths.add(inbox)
+    if purpose == Purpose.PORTABLE and (root / "qualification.json").exists():
+        from . import consolidate
+        consolidate._receipt(root)
+        paths.update((root / consolidate.RECEIPT, root / consolidate.MAP))
     marker = root / "migration.json"
     if (not os.path.lexists(marker) and "evidence" not in head
             and not any(os.path.lexists(root / name) for name in ("history", "installation.json"))):

@@ -291,3 +291,51 @@ def test_native_wakes_are_accounted_in_producing_batch(monkeypatch):
             if i == 0:
                 pool.cancel(0)
         assert counts["fast.request_send_ns"] >= 70_000_000
+
+
+def test_integrate_seat_seconds_across_move_and_late_collection(monkeypatch):
+    from types import SimpleNamespace
+    from oeis_learn import handoffs
+
+    now = 0
+    monkeypatch.setattr(handoffs, "monotonic_ns", lambda: now)
+    metrics = handoffs.Handoffs(window_s=5)
+    metrics.resources.sample = lambda slots: None
+    slots = [SimpleNamespace(lane=lane, active=()) for lane in ("solver", "solver", "check")]
+    pool = SimpleNamespace(slots=slots, queue_depths=dict, next_stage=lambda lane: None)
+    metrics.transition(pool)
+    now = 2_000_000_000
+    slots[0].lane = "check"
+    metrics.transition(pool)
+    now = 5_000_000_000
+    metrics.counts["solver.native_ns"] = 3_000_000_000
+    metrics.transition(pool)
+    _, solver, check = metrics.windows
+    assert solver["capacity_worker_s"] == 7 and check["capacity_worker_s"] == 8
+    assert solver["busy"] == pytest.approx(3/7)
+    metrics.adjust_boundary("solver", 4_000_000_000, -1)
+    assert solver["busy"] == pytest.approx(2/7)
+
+
+def test_policy_boundaries_allow_only_internal_moves_and_restore_acknowledged_counts():
+    from oeis_learn.autoscale import ContinuingScaler
+    from oeis_learn.discovery_windows import window
+
+    policy = ContinuingScaler(5)
+    start = dict(run_id="a", proposal_sources={"model": {"submitted": 0}}, elapsed_seconds=0.,
+                 save_generation=1, training_metrics={"optimizer_steps": 0},
+                 discovery_clock=dict(scope="session", from_generation=1, active_seconds=0., save_stalls=0.),
+                 discovery_events=dict(first_ids=0, first_by_route={}, first_by_source={}, first_by_band={}),
+                 fast_workers=2, solver_workers=3, check_workers=2,
+                 worker_scaling=dict(policy.policy(), split=[2, 3, 2], startup_done=True))
+    after = dict(start, solver_workers=2, check_workers=3, elapsed_seconds=15., save_generation=2,
+                 worker_scaling=dict(start["worker_scaling"], split=[2, 2, 3]))
+    policy.restore(after["worker_scaling"])
+    assert policy.split == (2, 2, 3)
+    assert window(start, after)["elapsed_seconds"] == 15.
+    for field, value in (("ceiling", 20), ("budget", 8), ("policy", "fixed")):
+        changed = dict(after["worker_scaling"], **{field: value})
+        with pytest.raises(ValueError, match="settings period"):
+            window(start, dict(after, worker_scaling=changed))
+    with pytest.raises(ValueError, match="settings period"):
+        window(dict(start, worker_scaling=None), dict(after, worker_scaling=None))

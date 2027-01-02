@@ -466,3 +466,30 @@ def test_native_scheduler_limits_dispatch_before_removing_queued_members():
     with pytest.raises(ValueError):
         queue.complete(slot, 44)
     assert queue.snapshot("evaluation") == list(range(3, 10))
+
+
+def test_live_idle_moves_reuse_the_endpoint_and_recover_under_the_new_lane():
+    from contextlib import closing
+    from worker_fixture import handle, run_jobs
+    from oeis_learn.workers import Workers
+
+    with closing(Workers(None, handler=handle, fast_workers=2, solver_workers=2, check_workers=1)) as pool:
+        original = [slot.process.pid for slot in pool.slots]
+        pool.submit("solver", {"cursor": 8, "block": False})
+        assert not pool.transfer_idle("solver", "check")  # protected queued solver
+        assert [row[2] for row in run_jobs(pool)] == [8]
+        assert pool.transfer_idle("solver", "check")
+        assert not pool.transfer_idle("solver", "check")
+        assert original == [slot.process.pid for slot in pool.slots]
+        transferred = next(i for i in (2, 3) if pool.slots[i].lane == "check")
+        for i in range(9, 15):
+            pool.submit("evaluation", {"cursor": i, "block": False})
+        pool.dispatch()
+        assert not pool.transfer_idle("check", "solver")  # both have uncollected work
+        assert sorted(row[2] for row in run_jobs(pool)) == list(range(9, 15))
+        assert not pool.cancel(transferred)
+        assert pool.slots[transferred].lane == "check"
+        assert pool.slots[transferred].process.pid != original[transferred]
+        assert pool.transfer_idle("check", "solver")
+        assert [slot.lane for slot in pool.slots].count("solver") == 2
+        assert not pool.pending()

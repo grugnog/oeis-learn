@@ -5,7 +5,7 @@ import pytest
 from fixtures.drivers import drain_run, next_page
 from fixtures.learner import sample_tokens
 from fixtures.parents import parent_choices, position_parents
-from fixtures.queues import take_handles, waiting
+from fixtures.queues import waiting
 from fixtures.visible import visible_batch
 from oeis_learn import _native
 from oeis_learn.attribution import origin
@@ -128,7 +128,8 @@ def test_deferral_depths_sample_queued_and_assigned_jobs_before_poll(catalog, tm
 
     root, dest = catalog({"A000001": [(0, 0), (1, 1)]}), tmp_path / "depths"
     now = 0.0
-    queued = dict(fast=31, evaluation=59, solver=120)
+    # Hold solver pressure at its own boundary while crossing the ordinary one.
+    queued = dict(fast=31, evaluation=59, solver=88)
     assigned = dict(fast=1, evaluation=5, solver=8)
     slots = [SimpleNamespace(stage=s, active=range(n), lane="check" if s == "evaluation" else s) for s, n in assigned.items()]
 
@@ -276,7 +277,7 @@ def test_default_decode_preserves_pages_under_pressure_and_across_resume(catalog
         assert run.progress()["training_metrics"]["proposal_cpu_seconds"] > 0
         assert run.writer.version == version + 1 and run.cursor == "A000064"
         jobs = run.workers.pending()
-        assert len(jobs) == 106 and sum(j.get("fast_only", False) for _, j in jobs) == 10
+        assert len(jobs) == 106 and not any(j.get("fast_only") for _, j in jobs)
     assert saved_status(dest)["proposal_batch_size"] == 64
 
     with Run(root, dest, "cpu", proposal_batch_size=3) as run:
@@ -421,10 +422,10 @@ def test_batch_fits_outlier_before_any_assigned_parent(catalog, tmp_path, monkey
         assert not run.archive.examples
 
 
-def test_solver_pressure_leaves_fast_work_and_preserves_cursors(catalog, tmp_path, monkeypatch):
-    root = catalog({"A000001": [(i, i) for i in range(24)]})
+def test_solver_pressure_waits_before_new_draws_and_preserves_cursors(catalog, tmp_path, monkeypatch):
+    # The square of a fixed parameter must match the full source after drain.
+    root = catalog({"A000001": [(i, 1) for i in range(24)]})
     state = tmp_path / "state"
-    identity = "(program (return $index))"
     slow = "(program (return (mul (param.get p0) (param.get p0))))"
     with Run(root, state, "cpu", seed=3) as run:
         prompt = next_page(run)[0]
@@ -439,20 +440,11 @@ def test_solver_pressure_leaves_fast_work_and_preserves_cursors(catalog, tmp_pat
         assert len(solvers) == 2
         for index in solvers:
             os.kill(run.workers.slots[index].process.pid, signal.SIGSTOP)
-        monkeypatch.setattr(run.writer, "sample", lambda *args: [slow])
-        affine = "(program (return (add $index (param.get p0))))"
-        fast_sources = iter([identity, affine, identity])
-        monkeypatch.setattr(_native, "draws", lambda *args: [next(fast_sources)])
+        monkeypatch.setattr(run.writer, "sample", lambda *args: pytest.fail("released while full"))
         for _ in range(3):
             run.batch()
-            while run.workers.depth("fast", "evaluation") or run.archive.feedback_ready() or run.ready_fits:
-                run.accept_results(run.workers.poll(0.1))
-        assert run.ordinal >= 100 and run.archive.entry_ids == ["A000001"]
-        assert set(run.archive.examples["A000001"]) == {identity}
-        assert run.archive.db.execute(
-            "SELECT 1 FROM fitted_proposals WHERE json_extract(data,'$.rewrite.original.structure')=?",
-            (affine,)).fetchone()
-        assert run.solver_capacity_skips >= 3
+        assert run.ordinal == 97 and run.proposal_deferrals == 3
+        assert run.solver_capacity_skips == 0
         assert run.solver_capacity_recoveries == 0
         assert run.workers.depth("solver") == 97
         assert run.workers.cancel(solvers[0]) == []
@@ -468,12 +460,12 @@ def test_solver_pressure_leaves_fast_work_and_preserves_cursors(catalog, tmp_pat
                 assert run.worker_failures == 0 and run.archive.entry_ids == ["A000001"]
 
 
-def test_fast_backlog_uses_spare_solver_capacity_and_resumes_once(catalog, tmp_path):
+def test_fast_backlog_preserves_every_accepted_solver_debt_and_resumes_once(catalog, tmp_path):
     import os
     import signal
 
     from oeis_learn.state import replay, saved_status
-    from oeis_learn.workers import native_stage
+    from qualification_replay import complete_fits
 
     root = catalog({"A000001": [(i, -1) for i in range(4)], "A000002": [(i, 81) for i in range(100)]})
     state = tmp_path / "run"
@@ -484,9 +476,7 @@ def test_fast_backlog_uses_spare_solver_capacity_and_resumes_once(catalog, tmp_p
         workers = run.workers
 
         def finish_fast(count):
-            jobs = [workers.jobs.pop(k) for k in take_handles(workers, "fast", count)]
-            fits = native_stage(run.reader, "fast", jobs)
-            run.accept_results([("fast", job, fit, None) for job, fit in zip(jobs, fits, strict=True)])
+            complete_fits(run, "fast", count)
 
         run.propose(background, square, subset=[0])
         finish_fast(1)
@@ -500,7 +490,7 @@ def test_fast_backlog_uses_spare_solver_capacity_and_resumes_once(catalog, tmp_p
             run.propose(background, identity)
         for _ in range(2):
             run.propose(target, square, source="archive_transfer", tags=origin("transfer_refit"))
-        recovered, skipped = run.ordinal - 1, run.ordinal
+        recovered, queued = run.ordinal - 1, run.ordinal
         run.submit(background, square, subset=[0])  # Already reserved.
         reserved = run.ordinal
         for _ in range(2):
@@ -511,26 +501,23 @@ def test_fast_backlog_uses_spare_solver_capacity_and_resumes_once(catalog, tmp_p
         for _ in range(92):
             run.propose(background, identity)
 
-        # When these three replies arrive, 95 fast jobs and one assigned solver
-        # job remain. Only one unreserved fit can fill the second solver slot.
+        # All three accepted proposals retain their solver request even
+        # when just one solver seat is free at the completion boundary.
         finish_fast(3)
-        assert [j["cursor"] for j in waiting(workers, "solver")] == [recovered, reserved]
-        assert workers.depth("solver") == 3
-        assert run.transfer_metrics["solver_capacity_skips"] == run.solver_capacity_skips == 1
-        assert run.progress()["solver_capacity_recoveries"] == 1
-        # The next batch brings the combined depth down to 95. Its unreserved
-        # solver fit qualifies under the ordinary rule even with both slots full.
+        assert [j["cursor"] for j in waiting(workers, "solver")] == [recovered, queued, reserved]
+        assert workers.depth("solver") == 4
+        assert run.transfer_metrics["solver_capacity_skips"] == run.solver_capacity_skips == 0
         finish_fast(3)
         assert waiting(workers, "solver")[-1]["cursor"] == reopened
-        assert run.solver_capacity_recoveries == 1
+        assert run.solver_capacity_recoveries == 0
 
-    assert saved_status(state)["solver_capacity_recoveries"] == 1
+    assert saved_status(state)["solver_capacity_recoveries"] == 0
     with Run(root, state, "cpu", solver_workers=1) as run:
         pending = [j["cursor"] for s, j in run.workers.pending() if s == "solver"]
-        assert pending == [1, recovered, reserved, reopened] and skipped not in pending
+        assert pending == [1, recovered, queued, reserved, reopened]
         drain_run(run, learn=False)
-        assert run.transfer_metrics["solver_fits"] == 1 and run.archive.full == 1
-        assert run.solver_capacity_recoveries == run.solver_capacity_skips == 1
+        assert run.transfer_metrics["solver_fits"] == 2 and run.archive.full == 1
+        assert run.solver_capacity_recoveries == run.solver_capacity_skips == 0
     assert replay(root, state, target["entry"])[0]["outcome"] == "pass"
 
 
@@ -673,7 +660,7 @@ def test_invalid_visible_index_can_still_supply_a_slotted_edit_parent(catalog, t
 
 
 @pytest.mark.parametrize("last_matches", [True, False])
-def test_index_work_limit_retries_one_subset_and_repairs_the_parent_score(catalog, tmp_path, last_matches):
+def test_index_work_limit_retries_one_subset_without_leaking_the_repair_score(catalog, tmp_path, last_matches):
     source = "(program (local $c control) (local $x bigint) (loop $c (to_control $index) (set $x (add (get $x) (param.get p0)))) (return (get $x)))"
     indices = [0, 1, 2, 1_000_001, 1_000_002, 1_000_003, 1_000_004, 1_000_005]
     root = catalog({"A000001": [(i, 2*i + (not last_matches and i == indices[3])) for i in indices]})
@@ -688,9 +675,10 @@ def test_index_work_limit_retries_one_subset_and_repairs_the_parent_score(catalo
         assert run.archive.retry(extra_tiers=3) == 1
         drain_run(run)
         assert not run.archive.ledger.pending()
-        parent = parent_choices(run.parents["A000001"])[0]
-        assert parent["assignment"] == ["2"]
-        assert parent["score"]["match_mask"] == [True, True, True, last_matches]
+        # Extra verification fuel cannot repair an edit score. Neither
+        # the positive nor negative verifier outcome supplies a parent.
+        assert "A000001" not in run.parents
+        assert run.archive.stats()["pending_layouts"] == 0
         assert run.execution_failures["resource_exhausted"] == run.allocation.counts["subset_retries"] == 1
         assert not run.archive.examples and run.writer.version == 0
         assert run.progress()["proposal_sources"]["model"] == {"submitted": 1, "first_full_solves": 0}
@@ -771,3 +759,82 @@ def test_saved_allocation_and_transfer_cannot_change_implicitly(catalog, tmp_pat
         assert run.archive_transfer and run.progress()["allocation"] == report["allocation"]
     with pytest.raises(ValueError, match="migrate"):
         Run(root, path, "cpu", archive_transfer=False)
+
+
+def test_held_out_failure_and_service_pressure_leave_all_exploration_inputs_unchanged(catalog, tmp_path, monkeypatch):
+    from contextlib import closing
+    from uuid import UUID
+    from oeis_learn.allocation import Allocation
+
+    monkeypatch.setattr("oeis_learn.run.uuid4", lambda: UUID(int=511))
+    model = "(program (return (add $index (int 1))))"
+
+    def capture(failure, backlog):
+        root = catalog({"A000001": [(i, i + 1 + int(i == failure)) for i in range(220)],
+                        "A000002": [(i, i) for i in range(220)]}, name=f"source-{failure}")
+        with closing(Run(root, tmp_path / str(failure), "cpu", archive_transfer=True,
+                         seed=511, fast_workers=1, solver_workers=1, check_workers=1 + bool(backlog))) as run:
+            prompt, donor = next_page(run)
+            if backlog:
+                admit = run.archive._admit
+                monkeypatch.setattr(run.archive, "_admit",
+                                    lambda *args: admit(*args, probes=[(prompt["entry"], 215)]))
+            run.submit(prompt, model, source="model")
+            run.submit(donor, "(program (return $index))", source="model")
+            drain_run(run, learn=False)
+            assert run.archive.entry_ids == [donor["entry"]]
+            # Depth is a real verification priority input. Change it and
+            # the sparse evidence without adding another donor.
+            verdict, = run.archive.db.execute("SELECT id FROM recipient_verdicts WHERE entry=?",
+                                              (prompt["entry"],)).fetchone()
+            check = run.archive.publisher.verdict(verdict)["check"]
+            assert check["matched"] == failure
+            assert bool(check.get("sparse")) == bool(backlog)
+            records = []
+            monkeypatch.setattr(run.workers, "depth", lambda *args: backlog)
+            monkeypatch.setattr(run, "clock", lambda: 1.0 + backlog)
+            for arm in (None, "maturity", "stateful", "double"):
+                run.allocation = Allocation(511, study=arm)
+                for _ in range(512):
+                    run.allocation.model(True)
+                jobs = []
+                monkeypatch.setattr(run.workers, "submit", lambda stage, job: jobs.append((stage, job)))
+                for _ in range(12):
+                    run.decoded_pages.append([(prompt, model)] * 8)
+                    run.release_page()
+                assert any(job["proposal_source"] == "archive_transfer" for _, job in jobs)
+                assert any(job["proposal_source"] == "independent" for _, job in jobs)
+                # Fixed external solver responses make retry decisions comparable.
+                first = jobs[0][1]
+                run._fit_result("fast", first, {"outcome": "needs_solver"})
+                run._fit_result("solver", first, {"outcome": "inconsistent"})
+                assert [stage for stage, job in jobs[-2:]] == ["solver", "solver"]
+                records.append((jobs, run.rng.getstate(), run.learning_rng.getstate(), run.allocation.snapshot(),
+                                run.writer.version, run.execution_failures.copy(), run.transfer_metrics.copy(),
+                                [parent_choices(run.parents[p["entry"]]) for p in (prompt, donor)]))
+            return records
+
+    assert capture(111, 0) == capture(199, 10000)
+
+
+def test_replay_deferred_solver_timeout_on_both_sides_of_checkpoint(catalog, tmp_path):
+    from qualification_replay import complete_fits
+
+    root = catalog({"A000001": [(i, 1) for i in range(25)]})
+    timeout = dict(stage="solver", cause="solver_wall_timeout", elapsed_seconds=5.0)
+    square = "(program (return (mul (param.get p0) (param.get p0))))"
+    decisions = []
+    for resume in (False, True):
+        state = tmp_path / str(resume)
+        with Run(root, state, "cpu", seed=11, solver_workers=1) as run:
+            run.submit(next_page(run)[0], square, subset=[1])
+            waiting = complete_fits(run, "fast", 1, decisions=[(1, {"outcome": "needs_solver"}, None)])
+            if not resume:
+                decisions.append(complete_fits(run, "solver", 1, decisions=[(1, None, timeout)]))
+        with Run(root, state, "cpu", solver_workers=1) as run:
+            if resume:
+                decisions.append(complete_fits(run, "solver", 1, decisions=[(1, None, timeout)]))
+            assert run.worker_failure_causes["solver_wall_timeout"] == 1
+            assert not run.workers.pending() and not run.archive.ledger.pending()
+            assert not run.archive.entry_ids and run.ordinal == 1
+        assert decisions[-1] == waiting == [(1, (1,), 0)]

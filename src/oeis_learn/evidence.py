@@ -148,7 +148,7 @@ def _sparse(result, count):
         raise ValueError("inconsistent sparse coverage")
     seen = {}
     for sample in probes:
-        if not isinstance(sample, dict) or sample.keys() != {
+        if not isinstance(sample, dict) or sample.keys() - {"issue"} != {
             "ordinal", "index", "expected", "actual", "error", "matched",
         }:
             raise ValueError("incomplete sparse observation")
@@ -177,7 +177,7 @@ def _prefix_tiers(start):
     return sum(start >= threshold for threshold in (20, 1000, 10000))
 
 
-def _coverage(result, entry, revision, visible, fuel, *, escalating=True):
+def _coverage(result, entry, revision, visible, fuel, *, escalating=True, mode=None):
     """Cross-check the native source proof and ordinal ranges before use."""
     receipt = result.get("coverage")
     if not isinstance(receipt, dict):
@@ -226,6 +226,10 @@ def _coverage(result, entry, revision, visible, fuel, *, escalating=True):
                     or not 0 < limit < 2**64 or item != [limit, status]):
                 raise ValueError("inconsistent execution retry range")
         previous = end
+    if ("grants" in result or "inherited" in result or mode == _native.PREFIX_FUEL_V2
+            or any("issue" in sample for sample in result.get("sparse", ()))):
+        from .evidence_records import verify_grants
+        verify_grants(result, fuel, mode)
 
 
 def verdict_receipt(evaluation, rules, entry, prompt, result, *, policy, revision, fuel):
@@ -247,7 +251,8 @@ def verdict_receipt(evaluation, rules, entry, prompt, result, *, policy, revisio
     _, mode, selected, split = json.loads(policy)
     if split != matching.SPLIT or rules != [rewrite.rule_version(selected), selected]:
         raise ValueError("incompatible ordered coverage policy")
-    _coverage(result, entry, revision, len(prompt), fuel, escalating=mode == _native.PREFIX_FUEL)
+    _coverage(result, entry, revision, len(prompt), fuel,
+              escalating=mode in (_native.PREFIX_FUEL, _native.PREFIX_FUEL_V2), mode=mode)
     visible = bytes(_native.prompt_identity(entry, matching.SPLIT, prompt))
     if result.get("coverage_seal") != _coverage_seal(evaluation, policy, visible, result, fuel):
         raise ValueError("incompatible ordered coverage seal")
@@ -338,6 +343,8 @@ def reassess(reader, entry, prompt, binding, previous, *, previous_prompt, previ
         # An operator grant authorizes the old receipt, never new work.
         # Resume a base lease only through attempts it could authorize
         # itself. A complete re-attestation keeps all its retry history.
+        # Native import already clipped any direct grants that changed
+        # price. Check manual steps in the historical staircase separately.
         if checkpoint and previous.get("allowance"):
             for retry in previous["retries"]:
                 start = retry["start"]

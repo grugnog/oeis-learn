@@ -112,14 +112,23 @@ pub(super) fn initialize_work(db: &Connection) -> PyResult<()> {
     if continuation::version(db).map_err(sqlite_error)? != 0
         || db.table_exists(None, "work_items").map_err(sqlite_error)?
     {
-        if !continuation::current(db).map_err(sqlite_error)? {
+        if continuation::version(db).map_err(sqlite_error)? != continuation::VERSION
+            || !continuation::current(db).map_err(sqlite_error)?
+        {
             return Err(invalid("invalid continuation ledger schema"));
         }
         return Ok(());
     }
     db.execute_batch(include_str!("work.sql"))
         .map_err(sqlite_error)?;
+    extend(db)?;
     continuation::initialize(db, false).map_err(sqlite_error)
+}
+
+fn extend(db: &Connection) -> PyResult<()> {
+    super::schedule::install(db).map_err(sqlite_error)?;
+    db.execute_batch(include_str!("screen.sql"))
+        .map_err(sqlite_error)
 }
 
 /// Only a verified training pair goes through this path. Reader copies (in
@@ -191,7 +200,8 @@ fn upgrade(db: &mut Connection) -> PyResult<()> {
         )
         .map_err(sqlite_error)?;
     }
-    if !current {
+    if !current || continuation::version(&tx).map_err(sqlite_error)? == continuation::PREVIOUS {
+        extend(&tx)?;
         continuation::initialize(&tx, prior_checks).map_err(sqlite_error)?;
     }
     if legacy {
@@ -236,11 +246,30 @@ fn remove_created(path: &Path, created: &File) -> bool {
 // Called only after the caller takes publisher.lock and validates the entire
 // pair. Discard the reconstructible, possibly corrupt tail without ever
 // attaching it to a new SQLite connection.
-pub(super) fn install(source: &Connection, path: &Path) -> PyResult<Connection> {
+pub(super) fn install(source: &Connection, path: &Path, consolidate: bool) -> PyResult<Connection> {
     if !path.file_name().is_some_and(|s| s == "current.sqlite") || path.is_symlink() {
         return Err(PyValueError::new_err("invalid recovery destination"));
     }
-    if continuation::version(source).map_err(sqlite_error)? == 0
+    let version = continuation::version(source).map_err(sqlite_error)?;
+    if version == continuation::PREVIOUS && !consolidate {
+        return Err(invalid(
+            "previous ledger requires explicit consolidation to a private destination",
+        ));
+    }
+    if consolidate {
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            if path
+                .with_file_name(format!("current.sqlite{suffix}"))
+                .symlink_metadata()
+                .is_ok()
+            {
+                return Err(invalid(
+                    "consolidation requires an unused private destination",
+                ));
+            }
+        }
+    }
+    if (consolidate || version == 0)
         && source
             .table_exists(None, "work_items")
             .map_err(sqlite_error)?
@@ -427,7 +456,16 @@ fn check_ledger(db: &Connection, integrity: bool, live: bool) -> PyResult<u64> {
     // Charges, paged work and aggregate flow arrived in successive releases.
     // Identify available projections without writing to an immutable image.
     let has = |table: &str| db.table_exists(None, table).map_err(sqlite_error);
-    let current = continuation::version(db).map_err(sqlite_error)? != 0;
+    let version = continuation::version(db).map_err(sqlite_error)?;
+    if version != continuation::VERSION
+        && db
+            .prepare_cached("SELECT 1 FROM sqlite_schema WHERE tbl_name GLOB 'service_*' OR tbl_name GLOB 'screen_*' LIMIT 1")
+            .and_then(|mut s| s.exists([]))
+            .map_err(sqlite_error)?
+    {
+        return Err(invalid("invalid continuation ledger schema"));
+    }
+    let current = version != 0;
     if current && !continuation::current(db).map_err(sqlite_error)? {
         return Err(invalid("invalid continuation ledger schema"));
     }
@@ -448,7 +486,10 @@ fn check_ledger(db: &Connection, integrity: bool, live: bool) -> PyResult<u64> {
         // A standalone publication without a replay ledger can be listed.
         return Ok(integrity_ns);
     }
-    if (live && !current) || (sealed && !flow) || current && !(flow && sealed) {
+    if (live && continuation::version(db).map_err(sqlite_error)? != continuation::VERSION)
+        || (sealed && !flow)
+        || current && !(flow && sealed)
+    {
         return Err(invalid("incomplete continuation ledger schema"));
     }
     let extra = load
@@ -500,11 +541,20 @@ fn check_ledger(db: &Connection, integrity: bool, live: bool) -> PyResult<u64> {
     }
     let mut active = 0i64;
     let mut reserved = 0i64;
+    let expanded;
     let query = if extra {
-        "SELECT w.id,demand,queue,execution,manifest,state,l.bytes,l.extra,
+        let pending = if continuation::version(db).map_err(sqlite_error)? == continuation::VERSION {
+            "+ coalesce((SELECT sum(length(cursor)) FROM service_recipient WHERE work=w.id),0)"
+        } else {
+            ""
+        };
+        expanded = format!(
+            "SELECT w.id,demand,queue,execution,manifest,state,l.bytes,l.extra,
             coalesce((SELECT sum(length(data)) FROM work_pages WHERE work=w.id),0)
-            + coalesce((SELECT sum(length(cursor)) FROM work_gaps WHERE work=w.id),0)
+            + coalesce((SELECT sum(length(cursor)) FROM work_gaps WHERE work=w.id),0) {pending}
          FROM work_items w LEFT JOIN work_load l USING(id)"
+        );
+        expanded.as_str()
     } else if load {
         "SELECT w.id,demand,queue,execution,manifest,state,l.bytes,0,0
          FROM work_items w LEFT JOIN work_load l USING(id)"

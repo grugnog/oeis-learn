@@ -266,7 +266,13 @@ def capture(args, options):
     with (out / "stderr.log").open("w") as log, (out / "progress.jsonl").open("w") as progress, \
             (out / "samples.jsonl").open("w") as stream:
         cmd, env = command(kind, out, args.seconds, hip, log)
-        if kind == "system" and args.ordinary_timing == "summary":
+        study = getattr(args, "qualification_arm", None)
+        if study:
+            result.update(qualification_arm=study, study_identity=args.study_identity)
+            from profile_qualification import RUN
+            cmd = [*cmd[:-1], RUN, str(TOOLS), study, str(out / "evaluation.csv.gz")]
+            env.update(OEIS_PHASE_TIMING="1", OEIS_HANDOFF_METRICS="1")
+        elif kind == "system" and args.ordinary_timing == "summary":
             env["OEIS_PHASE_TIMING"] = "summary"
         samples = report.Samples(stream, state, args.render_node if hip else None)
         start = last_live = next_sample = next_log = live = measuring = time.monotonic()
@@ -281,7 +287,7 @@ def capture(args, options):
         try:
             while True:
                 now = time.monotonic()
-                if (out.parent / "STOP").exists() and stage != "save":
+                if getattr(args, "stop_file", out.parent / "STOP").exists() and stage != "save":
                     os.kill(pid, signal.SIGINT)
                     stage, stopping = "save", now
                 if gated and stage == "measure" and (out / "window.json").exists():
@@ -352,9 +358,9 @@ def capture(args, options):
                     settled = row.get("worker_scaling", {}).get("settled", True)
                     training = (row["training_metrics"]["optimizer_steps"] > initial["training_metrics"]["optimizer_steps"]
                                 and row["decoded_tokens"] > initial["decoded_tokens"])
-                    if last_live-live > args.warmup_seconds + 600:
+                    if not study and last_live-live > args.warmup_seconds + 600:
                         raise TimeoutError("Worker sizing, training or decoding did not stabilize")
-                    if last_live-live < args.warmup_seconds or not settled or (not args.echo and not training):
+                    if last_live-live < args.warmup_seconds or not settled or (not study and not args.echo and not training):
                         continue
                     measuring, stage, next_log = last_live, "measure", 0
                     result.update(warmup_s=measuring-live, start_ns=row["monotonic_ns"],
@@ -398,9 +404,11 @@ def capture(args, options):
             proc.stdout.close()
     if not gated:
         result["training"] = report.training(rows)
-    if kind == "python":
+    if kind == "python" or study:
         selected, = (part for part in result["training"]["segments"] if part["selected"])
         result["training"]["evaluation_slices"] = report.slice_costs(
+            out / "evaluation.csv.gz", selected["start_ns"], selected["end_ns"])
+        result["training"]["qualification_service"] = report.qualification_costs(
             out / "evaluation.csv.gz", selected["start_ns"], selected["end_ns"])
     after = checkpoint(state, result.get("training", {}).get("verification"))
     verify_exit(before, after, last_row, terminal)
@@ -534,8 +542,10 @@ def learner_options(state, catalog, device, settled=None):
     compare = os.getenv("OEIS_COMPARE_REWRITES") or "0"
     if compare == "1":
         options.append("--compare-rewrites")
+    elif compare == "matches":
+        options.append("--guard-rewrites")
     elif compare != "0":
-        raise ValueError("OEIS_COMPARE_REWRITES must be 0 or 1")
+        raise ValueError("OEIS_COMPARE_REWRITES must be 0, matches or 1")
     # Instrumentation changes pressure during startup. Replay the ordinary
     # split so stack and device attribution describe that worker capacity.
     if settled is not None:
@@ -639,7 +649,7 @@ def invocation(args, kind, clone, catalog, revision, image, settled=None):
             "--output", f"/report/{kind}", "--", *learner_options("/state", "/catalog", "hip", settled)], env
 
 
-def prepare(state, files, temp):
+def prepare(state, files, temp, *, ownership=False):
     start = time.monotonic()
     # A selected profile cut never authorizes retirement or portable export,
     # even when generation one happens to contain the complete history.
@@ -647,7 +657,8 @@ def prepare(state, files, temp):
     # A page-compacted save can exceed execve's argument limit.
     for offset in range(0, len(files), 512):
         batch = files[offset:offset+512]
-        with subprocess.Popen(["cp", "--reflink=auto", "--sparse=always", "--parents", "--",
+        preserve = ["--preserve=xattr"] if ownership else []
+        with subprocess.Popen(["cp", *preserve, "--reflink=auto", "--sparse=always", "--parents", "--",
                                *(p.relative_to(state) for p in batch), temp], cwd=state) as copying:
             while copying.poll() is None:
                 try:
@@ -825,9 +836,11 @@ def main():
     parser.add_argument("--state", type=Path, default=Path(os.getenv("OEIS_RUN", Path.home() / "oeis-state")))
     parser.add_argument("--catalog", type=Path, help="default from launch.json or OEIS_CATALOG")
     parser.add_argument("--device", choices=("hip", "cpu"), default="hip")
+    parser.add_argument("--qualification-study", action="store_true",
+                        help="two short matched private passes with inherited work (requires stopped state)")
     parser.add_argument("--mode", choices=("full", "system", "python", "native", "rocm", "training"))
-    parser.add_argument("--warmup-seconds", type=int, help="per pass after recovery, default 300")
-    parser.add_argument("--system-seconds", type=int, default=3900)
+    parser.add_argument("--warmup-seconds", type=int, help="after recovery, default 300 per pass or 90 for the qualification study")
+    parser.add_argument("--system-seconds", type=int)
     parser.add_argument("--python-seconds", type=int, default=120)
     parser.add_argument("--native-seconds", type=int, default=60)
     parser.add_argument("--ordinary-timing", choices=("off", "summary"), default="summary")
@@ -839,6 +852,17 @@ def main():
     parser.add_argument("--seconds", type=int, help="in-image trace only, followed by -- and learner options")
     args, options = parser.parse_known_args()
     args.output = args.output.expanduser().absolute()
+    if args.qualification_study:
+        import profile_qualification
+        if options or args.mode or args.pmc or args.calibrate or args.seconds is not None:
+            parser.error("use --system-seconds and --warmup-seconds for qualification alone")
+        args.warmup_seconds = 90 if args.warmup_seconds is None else args.warmup_seconds
+        args.seconds = args.system_seconds if args.system_seconds is not None else 360
+        if args.seconds <= 0 or args.warmup_seconds < 0:
+            parser.error("invalid qualification durations")
+        return profile_qualification.collect(sys.modules[__name__], args)
+    if args.system_seconds is None:
+        args.system_seconds = 3900
     if args.warmup_seconds is None:
         args.warmup_seconds = 0 if options else 300
     if args.warmup_seconds < 0 or min(args.system_seconds, args.python_seconds, args.native_seconds, args.rocm_seconds) <= 0:

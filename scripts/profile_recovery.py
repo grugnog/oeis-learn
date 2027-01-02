@@ -221,3 +221,21 @@ def recover(root, dest, *, regroup=False):
         result = review.rebuild(archive, dest)
         archive.replace(dest / "review.zip")
     return result
+
+
+def qualification_result(root, arm, entry, identity):
+    """Only a sealed result belonging to this exact private experiment is reusable."""
+    directory = Path(entry["path"])
+    if directory.parts[:2] != ("attempts", arm) or len(directory.parts) != 3 or not directory.name.isdecimal():
+        raise ValueError("invalid qualification attempt path")
+    path = root / directory / "result.json"
+    if (entry["identity"] != identity or not path.is_file() or path.resolve() != path
+            or host.file_digest(path) != entry["result"]):
+        raise ValueError("changed qualification result or input")
+    data = read(path)
+    if (data["before"]["generation"] != entry["generation"] or
+            data["after"]["generation"] <= entry["generation"] or
+            data["before"]["run_id"] != data["after"]["run_id"] or
+            data.get("qualification_arm") != arm or data.get("study_identity") != identity):
+        raise ValueError("incompatible qualification boundary")
+    return data

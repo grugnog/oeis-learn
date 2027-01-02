@@ -192,8 +192,8 @@ class FittedGroup:
     policy: str
     recipients: tuple[str, ...] | None = field(init=False, default=None)
 
-    def advance(self, calls):
-        delta = json.loads(self.work.advance(calls))
+    def advance(self, calls, *, origins_only=False):
+        delta = json.loads(self.work.advance(calls, origins_only))
         # Confirmed survivors can progress while an unrelated layout or
         # origin remains unresolved. Only the complete set may be cached.
         self.recipients = tuple(delta["survivors"])
@@ -217,8 +217,11 @@ def visible_parents(index, proposals, delta):
     cross = retained.with_lineage(binding, proposals[0])
     tags = dict(proposals[0]["origin"], route=attribution.CROSS)
     encode = retained.perfect_encoder()
-    for entry in delta["survivors"]:
-        if entry not in delta["origins"]:
+    # A higher verification grant may resolve membership without
+    # settling a base origin. Never synthesize an edit score for it.
+    attempted = {proposal["prompt"]["entry"] for proposal in proposals}
+    for entry in delta.get("base_survivors", delta["survivors"]):
+        if entry not in attempted and entry not in delta["origins"]:
             score = retained.perfect_score(len(index.prompt(entry)))
             yield entry, cross, score, tags, proposals[0], encode
 
@@ -431,7 +434,8 @@ def reopen_group(index, snapshot, payload, *, origins=None):
     if index.projection != snapshot["visible"] or json.loads(policy)[0] != snapshot["snapshot"]:
         raise ValueError("stale visible inputs")
     if origins is None:
-        entries, probe = sorted({p["prompt"]["entry"] for p in proposals}), any(map(rewrite.changed, proposals))
+        entries = payload.get("origins_only") or sorted({p["prompt"]["entry"] for p in proposals})
+        probe = not payload.get("direct") and any(map(rewrite.changed, proposals))
     else:
         entries, probe = origins
     work = index.start(binding["structure"], binding["assignment"], json.dumps(binding["executable"]),

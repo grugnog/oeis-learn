@@ -122,7 +122,22 @@ fn word(writer: &mut impl Write, n: usize) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn build(input: &Path, output: &Path) -> Result<()> {
+fn split(probes: &mut Vec<usize>, start: usize, end: usize) {
+    if start < end {
+        let middle = (start + end) / 2;
+        probes.push(middle);
+        split(probes, start, middle);
+        split(probes, middle + 1, end);
+    }
+}
+
+pub(super) fn build(input: &Path, output: &Path, trial: &str) -> Result<()> {
+    if !matches!(
+        trial,
+        "current" | "sequential" | "split" | "collision" | "hybrid" | "origin"
+    ) {
+        return Err("unknown screen order".into());
+    }
     let mut groups = Groups::new();
     let mut intern = HashMap::new();
     let mut seen = HashSet::new();
@@ -155,6 +170,36 @@ pub(super) fn build(input: &Path, output: &Path) -> Result<()> {
         .map(|(indices, rows)| {
             let mut probes: Vec<_> = (0..indices.len()).collect();
             probes.sort_by_key(|&p| order[&indices[p]]);
+            match trial {
+                "sequential" => probes.sort_unstable(),
+                "split" => {
+                    probes.clear();
+                    probes.push(indices.len() - 1);
+                    split(&mut probes, 0, indices.len() - 1);
+                }
+                "collision" | "hybrid" | "origin" => {
+                    let first = probes[0];
+                    probes.sort_by_cached_key(|&p| {
+                        let mut counts = HashMap::<u32, u64>::new();
+                        for (_, row) in rows {
+                            *counts.entry(row[p]).or_default() += 1;
+                        }
+                        let priority = match trial {
+                            "hybrid" => p == first,
+                            "origin" => indices[p]
+                                .parse::<i64>()
+                                .is_ok_and(|i| (0..20).contains(&i)),
+                            _ => false,
+                        };
+                        (
+                            !priority,
+                            counts.values().map(|n| n * n).sum::<u64>(),
+                            order[&indices[p]],
+                        )
+                    });
+                }
+                _ => {}
+            }
             Layout {
                 indices: indices.clone(),
                 probes,

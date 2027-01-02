@@ -47,25 +47,39 @@ def test_visible_choice_precedes_guard_even_on_reversed_delivery(catalog, tmp_pa
     assert results[0] == results[1]
 
 
-def test_duplicate_mid_slice_and_after_cache_eviction(catalog, tmp_path):
+@pytest.mark.parametrize("shared", [True, False], ids=["screen", "worker"])
+def test_duplicate_mid_slice_and_after_cache_eviction(catalog, tmp_path, shared):
     root = catalog({ENTRY: [(n, n) for n in range(50)]})
     path = tmp_path / "state"
     with CurrentArchive(root, path) as live:
+        live.guard_rewrites = False
+        live.share_screens = shared
         live.ledger.slice_limit = 6
         live.enqueue([proposal()])
         assert advance_check(live)
         live.enqueue([proposal(2)])
         drain_checks(live)
         assert live.stats()["guest_calls"] == 50
-        assert live.stats()["reused"] == 1
+        # Without sharing, fair turns let both checks start before either
+        # publishes a verdict. The second walk still reuses every execution.
+        assert live.stats()["screen_attachments"] == int(shared)
+        assert live.stats()["checked"] == (1 if shared else 2)
+        assert live.stats()["pairs"] == (50 if shared else 100)
+        assert live.stats()["reused"] == 0
         live.publish({}, {}, lambda: 0)
     for name in ("executions.sqlite", "cache.sqlite"):
         (path / name).unlink(missing_ok=True)
     with CurrentArchive(root, path) as resumed:
+        resumed.guard_rewrites = False
+        resumed.share_screens = shared
         resumed.enqueue([proposal(3)])
         drain_checks(resumed)
-        assert resumed.stats()["guest_calls"] <= 70
-        assert resumed.stats()["reused"] == 2
+        if shared:
+            assert resumed.stats()["guest_calls"] == 50
+        else:
+            assert resumed.stats()["guest_calls"] <= 70
+        assert resumed.stats()["screen_attachments"] == 2 * int(shared)
+        assert resumed.stats()["reused"] == int(not shared)
         assert [p["cursor"] for rows, _ in resumed.deliveries() for p in rows] == [1, 2, 3]
         assert sum(e["kind"] == "repeat" for e in membership_events(resumed.publisher.db)) == 2
 
@@ -711,8 +725,9 @@ def test_retry_comparison_resumes_only_new_survivors(catalog, tmp_path, monkeypa
     path = tmp_path / "resume"
     advance = matching.FittedGroup.advance
 
-    def interrupted(group, calls):
-        delta = advance(group, calls)
+    def interrupted(group, calls, *, origins_only=False):
+        assert not origins_only
+        delta = advance(group, calls, origins_only=origins_only)
         delta.update(complete=False, worker_failure=True, survivors=[ENTRY], unresolved=1)
         for answer in delta["answers"]:
             if int(answer["index"]) >= 70:
@@ -804,7 +819,9 @@ def test_drain_admits_new_fit_beside_parked_work_before_repair(catalog, tmp_path
     with closing(Run(root, path, "cpu", seed=5, **options)) as run:
         arc = run.archive
         arc.ledger.slice_limit = 1
-        for n, program in enumerate([IDENTITY, "(program (return (int 0)))"], 1):
+        # The queued identity needs its own screen beside both parked
+        # bindings. Joining a parked founder is tested independently.
+        for n, program in enumerate(["(program (return (int 1)))", "(program (return (int 0)))"], 1):
             arc.enqueue([proposal(n, program)])
             for _ in range(2):
                 arc.complete(arc.job(arc.claim()), None, "worker_failure")
@@ -1219,7 +1236,14 @@ def test_first_optimizer_use_matches_the_offer_window_across_resume(catalog, tmp
         corrupt["counters"] = dict(both, new_alternatives_used=2)
         with pytest.raises(ValueError, match="first optimizer use"):
             profile_workload.validate_verification(corrupt)
-        assert measure(closing, end)["offers_first_used"] == 0
+        resumed = measure(closing, end)
+        assert resumed["offers_first_used"] == 0
+        assert resumed["used"] == 1
+        assert "empty_claims" not in resumed and "empty_claim_ns" not in resumed
+        assert first["empty_claims"] > 0 and first["empty_claim_ns"] >= 0
+        with pytest.raises(ValueError, match="counter reset"):
+            profile_workload.counters_between(
+                dict(claim_session=1, empty_claims=2), dict(claim_session=1, empty_claims=1))
         assert learning_summary(live.publisher.db)["by_verdict"][new]["first_step"] == 2
 
 
@@ -1362,6 +1386,10 @@ def test_parked_owners_repair_under_active_pressure_across_restarts(catalog, tmp
     feedback = sha256()
     def consume(arc):
         for rows, delta in arc.deliveries():
+            # Verify the new permission separately. Keep the historical
+            # digest for the exact same occurrences, scores and matches.
+            if "A000002" in delta["survivors"] and rows[0]["cursor"] <= n:
+                assert delta.pop("base_survivors") == []
             feedback.update(json.dumps(([r['cursor'] for r in rows], delta), sort_keys=True).encode())
 
     with FittedReplay(root, state, **options) as arc:
@@ -1460,3 +1488,73 @@ def test_settled_failures_sample_only_after_commit_and_never_consume_retry_credi
         drain_checks(session)
         session.refresh()
         assert session.entry_ids == [ENTRY]
+
+def test_private_consolidation_resumes_after_chunk_without_touching_source(catalog, tmp_path, monkeypatch):
+    from oeis_learn import consolidate
+    from oeis_learn.evaluation import CurrentArchive
+    from fixtures.qualification_cases import entries, proposal
+    from fixtures.drivers import advance_check
+    import hashlib
+
+    root = catalog(entries())
+    source = tmp_path / "source"
+    dest = tmp_path / "prepared"
+    def tree():
+        return {p.relative_to(source): (p.stat().st_mtime_ns, hashlib.sha256(p.read_bytes()).digest())
+                for p in source.rglob("*") if p.is_file()}
+
+    with CurrentArchive(root, source) as live:
+        live.guard_rewrites = False
+        live.enqueue([proposal(1)])
+        live.publish({}, {}, lambda: 0)
+        assert advance_check(live)
+        live.enqueue([proposal(2)])
+        live.publish({}, {}, lambda: 0)
+        with pytest.raises(ValueError, match="stopped"):
+            consolidate.study(source, root)
+    before = tree()
+    report = consolidate.study(source, root)
+    assert report["operation"] == "inspected" and not report["blockers"]
+    assert [r["generation"] for r in report["generations"]] == [2, 1]
+    assert before == tree()
+    with pytest.raises(ValueError, match="digest"):
+        consolidate.study(source, root, dest, "f"*64)
+    with pytest.raises(ValueError, match="overlap"):
+        consolidate.study(source, root, source / "bad", report["digest"])
+    alt = tmp_path / "link"
+    alt.symlink_to(source, target_is_directory=True)
+    with pytest.raises(ValueError, match="alias"):
+        consolidate.study(source, root, alt, report["digest"])
+    real = consolidate._copy
+    calls = 0
+    def cut(*args):
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            raise OSError("disk full")
+        real(*args)
+    with monkeypatch.context() as patch:
+        patch.setattr(consolidate, "_copy", cut)
+        with pytest.raises(OSError, match="full"):
+            consolidate.study(source, root, dest, report["digest"])
+    assert not dest.exists() and before == tree()
+    ready = consolidate.study(source, root, dest, report["digest"])
+    assert ready["operation"] == "prepared" and not ready["unaccounted"]
+    assert ready == consolidate.study(source, root, dest, report["digest"])
+    from qualification_replay import verify_routes
+    verify_routes(source, dest, ready)
+    private = dest / "job.json"
+    intact = private.read_bytes()
+    private.write_bytes(b"{}")
+    with pytest.raises(ValueError, match="unrelated destination"):
+        consolidate.study(source, root, dest, report["digest"])
+    private.write_bytes(intact)
+    with CurrentArchive(root, dest) as live:
+        assert live.generation == 2
+        while advance_check(live):
+            pass
+        assert len(list(live.deliveries())) == 2
+        live.publish({}, {}, lambda: 0)
+    assert before == tree()
+    with CurrentArchive(root, dest) as live:
+        assert live.generation == 3 and not live.ledger.pending()

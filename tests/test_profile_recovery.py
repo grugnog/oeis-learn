@@ -310,3 +310,19 @@ def test_split_profile_is_a_single_cold_cut_without_private_samples(profile_cli,
         reopened.enqueue([proposal()])
         drain_checks(reopened)
         assert reopened.db.execute("SELECT count(*) FROM proposals_seen").fetchone() == (1,)
+
+
+def test_partial_qualification_evidence_keeps_endpoints_and_no_payloads(tmp_path, profile_cli):
+    from profile_qualification import partial_interval
+
+    progress = tmp_path / "progress.jsonl"
+    assert partial_interval(tmp_path) == dict(reports=0, unreadable=0)
+    rows = [dict(elapsed_seconds=1.5, model_version=42, last_source_error="/private/path",
+                 verification={"pending": 10, "secret": "source"}),
+            {}, "bad", dict(elapsed_seconds=4, model_version=43, source_errors=2,
+                            verification={"pending": 7, "guest_calls": 90})]
+    progress.write_text("".join(json.dumps(row) + "\n" for row in rows) + '{"partial":')
+    assert partial_interval(tmp_path) == dict(
+        reports=2, unreadable=3,
+        first=dict(elapsed_seconds=1.5, model_version=42, pending=10),
+        last=dict(elapsed_seconds=4, model_version=43, source_errors=2, pending=7, guest_calls=90))

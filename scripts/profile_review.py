@@ -154,6 +154,36 @@ def slice_summary(data):
 
 def window_record(name, w):
     record = dict(id=name, **numbers(w, WINDOW_FIELDS))
+    if "learning_exposure" in w:
+        def exposure(sample):
+            item = numbers(sample, ("offered", "sampled", "used", "recurrent", "unknown", "oldest_use_s",
+                                    "eligible_seconds", "continuous", "replaced", "withdrawn", "restored"))
+            for key in ("first_use_s", "first_use_steps"):
+                item[key] = numbers(sample.get(key) or {}, ("p50", "p95", "p99", "p100")) or None
+            return item
+        record["learning_exposure"] = [
+            {k: exposure(sample[k]) for k in ("opening", "new")} for sample in w["learning_exposure"]]
+    if "qualification_service" in w:
+        q = w["qualification_service"]
+        record["qualification_service"] = {k: q[k] for k in (
+            "service_ns", "shared_ns", "unknown_ns", "fuel", "unknown_fuel", "dropped", "clipped",
+            "entries", "by_queue", "dispatch_wait_ns", "observed_gap_ns", "concentration", "intervals")}
+        record["qualification_service"]["scheduling"] = numbers(q.get("scheduling", {}), (
+            "observations", "oldest", "no_support", "known_prior", "no_end", "other_owners"))
+        record["qualification_service"]["attempts"] = numbers(q.get("attempts", {}), (
+            "unobserved_slices", "boundary_slices", "omitted", "observed", "spent", "granted", "exhausted"))
+        need = record["qualification_service"]["by_need"] = {}
+        for support in ("unsupported", "one", "multiple"):
+            for band in ("<20", "20–99", "100–999", "1,000–9,999", "10,000–99,999", "100,000+"):
+                key = f"{support}/{band}"
+                if item := q.get("by_need", {}).get(key):
+                    need[key] = numbers(item, ("service_ns",))
+                    for metric in ("queue_wait_ns", "first_ns", "resume_ns", "wait_ticks"):
+                        need[key][metric] = numbers(item.get(metric) or {},
+                                                  ("n", "mean", "p50", "p95", "p99", "max")) or None
+        record["qualification_service"]["busiest"] = [
+            dict(entry=r["entry"], service_ns=r["service_ns"], simultaneous=r["simultaneous"])
+            for r in q["busiest"][:10] if re.fullmatch(r"A[0-9]{6,}", r["entry"])]
     if "evaluation_slices" in w:
         record["evaluation_slices"] = slice_summary(w["evaluation_slices"])
     if "coordination" in w:

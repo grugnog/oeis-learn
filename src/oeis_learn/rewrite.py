@@ -6,6 +6,8 @@ import json
 from . import _native, qualification
 from ._native import rewrite_version as rule_version
 
+TRIAL_VERSION = "typed-rewrite/v7"
+
 
 def select_bound(structure, assignment, executable, guest, *, rules):
     """Normalize one frozen binding. The evaluator owns every comparison and check."""
@@ -57,10 +59,16 @@ class FullComparison:
         history = proposal["rewrite"]
         if (proposal not in group.proposals or history.get("selected") != group.binding
                 or history.get("guest_sha256") != _native.GUEST_SHA256
-                or not history.get("proposed")):
+                or history.get("proposed") != group.binding
+                or history["version"] != rule_version(history["rules"])
+                or not set(history["trace"]).issubset(history["rules"])):
             raise ValueError("incompatible comparison lineage")
-        policy = encode([FULL_COMPARISON, group.snapshot, group.policy,
-                         history["version"], history["rules"]]).decode()
+        context = [FULL_COMPARISON, group.snapshot, group.policy, history["version"], history["rules"]]
+        # Keep the exact input of an inherited comparison cursor. The
+        # earlier policy already binds both programs and the execution rules.
+        if history["version"] == TRIAL_VERSION:
+            context.extend([history["trace"], history["preconditions"], history["slot_map"]])
+        policy = encode(context).decode()
         prompt = group.index.prompt(entry)
         if not prompt:
             raise ValueError("unavailable comparison prompt")
@@ -95,6 +103,9 @@ def _receipt(group, proposal, entry, status, result, scope):
     replay.update(policy=FULL_COMPARISON, snapshot=group.snapshot, evaluation_policy=group.policy)
     key = [FULL_COMPARISON, scope, proposal["id"], entry, group.policy,
            result.get("identity"), replay["version"], history["rules"]]
+    if history["version"] == TRIAL_VERSION:
+        replay.update(preconditions=history["preconditions"], slot_map=history["slot_map"])
+        key.extend([history["trace"], replay["preconditions"], replay["slot_map"]])
     return dict(proposal=proposal["id"], entry=entry, status=status, evidence=result,
                 replay=replay, rules=history["rules"], scope=scope,
                 key=hashlib.sha256(encode(key)).hexdigest())
@@ -224,6 +235,11 @@ def _comparison_seal(group, delta, state):
                 p["rewrite"]["preconditions"]["original"])
                for p in group.proposals], delta.get("window", delta["survivors"]),
               delta.get("origins_compared", False)]
+    trials = [(p["id"], p["origin"], history["version"], history["trace"], history["preconditions"],
+               history.get("slot_map")) for p in group.proposals
+              if (history := p["rewrite"])["version"] == TRIAL_VERSION]
+    if trials:
+        inputs.append(trials)
     return hashlib.sha256(encode([inputs, state])).hexdigest()
 
 
@@ -236,7 +252,8 @@ def _compare_slice(reader, group, proposal, entry, saved, allowance, cache):
     history = proposal["rewrite"]
     key = [prior["identity"], prior["source"], group.snapshot, group.policy,
            history["version"], history["rules"], history["guest_sha256"],
-           history["original"], history["proposed"], group.index.prompt(entry)]
+           history["original"], history["proposed"], group.index.prompt(entry),
+           history["trace"], history["preconditions"], history.get("slot_map")]
     if cache is not None and saved is None:
         hit = cache.get(FULL_COMPARISON, key)
         if hit is not None:
@@ -285,7 +302,7 @@ def advance_comparison(reader, group, delta, state, limit, *, cache=None):
                 reader, group, proposal, entry, pending, limit - positions, cache)
         except (ValueError, OSError) as exc:
             # Unavailable or moving inputs can never certify a rewrite.
-            if "checkpoint" in str(exc):
+            if "checkpoint" in str(exc) or "lineage" in str(exc):
                 raise
             status, count, continuation = "unavailable", 0, None
             # Keep replayable witnesses even if the source disappeared mid-slice.

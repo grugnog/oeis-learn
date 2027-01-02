@@ -307,7 +307,9 @@ def test_reactivated_owner_resumes_last_unresolved_pair(catalog, tmp_path, monke
     start = qualification.OriginalVerifier.start
 
     def fixed(self, group, **options):
-        return start(self, group, **dict(options, escalating=False))
+        # Emulate a predecessor limited to base fuel. A direct-tier
+        # permission would be inconsistent with a fixed allowance.
+        return start(self, group, **dict(options, escalating=False, direct=False))
 
     with FittedReplay(root, state, rules=[], slice_limit=50) as replay:
         replay.enqueue([dict(run="recheck", cursor=1, entry="A000001", solver="fast", model_version=2,
@@ -416,3 +418,86 @@ def test_failed_successor_observation_keeps_full_evidence(catalog, tmp_path):
         verdict, = session.db.execute("SELECT verdict FROM current_examples").fetchone()
         assert qualification.read_extension(session.db, verdict) is None
         assert session.publisher.verdict(verdict)["check"]["matched"] == 24
+
+
+@pytest.mark.parametrize("iterations,invalid,expected", [
+    (100_000_000, False, "source_end"),
+    (100_000_001, False, "mismatch"),
+    (100_000_001, True, "invalid_operation"),
+    (250_000_000, False, "fuel_exhausted"),
+])
+def test_deep_prospective_trial_through_publication_and_cold_replay(
+        catalog, tmp_path, iterations, invalid, expected):
+    from fixtures.admission import proposal
+    from fixtures.drivers import FittedReplay
+    from oeis_learn import state
+    from test_tiered_qualification import binding, deep_case
+
+    entry = "A016825"
+    root = catalog({entry: [(i, 4*i+2) for i in range(20_001)]})
+    directory = tmp_path / "live"
+    source, assignment = binding(deep_case(iterations, invalid))
+    options = dict(rules=[], slice_limit=5000)
+    with FittedReplay(root, directory, **options) as archive:
+        archive.grant_policy = "prefix-fuel/v2"
+        archive.enqueue([proposal(1, source, assignment, entry)])
+        while archive.stats()["positions"] < 5000:
+            assert advance_check(archive)
+        list(archive.deliveries())
+        assert not archive.publisher.training().entry_ids
+        archive.save({})
+    for name in ("executions.sqlite", "cache.sqlite"):
+        (directory / name).unlink(missing_ok=True)
+    with FittedReplay(root, directory, restore=True, **options) as archive:
+        drain_checks(archive)
+        assert archive.stats()["pairs"] == archive.stats()["guest_calls"] == 20_001
+        assert archive.publisher.training().entry_ids == ([entry] if expected == "source_end" else [])
+        if expected == "fuel_exhausted":
+            assert archive.stats()["parked"] == 1
+            assert not archive.db.execute("SELECT 1 FROM recipient_verdicts").fetchone()
+            calls = archive.stats()["guest_calls"]
+            assert archive.retry() == 1
+            drain_checks(archive)
+            assert archive.stats()["guest_calls"] == calls
+            assert archive.stats()["parked"] == 1
+        else:
+            assert not archive.ledger.pending()
+        archive.save({})
+    if expected != "fuel_exhausted":
+        row, = state.replay(root, directory, entry, generation=2)
+        assert row["outcome"] == "pass"
+        result = row["recorded"]
+        assert result["stop_reason"] == expected
+        assert result["matched"] == 20_000 + int(expected == "source_end")
+        assert result["grants"][-1]["grants"][0]["limit"] == 2_048_000_000
+        assert not result.get("allowance") and not result["retries"]
+        if expected != "source_end":
+            assert result["first_failure"]["index"] == "20000"
+
+
+def test_new_policy_separates_current_claim_from_parked_v1(catalog, tmp_path):
+    from fixtures.admission import proposal
+    from fixtures.drivers import FittedReplay
+
+    entry = "A000001"
+    rows = [(n, n) for n in range(1000)] + [(800_000, 800_000)]
+    root = catalog({entry: rows})
+    with FittedReplay(root, tmp_path / "live", rules=[], slice_limit=256) as archive:
+        archive.grant_policy = "prefix-fuel/v1"
+        archive.enqueue([proposal(1, EXPENSIVE, ["1002"])])
+        drain_checks(archive)
+        assert archive.stats()["parked"] == 1
+        assert not archive.publisher.training().entry_ids
+        archive.grant_policy = "prefix-fuel/v2"
+        archive.enqueue([proposal(2, EXPENSIVE, ["1002"])])
+        drain_checks(archive)
+        assert archive.publisher.training().entry_ids == [entry]
+        assert archive.stats()["parked"] == 1
+        verdict, = archive.db.execute("SELECT verdict FROM current_examples").fetchone()
+        grant = archive.publisher.verdict(verdict)["check"]["grants"][-1]["grants"][-1]
+        assert grant["policy"] == "prefix-fuel/v2" and grant["limit"] == 1_024_000_000
+        calls = archive.stats()["guest_calls"]
+        assert archive.retry() == 1
+        drain_checks(archive)
+        assert archive.stats()["parked"] == 1
+        assert archive.stats()["guest_calls"] == calls

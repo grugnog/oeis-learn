@@ -37,24 +37,35 @@ pub fn frozen(
     Ok(compare(indices, |i| (a.execute(i), b.execute(i))))
 }
 
-enum Relation {
+/// An equal-budget observation is separate from a complete window's
+/// decision. A hidden error forces fallback without proving a semantic
+/// change or authorizing quarantine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Impact {
     Equal,
     SameInvalid,
     Recovered,
-    Unknown(&'static str),
-    Different,
+    Lost,
+    Hidden,
+    Semantic,
+    DualExhaustion,
+    Interrupted,
 }
 
-fn relation(a: &Execution, b: &Execution) -> Relation {
+pub fn impact(a: &Execution, b: &Execution) -> Impact {
+    use Impact::*;
     match (a.outcome.as_str(), b.outcome.as_str()) {
-        ("value", "value") if a.value == b.value => Relation::Equal,
-        ("invalid_operation", "invalid_operation") => Relation::SameInvalid,
-        ("fuel_exhausted" | "memory_exhausted", "value") => Relation::Recovered,
-        ("worker_failure", _) | (_, "worker_failure") => Relation::Unknown("worker_failure"),
+        ("value", "value") if a.value == b.value => Equal,
+        ("invalid_operation", "invalid_operation") => SameInvalid,
+        ("worker_failure", _) | (_, "worker_failure") => Interrupted,
+        ("fuel_exhausted" | "memory_exhausted", "value") => Recovered,
+        ("value", "fuel_exhausted" | "memory_exhausted") => Lost,
         ("fuel_exhausted" | "memory_exhausted", "fuel_exhausted" | "memory_exhausted") => {
-            Relation::Unknown("dual_exhaustion")
+            DualExhaustion
         }
-        _ => Relation::Different,
+        ("fuel_exhausted" | "memory_exhausted", "invalid_operation")
+        | ("invalid_operation", "fuel_exhausted" | "memory_exhausted") => Hidden,
+        _ => Semantic,
     }
 }
 
@@ -75,19 +86,21 @@ pub fn compare(
     for index in indices {
         let (a, b) = execute(index);
         r.executed += 1;
-        match relation(&a, &b) {
-            Relation::Equal => r.numeric += 1,
-            Relation::SameInvalid => r.equal_errors += 1,
-            Relation::Recovered => {
+        match impact(&a, &b) {
+            Impact::Equal => r.numeric += 1,
+            Impact::SameInvalid => r.equal_errors += 1,
+            Impact::Recovered => {
                 r.improvements += 1;
                 r.recoveries.push(b);
             }
             result => {
-                if let Relation::Unknown(reason) = result {
-                    r.stop_reason = reason;
-                } else {
-                    r.stop_reason = "difference";
-                    r.disposition = "rejected";
+                match result {
+                    Impact::Interrupted => r.stop_reason = "worker_failure",
+                    Impact::DualExhaustion => r.stop_reason = "dual_exhaustion",
+                    _ => {
+                        r.stop_reason = "difference";
+                        r.disposition = "rejected";
+                    }
                 }
                 r.first_difference = Some((a, b));
                 return r;
@@ -283,13 +296,13 @@ impl PairEvidence {
             self.published
         };
         record_effect(&mut self.effects, &a, &b, supplemental, ordinal);
-        let target = match relation(&a, &b) {
+        let target = match impact(&a, &b) {
             // Keep completed witnesses in this same slice. Never count an
             // interrupted pair toward the ordered comparison window.
-            Relation::Unknown("worker_failure") => return Ok(()),
-            Relation::Unknown(_) => Some(&mut self.first_inconclusive),
-            Relation::Different => Some(&mut self.first_difference),
-            Relation::Recovered => Some(&mut self.first_recovery),
+            Impact::Interrupted => return Ok(()),
+            Impact::DualExhaustion => Some(&mut self.first_inconclusive),
+            Impact::Semantic | Impact::Lost | Impact::Hidden => Some(&mut self.first_difference),
+            Impact::Recovered => Some(&mut self.first_recovery),
             _ => None,
         };
         if let Some(expected) = expected {

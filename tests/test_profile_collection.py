@@ -526,3 +526,31 @@ def test_profile_restore_and_status_share_semantic_learner_probe(profile_cli, ca
     with closing(Run(root, folder, "cpu", **options)) as restored:
         assert restored.archive.generation == 1
         assert restored.archive.rejected == status["recovery_warnings"]
+
+
+def test_qualification_trace_accounts_once_with_retry_holes_and_a_sampling_limit(tmp_path, profile_cli):
+    import csv
+    import gzip
+    import json
+    from profile_report import qualification_costs
+
+    path = tmp_path / "sample.gz"
+    sample = {"active": ["A", "B"], "fuel": 30, "attempt_trace": {"dropped": 4, "records": [
+        {"spent": 3, "limit": 10, "outcome": "value"}]}, "scheduling": {
+            "priority": {"support": 0, "depth": 101, "extent": 120, "prior": "Absent"},
+            "oldest": True, "turn": 2, "tick": 6, "waiting": 1, "owners": 1}}
+    with gzip.open(path, "wt", newline="") as out:
+        writer = csv.writer(out)
+        writer.writerow("queue work epoch cursor sent_ns queue_ns worker_ns commit_ns details".split())
+        record = ("check", "one", 1, 1, 5, 2, 5, 1, json.dumps(sample))
+        writer.writerow(record)
+        writer.writerow(record)
+        writer.writerow(("check", "one", 2, 1, 11, 1, 4, 1, ""))
+        writer.writerow(("check", "two", 3, 1, 14, 1, 4, 1, json.dumps(sample)))
+    totals = qualification_costs(path, 6, 18, limit=2)
+    assert totals["attempts"] == {"observed": 1, "spent": 3, "granted": 10, "exhausted": 0,
+                                  "omitted": 4, "unobserved_slices": 1}
+    assert totals["service_ns"] == 9 and totals["unknown_ns"] == 4 and totals["dropped"] == 1
+    assert totals["scheduling"]["observations"] == 1
+    assert totals["by_need"]["unsupported/100–999"]["wait_ticks"]["p95"] == 5
+    assert totals["by_need"]["unsupported/100–999"]["service_ns"] == 5

@@ -90,7 +90,7 @@ pub fn assess_prefix<'py>(
             .get_item("retries")?
             .unwrap_or_else(|| PyList::empty(py).into_any()),
     )?;
-    for key in ["allowance", "sparse"] {
+    for key in ["allowance", "sparse", "grants", "inherited"] {
         if let Some(value) = fields.get_item(key)? {
             result.set_item(key, value)?;
         }

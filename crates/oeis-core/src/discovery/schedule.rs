@@ -1,5 +1,12 @@
 //! Select against the same connection as publication. A released lease or
 //! new sibling is visible to the next claim, even within one poll group.
+mod priority;
+pub(super) mod service;
+#[cfg(feature = "pyo3")]
+pub(super) use priority::service_priority;
+pub use priority::{priority, History, Priority};
+pub use service::{install, verify};
+
 use crate::workers::scheduler::reserved_queue;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Result};
 
@@ -26,21 +33,31 @@ pub fn active(db: &Connection) -> Result<(u64, u64)> {
 }
 
 pub fn ready_training(db: &Connection) -> Result<u64> {
-    db.prepare_cached(
-        "SELECT count(DISTINCT execution) FROM work_items w
-         WHERE state='ready' AND queue!='maintenance' AND NOT EXISTS(
-            SELECT 1 FROM work_items l WHERE l.execution=w.execution AND l.state='leased')",
-    )?
-    .query_row([], |r| r.get(0))
+    db.prepare_cached("SELECT ready FROM screen_capacity")?
+        .query_row([], |r| r.get(0))
 }
 
 pub fn fresh_pending(db: &Connection) -> Result<bool> {
-    db.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM work_items w WHERE state!='parked' AND queue='fresh'
-            AND (state='leased' OR (state='ready' AND NOT EXISTS(
-                SELECT 1 FROM work_items l WHERE l.execution=w.execution AND l.state='leased'))))",
-    )?
-    .query_row([], |r| r.get(0))
+    db.prepare_cached("SELECT fresh>0 FROM screen_capacity")?
+        .query_row([], |r| r.get(0))
+}
+
+pub(super) fn capacity_valid(db: &Connection) -> Result<bool> {
+    db.query_row(
+        "WITH actual AS (SELECT execution, sum(state='ready' AND queue!='maintenance') n,
+          sum(state='leased') leased, sum(state='ready' AND queue='fresh') fresh,
+          sum(state='leased' AND queue='fresh') serving FROM work_items
+          WHERE state='leased' OR (state='ready' AND queue!='maintenance') GROUP BY execution)
+        SELECT EXISTS(SELECT 1 FROM screen_capacity WHERE
+          ready=(SELECT count(*) FROM actual WHERE n>0 AND NOT leased) AND
+          fresh=(SELECT count(*) FROM actual WHERE serving OR (fresh AND NOT leased)))
+        AND (SELECT count(*) FROM actual)=(SELECT count(*) FROM screen_runnable)
+        AND NOT EXISTS(SELECT 1 FROM actual a LEFT JOIN screen_runnable r USING(execution)
+          WHERE a.n IS NOT r.n OR a.leased IS NOT r.leased OR a.fresh IS NOT r.fresh
+            OR a.serving IS NOT r.serving)",
+        [],
+        |row| row.get(0),
+    )
 }
 
 pub fn record_intake(db: &Connection, admitted: u64) -> Result<()> {
@@ -90,12 +107,19 @@ pub fn training_room(db: &Connection, idle: usize, queued: usize, refill: bool) 
 /// Distinct prepared statements allow SQLite to use work_class for a
 /// reservation and work_fifo for the fallback. Among check siblings only
 /// the earliest birth can run.
+pub struct Choice {
+    pub work: String,
+    pub recipient: Option<String>,
+    pub oldest: bool,
+}
+
 pub fn next_ready(
     db: &Connection,
     turn: u64,
     review: bool,
     only_review: Option<&str>,
-) -> Result<Option<String>> {
+    tight: bool,
+) -> Result<Option<Choice>> {
     // Build each pair of cache keys once, without formatting SQL per lease.
     macro_rules! queries {
         ($filter:literal) => {
@@ -103,7 +127,8 @@ pub fn next_ready(
         };
         ($filter:literal, $class:literal) => {
             concat!(
-                "SELECT id FROM work_items w WHERE state='ready'
+                "SELECT id,waiting FROM work_items w WHERE state='ready'
+                 AND (w.queue!='check' OR NOT EXISTS(SELECT 1 FROM service_work t WHERE t.work=w.id))
                  AND NOT EXISTS(SELECT 1 FROM work_items other
                             WHERE other.execution=w.execution AND other.state='leased')
                  AND (w.queue!='check' OR NOT EXISTS(
@@ -123,18 +148,60 @@ pub fn next_ready(
             queries!(" AND (w.queue!='maintenance' OR w.id IN (SELECT work FROM review_runnable))")
         }
     };
+    let managed = |(work, entry, _), oldest| Choice {
+        work,
+        recipient: Some(entry),
+        oldest,
+    };
+    let plain = |work, oldest| Choice {
+        work,
+        recipient: None,
+        oldest,
+    };
     if let Some(class) = reserved_queue(turn) {
+        if only.is_none() && class == "rare" {
+            // The old queue label remains readable. A detached audit and a
+            // deliberate retry share the turn without starving each other.
+            let audit = (turn / 6) % 2 != 0;
+            if let Some(work) = db
+                .prepare_cached(queries!(
+                    " AND EXISTS(SELECT 1 FROM service_work t WHERE t.work=w.id AND t.audit)=?",
+                    " AND queue='rare'"
+                ))?
+                .query_row([audit], |r| r.get(0))
+                .optional()?
+            {
+                return Ok(Some(plain(work, false)));
+            }
+        }
+        if only.is_none() && class == "check" {
+            if let Some(candidate) = service::candidate(db, true, tight)? {
+                return Ok(Some(managed(candidate, false)));
+            }
+        }
         let reserved = db
             .prepare_cached(reservation)?
             .query_row(params_from_iter(only.into_iter().chain([class])), |r| {
                 r.get(0)
             })
             .optional()?;
-        if reserved.is_some() {
-            return Ok(reserved);
+        if let Some(work) = reserved {
+            return Ok(Some(plain(work, false)));
         }
     }
-    db.prepare_cached(fallback)?
-        .query_row(params_from_iter(only), |r| r.get(0))
-        .optional()
+    let row: Option<(String, u64)> = db
+        .prepare_cached(fallback)?
+        .query_row(params_from_iter(only), |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    if only.is_none() {
+        if let Some(candidate) = service::candidate(db, false, tight)? {
+            if row
+                .as_ref()
+                .is_none_or(|(work, tick)| (candidate.2, &candidate.0) < (*tick, work))
+            {
+                return Ok(Some(managed(candidate, true)));
+            }
+        }
+    }
+    Ok(row.map(|(work, _)| plain(work, true)))
 }

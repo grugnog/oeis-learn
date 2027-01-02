@@ -289,3 +289,75 @@ def test_allocation_rejects_corrupt_or_experimental_saves():
     saved["identity"] = "visible-allocation/v1/" + hashlib.sha256(encode(saved["policy"])).hexdigest()
     with pytest.raises(PolicyChange, match="migrat"):
         Allocation.restore(saved)
+
+
+def test_study_supply_bootstrap_floor_recovery_and_stream_isolation():
+    import pytest
+    from oeis_learn.allocation import Allocation, PolicyChange
+
+    control = Allocation(511)
+    adaptive = Allocation(511, study="maturity")
+    stateful = Allocation(511, study="stateful")
+    double = Allocation(511, study="double")
+    arms = (control, adaptive, stateful, double)
+    assert len({a.identity for a in arms}) == 4
+    for _ in range(512):
+        assert all(a.model(True) for a in arms)
+    assert adaptive.report()["rate"] == 0.25
+    assert all(a.report()["rate"] == 1 for a in (control, stateful, double))
+    assert 210 < sum(adaptive.model(True) for _ in range(1024)) < 300
+    before = adaptive.snapshot()
+    restored = Allocation.restore(before)
+    assert [adaptive.model(False) for _ in range(4096)] == [restored.model(False) for _ in range(4096)]
+    assert adaptive.report()["rate"] > 0.999 and adaptive.snapshot() == restored.snapshot()
+    assert all(not a.transfer(enabled=True, available=False) for a in arms)
+    for _ in range(512):
+        assert len({a.transfer(enabled=True, available=True) for a in arms}) == 1
+        ordinary = control.stateful()
+        assert ordinary == adaptive.stateful() == double.stateful()
+        assert stateful.stateful() or not ordinary
+    assert stateful.counts["stateful_selected"] > control.counts["stateful_selected"] > 0
+    with pytest.raises(PolicyChange):
+        Allocation.restore(before, study="stateful")
+    with pytest.raises(ValueError, match="checkpoint"):
+        Allocation.restore(dict(before, rate=1.0))
+    with pytest.raises(ValueError, match="checkpoint"):
+        Allocation.restore(dict(before, counts=dict(before["counts"], released=0)))
+    with pytest.raises(ValueError, match="checkpoint"):
+        Allocation.restore(dict(before, rng=control.snapshot()["rng"]))
+
+
+def test_second_edit_is_legal_and_invalid_or_repeated_children_fall_back(monkeypatch):
+    from oeis_learn import attribution
+    from oeis_learn.allocation import Allocation
+    from oeis_learn.search_checkpoint import program
+    import pytest
+
+    initial = "(program (return $index))"
+    first = "(program (return (param.get p0)))"
+    second = "(program (return (add (param.get p0) $index)))"
+    allocation = Allocation(511, study="double")
+    monkeypatch.setattr(allocation.streams["chain"], "random", lambda: 0)
+    for value in (None, "invalid", initial, first, second):
+        tags = attribution.origin("expression_mutation", parent={
+            "reference": attribution.reference("A000001", initial, [])})
+        tags["operator"] = dict(kind="expression", structure=initial, seed=5)
+        monkeypatch.setattr(_native, "edits", lambda jobs: [(value, [0, 1])] if value else [None])
+        result = allocation.second_edit((first, [0, 1]), tags, 2)
+        assert result == (second if value == second else first, [0, 1])
+        attribution.validate(tags)
+        assert bool(tags.get("edits")) == (value == second)
+        if value == second:
+            assert [item["structure"] for item in tags["edits"]] == [first, second]
+            program(dict(origin=tags, structure=second))
+            with pytest.raises(ValueError, match="child"):
+                program(dict(origin=tags, structure=initial))
+            with pytest.raises(ValueError, match="ancestry"):
+                attribution.validate(dict(tags, edits=[{}, tags["edits"][1]]))
+            with pytest.raises(ValueError, match="receipt"):
+                attribution.validate(dict(tags, second_attempt=None))
+        else:
+            assert tags["second_attempt"]["fallback"]
+    assert allocation.counts["coordinated"] == 5
+    assert allocation.counts["chain_valid"] == 1
+    assert allocation.counts["chain_fallback"] == 4

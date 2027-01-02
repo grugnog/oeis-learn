@@ -6,22 +6,13 @@ use crate::identity;
 #[derive(Debug, PartialEq)]
 pub enum Action {
     Solver,
-    RecoveredSeat,
-    Deferred,
     Retry,
     Complete,
 }
 
-pub fn action(
-    outcome: &str,
-    constrained: bool,
-    full: bool,
-    proper_subset_available: bool,
-) -> Action {
+pub fn action(outcome: &str, proper_subset_available: bool) -> Action {
     match outcome {
-        "needs_solver" if !constrained => Action::Solver,
-        "needs_solver" if full => Action::Deferred,
-        "needs_solver" => Action::RecoveredSeat,
+        "needs_solver" => Action::Solver,
         "inconsistent" | "invalid_operation" | "resource_exhausted" if proper_subset_available => {
             Action::Retry
         }
@@ -221,16 +212,9 @@ mod bindings {
     }
 
     #[pyfunction]
-    fn fit_action(
-        outcome: &str,
-        constrained: bool,
-        full: bool,
-        proper_subset_available: bool,
-    ) -> &'static str {
-        match action(outcome, constrained, full, proper_subset_available) {
+    fn fit_action(outcome: &str, proper_subset_available: bool) -> &'static str {
+        match action(outcome, proper_subset_available) {
             Action::Solver => "solver",
-            Action::RecoveredSeat => "recovered",
-            Action::Deferred => "deferred",
             Action::Retry => "retry",
             Action::Complete => "complete",
         }
@@ -248,17 +232,10 @@ mod bindings {
 mod tests {
     use super::*;
     #[test]
-    fn fast_only_reservations_and_retry() {
-        assert_eq!(
-            action("needs_solver", true, false, false),
-            Action::RecoveredSeat
-        );
-        assert_eq!(action("needs_solver", true, true, true), Action::Deferred);
-        assert_eq!(action("needs_solver", false, true, true), Action::Solver);
-        assert_eq!(action("inconsistent", false, false, true), Action::Retry);
-        assert_eq!(
-            action("inconsistent", false, false, false),
-            Action::Complete
-        );
+    fn accepted_attempts_preserve_solver_and_retry() {
+        assert_eq!(action("needs_solver", true), Action::Solver);
+        assert_eq!(action("needs_solver", false), Action::Solver);
+        assert_eq!(action("inconsistent", true), Action::Retry);
+        assert_eq!(action("inconsistent", false), Action::Complete);
     }
 }

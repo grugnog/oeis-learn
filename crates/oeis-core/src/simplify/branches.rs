@@ -63,3 +63,13 @@ pub(super) fn drop_empty(p: &Pass, condition: &Expr) -> bool {
     // Unlike an unchosen arm, the statement condition is always evaluated.
     p.enabled("empty-branch") && p.total(condition)
 }
+
+// Unlike select, a statement discards both blocks once each contains no
+// observable operation. Its test still demands a separate totality proof.
+pub(super) fn drop_empty_in_loop(
+    p: &mut Pass,
+    condition: &Expr,
+    scope: &super::casts::LoopScope,
+) -> bool {
+    p.enabled("empty-branch") && scope.discard(p, condition)
+}

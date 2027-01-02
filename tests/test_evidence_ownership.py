@@ -402,3 +402,43 @@ def test_repair_replaces_only_the_owned_damaged_replica(stopped_publication, tmp
     bad.write_bytes(b"lost")
     with state.RecoveryPoints(directory).publication() as (head, owner):
         assert head == survivor and list(owner.evidence.records()) == expected
+
+
+def test_late_occurrence_conflict_rollback_and_lost_ack_preserve_proof(catalog, tmp_path, monkeypatch):
+    import zlib
+    from fixtures.admission import proposal
+    from fixtures.drivers import FittedReplay
+    from oeis_learn.compact import publication_transaction
+    from qualification_replay import effects, replay
+
+    root = catalog({"A000001": [(n, n) for n in range(-5, 40)]})
+    with FittedReplay(root, tmp_path / "evidence") as live:
+        live.guard_rewrites = False
+        first, = replay(live, [[proposal(1)]])
+        original = effects(live)
+        assert original and len(first) == 1
+        assert live.publisher.training().entry_ids == ["A000001"]
+        late = [proposal(2, "(program (return (add $index (int 0))))")]
+        with pytest.raises(ValueError, match="identity collision"):
+            with publication_transaction(live.db):
+                live.db.execute("UPDATE screen_roots SET identity=?", (zlib.compress(b"other"),))
+                live.enqueue(late)
+
+        def fail_release(*_):
+            raise OSError("lost reservation")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(live, "_store_visible", fail_release)
+            with pytest.raises(OSError, match="reservation"):
+                live.enqueue(late)
+        assert live.db.execute("SELECT count(*) FROM fitted_proposals").fetchone() == (1,)
+        assert effects(live) == original and not live.feedback_ready()
+
+        assert live.enqueue(late) == 0
+        # A connection can close after the writer commits but before the
+        # caller sees confirmation. The retry must not attach a second time.
+        assert live.enqueue(late) == 0
+        assert [p["cursor"] for rows, _ in live.deliveries() for p in rows] == [2]
+        assert live.db.execute("SELECT count(*) FROM fitted_proposals").fetchone() == (2,)
+        assert live.stats()["screen_attachments"] == 1 and effects(live) == original
+        assert live.publisher.training().entry_ids == ["A000001"]

@@ -6,6 +6,18 @@ FAILURES = ("rejected", "inconclusive")
 LIMITS = {"fuel_exhausted", "memory_exhausted"}
 
 
+# Counts describe observed effects. A limit can obscure a language error
+# without providing a counterexample to the rule.
+IMPACTS = {
+    "semantic": ("numeric_disagreement", "invalid_change"),
+    "lost": ("fuel_triggered", "memory_triggered"),
+    "recovered": ("fuel_resolved", "memory_resolved"),
+    "hidden": ("fuel_to_invalid", "memory_to_invalid", "invalid_to_fuel", "invalid_to_memory"),
+    "unresolved": ("dual_fuel", "dual_memory", "mixed_limits"),
+    "interrupted": ("worker_failure",),
+}
+
+
 def failure_reason(rewrite):
     """Bound the counters to outcome labels. Keep free-form details in history."""
     comparison = rewrite.get("comparison") or {}
@@ -79,4 +91,15 @@ def report(db):
             summary[key][subkey] = n
         else:
             summary[key] = n
+    current = db.execute("SELECT 1 FROM sqlite_schema WHERE name='evaluation_counts'").fetchone()
+    for channel, summary in result.items():
+        # A direct occurrence has no comparison row. Use the transaction's
+        # selection counter and keep old images without that counter unknown.
+        if current:
+            row = db.execute("SELECT n FROM evaluation_counts WHERE key=?",
+                             (f"rewrite.{channel}.selection_unchecked",)).fetchone()
+            summary["unchecked"] = row[0] if row else 0
+        for counters in (summary, *summary["by_rule"].values()):
+            counters["impact"] = {name: sum(counters["effects"].get(k, 0) for k in keys)
+                                  for name, keys in IMPACTS.items()}
     return result

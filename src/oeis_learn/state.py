@@ -1028,7 +1028,11 @@ class RecoveryPoints(CheckpointVerifier):
         with (verified_files(timing=self.timing, previous=self._writer_digests),
               self._select(generation, restoring=True, expected=expected,
                            projection=projection) as (row, owner, reasons, saved)):
-            db.restore_from(owner.db)
+            from . import consolidate
+            if owner.db.execute("PRAGMA user_version").fetchone() == (consolidate.PREVIOUS,):
+                consolidate.install_predecessor(self.root.parent, row, owner.db, db, projection)
+            else:
+                db.restore_from(owner.db)
             if templates := getattr(owner, "verified_templates", None):
                 # One use on the exact newly installed database. Any intervening
                 # change (including a separate connection) forces a fresh check.
@@ -1066,7 +1070,7 @@ def restore_retry_seed(bundle, seed_state):
     return hashlib.sha256(json.dumps(seed_state, separators=(",", ":")).encode()).hexdigest()
 
 
-def restore_allocation(bundle, summary, seed_state, archive_transfer=None):
+def restore_allocation(bundle, summary, seed_state, archive_transfer=None, *, study=None):
     """Recover the exact proposal streams before opening any fit queues.
 
     First activation of a historical publication uses a deterministic seed
@@ -1076,9 +1080,9 @@ def restore_allocation(bundle, summary, seed_state, archive_transfer=None):
 
     snapshot = (bundle or {}).get("allocation")
     if snapshot is None:
-        allocation = Allocation(hashlib.sha256(repr(seed_state).encode()).hexdigest())
+        allocation = Allocation(hashlib.sha256(repr(seed_state).encode()).hexdigest(), study=study)
     else:
-        allocation = Allocation.restore(snapshot)
+        allocation = Allocation.restore(snapshot, study=study)
         if (summary.get("allocation") != allocation.report()
                 or summary.get("discovery_policy") != allocation.identity):
             raise ValueError("incompatible proposal policy receipt")

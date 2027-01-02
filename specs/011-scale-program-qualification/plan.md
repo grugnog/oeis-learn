@@ -5,7 +5,10 @@
 **Input** [specs/011-scale-program-qualification/spec.md](spec.md) and the
 [paired workstation study](research.md#evidence-and-limits).
 
-**Status** Design directions agreed. [Implementation tasks](tasks.md) separate trials from adoption.
+**Status** CPU implementation and experiments on the study branch. See the
+[task record](tasks.md), [local evidence](trials.md) and [first device decision](device.md).
+The device and adoption reviews are outstanding. This plan records the
+original alternatives, including options the local evidence did not support.
 
 ## Summary
 

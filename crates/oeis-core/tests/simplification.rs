@@ -1105,3 +1105,177 @@ fn discovery_rules_preserve_previous_selection_and_apply_proven_reductions() {
         .iter()
         .any(|s| matches!(s.as_str(), "same-arm" | "repeated-term" | "invariant-store")));
 }
+
+fn loop_trial(source: &str, values: &[&str], names: &[&str]) -> simplify::Normalized {
+    let mut rules = simplify::discovery_rules();
+    rules.extend(names.iter().map(|s| s.to_string()));
+    let bound: Vec<_> = values.iter().map(|s| s.to_string()).collect();
+    normalize(source, &rules, Some(&bound)).unwrap()
+}
+
+const LOOP_TRIALS: [&str; 3] = ["loop-counter", "loop-range", "loop-bound"];
+
+#[test]
+fn loop_trials_preserve_order_and_existing_selection() {
+    let source = "(program (local $b0 bigint) (local $c0 control) (loop $c0 (to_control $index) (set $b0 (add (get $b0) (to_bigint (increment (get $c0)))))) (return $index))";
+    let control = loop_trial(source, &[], &[]);
+    assert_eq!(control.version, "typed-rewrite/v6");
+    assert!(control.structure.contains("(loop "));
+    let result = loop_trial(source, &[], &["loop-counter"]);
+    assert_eq!(result.version, "typed-rewrite/v7");
+    assert!(result.trace.iter().any(|s| s == "loop-counter"));
+    assert_eq!(
+        result.structure,
+        "(program (local $c0 control) (set $c0 (to_control $index)) (return $index))"
+    );
+    let both = loop_trial(source, &[], &LOOP_TRIALS);
+    let mut reversed = both.rules.clone();
+    reversed.reverse();
+    let again = normalize(source, &reversed, Some(&[])).unwrap();
+    assert_eq!(both.version, again.version);
+    assert_eq!(both.rules, again.rules);
+    assert_eq!(both.trace, again.trace);
+    assert_eq!(result.structure, both.structure);
+    assert_eq!(
+        loop_trial(&result.structure, &[], &LOOP_TRIALS).structure,
+        result.structure
+    );
+}
+
+#[test]
+fn loop_trials_recheck_nested_increments_and_eager_arms_per_binding() {
+    let source = "(program (local $c0 control) (local $c1 control) (loop $c0 (to_control $index) (set $c1 (select (true) (control 0) (increment (increment (to_control (param.get p0))))))) (return $index))";
+    for value in ["0", "2147483645"] {
+        let out = loop_trial(source, &[value], &["loop-range"]);
+        assert!(!out.structure.contains("(loop "));
+        assert!(out.trace.iter().any(|s| s == "loop-range"));
+        assert!(out.slot_map.is_empty());
+    }
+    for value in [
+        "-1",
+        "2147483646",
+        "2147483647",
+        "2147483648",
+        "99999999999999999999999999",
+    ] {
+        let out = loop_trial(source, &[value], &LOOP_TRIALS);
+        assert!(out.structure.contains("(loop "), "{value}");
+        assert_eq!(out.assignment.unwrap(), [value]);
+    }
+    let repeated = "(program (local $c0 control) (local $b0 bigint) (loop $c0 (to_control $index) (set $b0 (add (get $b0) (to_bigint (to_control $index))))) (return $index))";
+    assert!(!loop_trial(repeated, &[], &["loop-bound"])
+        .structure
+        .contains("(loop "));
+    // The same syntax may read a changed local. The first iteration below
+    // changes the value before the discarded conversion. It must still trap.
+    let changed = "(program (local $b0 bigint) (local $c0 control) (local $c1 control) (set $b0 $index) (loop $c0 (to_control (get $b0)) (set $b0 (sub (int 0) $index)) (set $c1 (to_control (get $b0)))) (return $index))";
+    assert!(loop_trial(changed, &[], &LOOP_TRIALS)
+        .structure
+        .contains("(loop "));
+}
+
+#[test]
+fn loop_trials_keep_live_exits_back_edges_and_overwritten_traps() {
+    use oeis_core::{lowering::lower, runtime::Runtime, GUEST};
+    let mut rt = Runtime::new(GUEST).unwrap();
+    let inputs = ["-2147483649", "-1", "0", "1", "2", "4", "2147483648"].map(String::from);
+    let cases = [
+        // The bound consumes the old counter before reset. The body sees
+        // only the active counter, including inside a nested loop.
+        ("(set $c0 (to_control $index)) (loop $c0 (get $c0) (loop $c1 (increment (get $c0)) (set $b0 (to_bigint (increment (get $c1))))))", "(to_bigint (get $c0))", false),
+        ("(set $c0 (control 1)) (loop $c0 (control 0) (set $b0 (to_bigint (to_control $index))))", "(to_bigint (get $c0))", false),
+        // A lazy arm must not turn a conditional conversion into an eager one.
+        ("(loop $c0 (control 1) (if (lt $index (int 0)) (then (set $c1 (increment (get $c0)))) (else (set $c1 (to_control $index)))))", "$index", true),
+        ("(loop $c0 (control 1) (set $c1 (to_control $index)) (set $c1 (control 1)))", "$index", true),
+        ("(loop $c0 (control 1) (set $c1 (increment (to_control $index))))", "$index", true),
+        // Both a loop-carried and a nested live-out use.
+        ("(loop $c0 (to_control $index) (loop $c1 (increment (get $c0)) (set $b0 (add (get $b0) (to_bigint (increment (get $c1)))))))", "(get $b0)", true),
+        ("(loop $c0 (to_control $index) (loop $c1 (increment (get $c0)) (set $b0 (to_bigint (increment (get $c1))))))", "(to_bigint (get $c1))", true),
+    ];
+    for (body, result, kept) in cases {
+        let source = format!("(program (local $b0 bigint) (local $c0 control) (local $c1 control) {body} (return {result}))");
+        let target = loop_trial(&source, &[], &LOOP_TRIALS);
+        assert_eq!(
+            target.structure.contains("(loop "),
+            kept,
+            "{}",
+            target.structure
+        );
+        let mut execute = |src: &str| {
+            rt.run(&lower(&parse(src, false).unwrap()).unwrap(), &inputs)
+                .unwrap()
+        };
+        assert_eq!(execute(&source), execute(&target.structure), "{source}");
+    }
+    // A second increment is unsafe for a MAX-trip loop, and a read after
+    // that loop sees MAX, not MAX-1. Check statically without running MAX trips.
+    let twice = "(program (local $c0 control) (local $c1 control) (loop $c0 (to_control (param.get p0)) (set $c1 (increment (increment (get $c0))))) (return $index))";
+    assert!(loop_trial(twice, &["2147483647"], &LOOP_TRIALS)
+        .structure
+        .contains("(loop "));
+    assert!(!loop_trial(twice, &["2147483646"], &LOOP_TRIALS)
+        .structure
+        .contains("(loop "));
+    let after = "(program (local $c0 control) (local $c1 control) (loop $c0 (to_control $index) (set $c1 (increment (get $c0)))) (set $c1 (increment (get $c0))) (return $index))";
+    assert!(loop_trial(after, &[], &LOOP_TRIALS)
+        .structure
+        .contains("(increment "));
+}
+
+#[test]
+fn seeded_counted_loops_preserve_each_definitive_answer() {
+    use oeis_core::{
+        comparison::{impact, Impact},
+        lowering::lower,
+        runtime::Runtime,
+        GUEST,
+    };
+    use std::collections::BTreeSet;
+    let inputs = ["-2147483648", "-1", "0", "1", "3", "12", "2147483648"].map(String::from);
+    let mut runtime = Runtime::new(GUEST).unwrap();
+    let mut exercised = BTreeSet::new();
+    for seed in 511..543 {
+        let source = rewrites::counted(seed);
+        for value in ["-1", "2147483646", "2147483647"] {
+            let mut observed = BTreeSet::new();
+            let package = |src: &str| {
+                let bound = src.replace("(param.get p0)", &format!("(int {value})"));
+                lower(&parse(&bound, false).unwrap()).unwrap()
+            };
+            let original = package(&source);
+            for arm in [
+                &LOOP_TRIALS[..1],
+                &LOOP_TRIALS[1..2],
+                &LOOP_TRIALS[2..],
+                &LOOP_TRIALS[..],
+            ] {
+                let result = loop_trial(&source, &[value], arm);
+                let used = result
+                    .trace
+                    .iter()
+                    .filter(|rule| LOOP_TRIALS.contains(&rule.as_str()))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                if used.is_empty() || !observed.insert(result.structure.clone()) {
+                    continue;
+                }
+                exercised.extend(used);
+                let mut before = original.clone();
+                let mut after = package(&result.structure);
+                for fuel in [16_000_000, 500] {
+                    before.rules.fuel = fuel;
+                    after.rules.fuel = fuel;
+                    let left = runtime.run(&before, &inputs).unwrap();
+                    let right = runtime.run(&after, &inputs).unwrap();
+                    for (a, b) in left.iter().zip(&right) {
+                        let effect = impact(a, b);
+                        assert!(matches!(effect, Impact::Equal | Impact::SameInvalid)
+                            || fuel == 500 && matches!(effect, Impact::DualExhaustion | Impact::Recovered | Impact::Hidden),
+                            "seed={seed} parameter={value} input={} fuel={fuel} {effect:?}: {source} -> {}",a.index,result.structure);
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(exercised, BTreeSet::from(LOOP_TRIALS.map(String::from)));
+}

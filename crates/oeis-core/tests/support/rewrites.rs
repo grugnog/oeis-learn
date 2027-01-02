@@ -51,3 +51,19 @@ pub fn program(mut seed: u64) -> String {
     assert_eq!(prefix.finish().unwrap(), writer.source);
     writer.source
 }
+
+/// Every scaffold includes a genuine loop proof opportunity and an
+/// independent live or fallible expression that must remain observable.
+pub fn counted(mut seed: u64) -> String {
+    let term = big(&mut seed, 1);
+    let extra = match next(&mut seed, 4) {
+        0 => "(increment (get $c0))",
+        1 => "(increment (increment (control 1)))",
+        2 => "(to_control $index)",
+        _ => "(increment (to_control (param.get p0)))",
+    };
+    let update = ["(get $b1)", "$index"][next(&mut seed, 2)];
+    let body =
+        format!("(set $b0 (add (get $b0) (to_bigint {extra}))) (set $b1 (add {term} (get $b1)))");
+    format!("(program (local $b0 bigint) (local $b1 bigint) (local $c0 control) (set $b0 (param.get p0)) (loop $c0 (to_control $index) {body}) (return {update}))")
+}

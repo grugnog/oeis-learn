@@ -542,9 +542,13 @@ GAUGES = ("pending", "pending_checks", "pending_layouts", "ready", "leased", "pa
           "pending_interrupted", "pending_worker_failure", "pending_storage_pressure",
           "pending_visible", "visible_bytes", "visible_age", "execution_bytes", "pending_execution_full",
           "pending_audits", "learning_step", "pending_repairs", "active_bytes",
+          "pending_recipients", "pending_screen_waiters", "assigned_recipients", "leased_peers",
+          "recipient_wait_ticks",
           "execution_owners", "idle_executions", "execution_target_bytes", "execution_overage_bytes")
 REVIEWS = ("completed", "remaining", "unavailable", "stale", "reserved")
 WORK = set("""guest_calls fuel positions pairs checked retries reused slices arrivals failed_fits
+screen_owners screen_attachments origin_jobs direct_calls turn_yields claims check_claims oldest_claims charged_ns
+empty_claims empty_claim_ns
 groups programs visible_recipients exclusions unresolved sparse spill_bytes pressure_events
 execution_full audits_deferred audits_finished resident_hits page_decodes page_write_bytes owner_probes reclaimed_bytes reclaim_passes live_spills
 comparison_guest_calls comparison_fuel sql_refill_items work_added work_removed work_parked work_reactivated work_discarded_parked replaced_groups original_successors
@@ -615,7 +619,12 @@ def band_delta(first, last):
 
 def counters_between(a, b):
     out = {}
+    same_session = a.get("claim_session") is not None and a["claim_session"] == b.get("claim_session")
     for key in a.keys() | b.keys():
+        # Idle polling is process-local. Durable qualification and learning
+        # counters can still be reconciled across a clean recovery.
+        if key in ("empty_claims", "empty_claim_ns") and not same_session:
+            continue
         if not work_key(key):
             continue
         old, new = a.get(key, 0), b.get(key)

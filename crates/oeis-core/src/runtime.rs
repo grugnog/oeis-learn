@@ -1,11 +1,13 @@
 //! Final WASM execution. Compiled code is reusable, an arena belongs to one input.
 mod budget;
 mod pages;
+mod trace;
 use crate::{
     identity,
     lowering::{validate_candidate, Lowered},
 };
 pub(crate) use budget::tiers;
+pub use budget::{Attempt, Grant, GrantPolicy, GrantRun, Priority, ProbeIssue};
 use dashu_int::{IBig, UBig};
 #[cfg(feature = "pyo3")]
 pub(crate) use pages::{PageStore, PRESSURE};
@@ -201,10 +203,11 @@ pub struct OwnerStats {
 #[derive(Default)]
 struct Ledger {
     stats: OwnerStats,
+    trace: Option<Box<trace::Trace>>,
     scope: Option<pages::Scope>,
     pages: Option<pages::Pages>,
     page_error: Option<String>,
-    retries: HashMap<String, Vec<(u64, Execution)>>,
+    retries: HashMap<String, std::collections::BTreeMap<u64, Execution>>,
     results: HashMap<String, Execution>,
     // Only interruptions can precede a completed same-budget execution.
     // Store their count, avoiding a growing list of identical errors.
@@ -274,6 +277,9 @@ impl ExecutionOwner {
             ));
         }
         let (result, fuel, called) = self.invoke(&mut ledger, index, self.prepared.rules.fuel);
+        if called {
+            ledger.trace_call(self.identity(), &result, self.base_fuel(), fuel, None);
+        }
         ledger.stats.calls += u64::from(called);
         ledger.stats.fuel_used = ledger.stats.fuel_used.saturating_add(fuel);
         if reusable(&result) {
