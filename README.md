@@ -239,9 +239,13 @@ A managed catalog must match `launch.json`.
 
 For a short [evaluation study](scripts/evaluation-study.md) add
 `--evaluation-study --mode system --warmup-seconds 90 --system-seconds 360`.
-The separate `evaluation.zip` includes program sources, assignments, sequence
-IDs and public b-file samples. Inspect it before sharing. Ordinary profiles
-keep their usual redacted archive.
+This runs two sequential private copies of the same checkpoint. The first
+resumes the backlog. The second pauses inherited checks, starts with fresh
+execution pages and requires zero rewrite comparisons throughout training.
+Each copy gets the specified warmup and measurement period. The combined
+`evaluation.zip` includes program sources, assignments, sequence IDs and
+public b-file samples. Inspect it before sharing. Ordinary profiles keep
+their usual redacted archive.
 
 The solver tables in `review.md` show how much worker time fell above
 each shorter deadline and which replies produced fits, full visible

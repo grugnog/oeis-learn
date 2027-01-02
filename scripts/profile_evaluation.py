@@ -40,11 +40,63 @@ def program(binding):
     return [binding["structure"], binding["assignment"], binding["executable"]["rules"]]
 
 
+def require_clone(state):
+    marker = state / ".profile-clone"
+    if marker.is_symlink() or not marker.is_file():
+        raise ValueError("The direct run requires a disposable profile clone")
+
+
+def comparison_counts(db):
+    # Count cached and visible decisions too. They need not execute a guest.
+    counts = dict(comparison_guest_calls=0, comparison_fuel=0, comparison_positions=0, visible_comparison_positions=0)
+    counts.update(db.execute("SELECT key,n FROM evaluation_counts WHERE key IN (?,?,?,?)", tuple(counts)))
+    counts["rewrite_counter_sum"] = db.execute(
+        "SELECT coalesce(sum(n),0) FROM rewrite_counts WHERE rule=''").fetchone()[0]
+    return counts
+
+
+def pause_backlog(archive):
+    """Suspend existing work before the first batch, preserving settled feedback and evidence."""
+    from oeis_learn.compact import publication_transaction
+    from oeis_learn.review import REPAIRS
+
+    require_clone(archive.root)
+    if archive.guard_rewrites or archive.compare_rewrites or archive.revoked:
+        raise ValueError("Direct profiling cannot bypass a rewrite guard or quarantine")
+    inbox = archive.service.inbox
+    if archive.db.execute("SELECT 1 FROM original_rechecks WHERE NOT completed LIMIT 1").fetchone():
+        raise ValueError("Direct profiling cannot suspend required original rechecks")
+    manual = inbox.execute("UPDATE requests SET requested='paused' WHERE requested='running' AND id!=?",
+                           (REPAIRS,)).rowcount
+    paused = collections.Counter()
+    released = 0
+    ledger = archive.ledger
+    with publication_transaction(archive.db):
+        # A saved retry pass may still promote older parked items. A fresh
+        # pause gives each a waiting tick beyond that pass's watermark.
+        while True:
+            ledger.refill_repair()
+            lease = ledger.claim("profile-pause")
+            if lease is None:
+                break
+            ledger.yield_work(lease, cursor=lease.cursor, reason="paused")
+            paused[lease.queue] += 1
+        # Include earlier suspensions. Leave every completed delivery in FIFO order.
+        for work, in archive.db.execute("SELECT work FROM visible_order WHERE delta IS NULL").fetchall():
+            released += archive._cancel_visible(work, unfinished=True) is not None
+        if archive.db.execute("SELECT 1 FROM work_items WHERE state!='parked' LIMIT 1").fetchone():
+            raise ValueError("Could not isolate inherited evaluation work")
+        if archive.db.execute("SELECT 1 FROM visible_order WHERE delta IS NULL LIMIT 1").fetchone():
+            raise ValueError("Unresolved inherited visible reservation")
+    return dict(paused=paused, released_reservations=released, paused_reviews=manual)
+
+
 class Study:
     """Use the normal native worker envelope and its existing service stamps."""
 
-    def __init__(self, out, stream, outcomes):
+    def __init__(self, out, stream, outcomes, *, direct=False):
         self.out = out
+        self.direct = direct
         self.csv = csv.writer(stream)
         self.csv.writerow(COLUMNS)
         self.jobs = {}
@@ -61,8 +113,19 @@ class Study:
         self.visible = archive.snapshot["visible"]
         self.policy = archive.rewrite_settings()
         self.begin = time.monotonic_ns()
-        for work_id, in archive.db.execute("SELECT id FROM work_items ORDER BY id").fetchall():
-            self.register(archive.ledger.get(work_id), inherited=True)
+        self.initial_counts = comparison_counts(archive.db)
+        self.scenario = dict(name="direct" if self.direct else "backlog", inherited=archive.ledger.stats(),
+                             initial_execution_bytes=archive.worker.executions.bytes())
+        self.scenario["inherited"]["recipient_checks"] = archive.db.execute(
+            "SELECT coalesce(sum(recipients),0) FROM work_load").fetchone()[0]
+        if self.direct:
+            if self.scenario["initial_execution_bytes"]:
+                raise ValueError("Direct run inherited execution pages")
+            self.scenario.update(pause_backlog(archive))
+        else:
+            for work_id, in archive.db.execute("SELECT id FROM work_items ORDER BY id").fetchall():
+                self.register(archive.ledger.get(work_id), inherited=True)
+        self.scenario["opening"] = archive.ledger.stats()
         self.open_ns = time.monotonic_ns() - self.begin
 
     def admission(self, start, count, action):
@@ -92,6 +155,8 @@ class Study:
         # Called only after a valid reply has been applied at the publication boundary.
         stamp = time.monotonic_ns()
         job = self.jobs.get(lease.work_id) or self.register(lease)
+        if self.direct and (job["mode"] != "direct" or reply.get("comparisons")):
+            raise ValueError("Unexpected comparison or inherited work in direct profile")
         work = job["id"]
         counts = reply["counts"]
         status = reply.get("status") or ("audit_done" if reply.get("audit_done") else "fallback")
@@ -111,10 +176,15 @@ class Study:
             job["deep"] = max(job.get("deep", case), case)
         self.observer_ns += time.monotonic_ns() - stamp
 
-    def save(self):
+    def save(self, db):
         # Keep all service totals. Bound only the code sample, mixing high-cost and ordinary work.
         if not hasattr(self, "before"):
             return
+        changes = {k: n - self.initial_counts[k] for k, n in comparison_counts(db).items()}
+        self.scenario["comparison_deltas"] = changes
+        write(self.out / "scenario.json", self.scenario)
+        if self.direct and any(changes.values()):
+            raise ValueError("Comparison counters changed during direct training")
         ids = {k for k, _ in self.cost.most_common(512)}
         for mode in ("direct", "guarded", "fallback", "maintenance"):
             candidates = [j["id"] for _, j in sorted(self.jobs.items()) if j["mode"] == mode]
@@ -133,22 +203,26 @@ class Study:
               long_slices=[entry for entry, _ in self.sources.most_common(128)]))
 
 
-def run(out, args):
+def run(out, scenario, args):
     from oeis_learn.cli import main
     from oeis_learn.evaluation import CurrentArchive
 
+    state = Path(args[args.index("--state")+1])
+    if scenario == "direct":
+        require_clone(state)
     with (
         (out / "slices.csv").open("x", newline="", buffering=1 << 20) as stream,
         (out / "outcomes.csv").open("x", newline="", buffering=1 << 20) as outcomes,
     ):
-        study = Study(out, stream, outcomes)
+        study = Study(out, stream, outcomes, direct=scenario == "direct")
         CurrentArchive.study = study
         try:
             status = main(args)
         finally:
             del CurrentArchive.study
         if not status:
-            study.save()
+            with readonly(state / "current.sqlite") as db:
+                study.save(db)
         return status
 
 
@@ -319,7 +393,7 @@ def ready_cost(db):
                 sqlite=sqlite3.sqlite_version)
 
 
-def finish(out, state, catalog, result):
+def finish(out, state, catalog, result, *, direct=False):
     # A failed diagnostic must not invalidate an otherwise usable interval.
     errors = {}
     selected = next(s for s in result["training"]["segments"] if s["selected"])
@@ -334,6 +408,8 @@ def finish(out, state, catalog, result):
         with readonly(state / "current.sqlite") as db:
             write(out / "closing.json", coverage(db))
             write(out / "ready.json", ready_cost(db))
+            if direct:
+                return
             evidence = replay_witnesses(db)
             write(out / "witnesses.json", evidence)
             counts = collections.Counter(c["status"] for c in evidence["cases"])
@@ -356,21 +432,52 @@ def finish(out, state, catalog, result):
         print(f"{k} | {v['slices']:,} replies, {v['service_ns']/1e9:,.1f} worker seconds", flush=True)
 
 
-def bundle(root):
-    """Publish only the explicit study payload. Never include stderr or raw progress logs."""
+def add_capture(target, name, root, summary):
+    info = dict(status=summary["passes"]["system"]["status"], source_verified=summary["source_verified"])
+    target.write(root / "review.zip", f"{name}/review.zip")
+    if "system" not in summary["results"]:
+        return info
+    result = summary["results"]["system"]
+    if result["scenario"]["name"] != name:
+        raise ValueError("Mislabeled evaluation study")
+    work = result["training"]
+    resources = result["resources"].get("measure", {})
+    counts = work.get("verification", {}).get("counters", {})
+    scenario = result["scenario"]
+    info.update(generation=result["before"]["generation"], model_version=result["before"]["model_version"],
+                session_comparisons=scenario["comparison_deltas"], paused=sum(scenario.get("paused", {}).values()),
+                initial_execution_bytes=scenario["initial_execution_bytes"],
+                workers=result["split"], active_seconds=work["active_seconds"], proposals=work["proposals"],
+                proposals_per_second=work["proposals_per_second"], steps_per_second=work["steps_per_second"],
+                check_service=work["occupancy"].get("check", {}).get("service"),
+                gpu_busy_percent=resources.get("gpu_busy_percent", {}).get("mean"),
+                mean_cpu_cores=resources.get("cores", {}).get("mean"),
+                **{k: counts.get(k) for k in ("checked", "new_eligible", "first_current", "first_historical",
+                                               "comparison_guest_calls", "comparison_fuel")})
     base = root / "attempts/system"
     attempt = json.loads((base / "selected.json").read_text())["number"]
     source = base / f"{attempt:04}" / "system"
+    for filename in ("sampling.json", "admission.json", "opening.json", "jobs.json", "outcomes.csv", "slices.csv",
+                     "closing.json", "ready.json", "witnesses.json", "sources.zip", "study.json", "direct.json",
+                     "scenario.json"):
+        if (source / filename).is_file():
+            target.write(source / filename, f"{name}/{filename}")
+    return info
+
+
+def bundle(root, captures):
+    """Publish only the explicit study payload. Never include stderr or raw progress logs."""
+    starting = [s["results"]["system"]["before"] for _, s in captures.values() if "system" in s["results"]]
+    if len(starting) == 2 and starting[0] != starting[1]:
+        raise ValueError("Evaluation runs recovered different checkpoints")
     path = root / "evaluation.zip"
     with zipfile.ZipFile(path.with_suffix(".tmp"), "w", compression=zipfile.ZIP_DEFLATED) as target:
-        target.write(root / "review.zip", "review.zip")
-        for name in ("sampling.json", "admission.json", "opening.json", "jobs.json", "outcomes.csv", "slices.csv",
-                     "closing.json", "ready.json", "witnesses.json", "sources.zip", "study.json", "direct.json"):
-            if (source / name).is_file():
-                target.write(source / name, name)
+        comparison = {name: add_capture(target, name, directory, summary)
+                      for name, (directory, summary) in captures.items()}
+        target.writestr("comparison.json", json.dumps(comparison, indent=2))
     path.with_suffix(".tmp").replace(path)
     print(f"Evaluation study including programs, sequence IDs and sampled public b-files in {path}", flush=True)
 
 
 if __name__ == "__main__":
-    sys.exit(run(Path(sys.argv[1]), sys.argv[2:]))
+    sys.exit(run(Path(sys.argv[1]), sys.argv[2], sys.argv[3:]))

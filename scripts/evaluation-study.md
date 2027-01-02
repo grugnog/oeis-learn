@@ -46,23 +46,32 @@ Position 100 is normally outside the visible prompt. Keep later observations ins
 
 ## One workstation capture
 
-Stop the writer cleanly and use this checkout. The profiler takes a shared lock, builds the checkout, checks its identity and the stopped source, and works on a private copy. It does not install the result or restart the live trainer.
+Stop the writer cleanly and use this checkout. The profiler holds the stopped source under a shared lock, builds one image and runs two sequential copies of the same checkpoint. Only one copy needs disk space at a time. Each gets 90 seconds of warmup plus any worker settling time, 360 active seconds of measurement and a verified final save. The live trainer stays stopped.
 
 ```bash
 OEIS_COMPARE_REWRITES=0 python3 scripts/profile-hip.py --mode system \
   --evaluation-study --warmup-seconds 90 --system-seconds 360 \
-  --output "$HOME/oeis-evaluation-$(git rev-parse --short HEAD)"
+  --output "$HOME/oeis-evaluation-pair-$(git rev-parse --short HEAD)"
 ```
 
-Reuse that output path for the same stopped source and settings. A new source or changed settings need a fresh path. To run production from this checkout afterwards, use `OEIS_COMPARE_REWRITES=0 ./scripts/run-hip.sh --rebuild --detach` for each launch. The managed image pin stays unchanged. This is an interval study. A limited representativeness label is normal. It permits a window with no new proposals after workers settle because that is one of the outcomes under investigation.
+| Scenario | Work at startup | Treatment of new fits |
+|---|---|---|
+| `backlog` | Ordinary recovery including queued checks, paired audits and caches | Follows the command above. New fits qualify directly. |
+| `direct` | Park inherited evaluations, release unfinished visible reservations and suspend optional maintenance on the clone. Keep earned feedback, model, optimizer, queued fits, archive and result cache. | Qualify the simplified executable independently for every matching recipient. Disable paired checks even if launch settings enable them. |
 
-The regular `review.zip` stays redacted. The optional `evaluation.zip` contains it plus programs, constants, OEIS IDs, raw public sequence samples and diagnostic measurements. Inspect it before sharing. It excludes weights, the state database, raw logs and arbitrary paths.
+Paused work still owns its saved execution pages. The earlier training log showed 9.2 GiB retained, enough to throttle intake even with no service for old work. The direct copy starts with an empty disposable `executions.sqlite` and warms it normally. Both scenarios use the same worker policy and settle independently. The difference measures the effect of starting free of the prior workload and its cache pressure. It cannot isolate the cost of a single rule or establish sustained throughput.
+
+The direct pass refuses to override a rewrite quarantine or required repair. It checks for zero paired guest calls, fuel, positions and changes to comparison records across the whole session, including warmup and shutdown. Its pending counts can include parked items. Use runnable counts and the opening snapshot in `scenario.json` when interpreting them.
+
+Repeat the command with the same output path to resume a stopped study. Verified attempts are reused independently. A new source or changed settings need a fresh path. A limited representativeness label is normal for this interval study. A settled window with no new proposals is itself a useful result. To resume production from this checkout afterwards, use `OEIS_COMPARE_REWRITES=0 ./scripts/run-hip.sh --rebuild --detach` for each launch. The managed image pin stays unchanged and production continues its own backlog.
+
+Share the single top-level `evaluation.zip` after inspection. It contains `comparison.json` with per-window metrics and separate `backlog/` and `direct/` folders. Each folder includes a redacted `review.zip` plus programs, constants, OEIS IDs, public sequence samples and measurements. It excludes weights, the state database, raw logs and arbitrary paths.
 
 * `study.json` selects the same monotonic interval as the report. `slices.csv` gives per-reply service time, queue age, work, lane, positions, pairs, fuel, tier events and execution page traffic. The timestamp is at coordinator observation. It can differ slightly from outer transaction completion. A slice can contain several checks or part of one. Missing stamps are counted.
 * `jobs.json` separates inherited work from jobs first seen in this process. A newly seen fallback can descend from a guarded request. `new_direct` identifies direct intake. Check its service share before making throughput claims. The code sample mixes the 512 most costly jobs with up to 1,024 per mode in work-hash order. `sampling.json` records the observer cost and projection identity.
 * `admission.json` records one-second buckets of ready-query and enqueue calls, attempted item counts, duration and rejection reason. `ready.json` compares exact and capped counts on the stopped private database. The cap of 97 is a diagnostic for the default backlog threshold. Preserve true counts for reporting, larger worker splits and other consumers.
 * `opening.json` and `closing.json` give distinct current structures and feedback per entry. `outcomes.csv` links each settled recipient, matched prefix, stop reason and eligibility to a slice by work and observation time. Join to the opening counts to test different coverage priorities without querying SQLite during service. Multiple recipients can share one service interval. Those files span the whole session, including warmup and shutdown. `sources.zip` contains a byte-limited, digest-checked sample of original b-files for offline replay. It favors long slices and includes shallow and deep outcomes. A sample omission never changes training.
-* After timing, `witnesses.json` checks archived first differences against the pinned guest. `direct.json` replays a small panel of selected programs twice in one owner process without paired comparisons. It measures the first visible slice, immediate repeat reuse and the first independent qualification slice for up to 64 matching recipients. These component measurements omit the durable verdict cache and scheduling. The panel stops admitting examples after about 45 seconds or 48 distinct executions. Capture errors and limited coverage are reported separately.
+* After timing, only the backlog pass checks archived first differences against the pinned guest in `witnesses.json`. In each folder `direct.json` records a small panel of selected programs replayed twice in one owner process without paired comparisons. It measures the first visible slice, immediate repeat reuse and the first independent qualification slice for up to 64 matching recipients. These component measurements omit the durable verdict cache and scheduling. The panel stops admitting examples after about 45 seconds or 48 distinct executions. Capture errors and limited coverage are reported separately.
 
 ## What to test next
 

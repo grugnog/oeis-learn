@@ -67,6 +67,35 @@ def test_schedule_resume_partial_and_damage(tmp_path, profile_cli):
         execute(tmp_path, manifest(dict(schedule=plan, different=True)), tools, run)
 
 
+@pytest.mark.parametrize("device", ["cpu", "hip"])
+def test_direct_system_invocation_overrides_burn_in_and_maintenance(profile_cli, tmp_path, monkeypatch, device):
+    from argparse import Namespace
+
+    monkeypatch.setenv("OEIS_COMPARE_REWRITES", "1")
+    monkeypatch.setenv("OEIS_MAINTENANCE", "follow")
+    monkeypatch.setenv("OEIS_AUTO_WORKERS", "1")
+    for lane in profile_cli.FIXED_WORKERS:
+        monkeypatch.delenv("OEIS_" + lane.upper() + "_WORKERS", raising=False)
+    for direct in (False, True):
+        args = Namespace(device=device, output=tmp_path, render_node="/dev/dri/renderD128", system_seconds=360,
+                         warmup_seconds=90, evaluation_study=True, direct_only=direct)
+        command, _ = profile_cli.invocation(args, "system", tmp_path, tmp_path, "build", "image")
+        assert "--auto-workers" in command and "--evaluation-study" in command
+        assert ("--direct-only" in command) == direct
+        assert ("--compare-rewrites" in command) != direct
+        assert "--guard-rewrites" not in command
+        assert command[command.index("--maintenance") + 1] == ("off" if direct else "follow")
+
+
+def test_direct_clone_skips_only_execution_pages_and_sidecars(profile_cli):
+    files = dict.fromkeys(["cache.sqlite", "requests.sqlite", "prompts/index", "recovery/executions.sqlite",
+                           "executions.sqlite", "executions.sqlite-shm", "executions.sqlite-wal",
+                           "executions.sqlite-journal"], {"size": 10})
+    direct = profile_cli.clone_inventory(files, direct=True)
+    assert set(direct) == {"cache.sqlite", "requests.sqlite", "prompts/index", "recovery/executions.sqlite"}
+    assert len(profile_cli.clone_inventory(files, direct=False)) == len(files) == 8
+
+
 def test_blocked_schedule_and_space(tmp_path, profile_cli, monkeypatch):
     import profile_capture as c
 

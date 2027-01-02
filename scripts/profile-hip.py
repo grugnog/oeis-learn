@@ -3,6 +3,7 @@
 
 import argparse
 from contextlib import suppress
+from functools import partial
 import hashlib
 import json
 import os
@@ -267,7 +268,8 @@ def capture(args, options):
             (out / "samples.jsonl").open("w") as stream:
         cmd, env = command(kind, out, args.seconds, hip, log)
         if getattr(args, "evaluation_study", False):
-            cmd = [sys.executable, "-u", str(TOOLS / "profile_evaluation.py"), str(out)]
+            scenario = "direct" if args.direct_only else "backlog"
+            cmd = [sys.executable, "-u", str(TOOLS / "profile_evaluation.py"), str(out), scenario]
         if kind == "system" and args.ordinary_timing == "summary":
             env["OEIS_PHASE_TIMING"] = "summary"
         samples = report.Samples(stream, state, args.render_node if hip else None)
@@ -464,9 +466,13 @@ def capture(args, options):
             result["limitations"].append("py-spy unavailable")
     if getattr(args, "evaluation_study", False):
         import profile_evaluation
-        note("Collecting evaluation samples and replaying witnesses after measurement")
+        result["scenario"] = json.loads((out / "scenario.json").read_text())
+        if result["scenario"]["name"] != scenario:
+            raise ValueError("Wrong evaluation scenario")
+        note(f"Collecting {scenario} samples after measurement")
         try:
-            profile_evaluation.finish(out, state, Path(options[options.index("--catalog")+1]), result)
+            profile_evaluation.finish(out, state, Path(options[options.index("--catalog")+1]), result,
+                                      direct=args.direct_only)
         except Exception as error:
             import traceback
             traceback.print_exc()
@@ -528,7 +534,7 @@ def source_files(state, *, current=None):
     return catalog, files
 
 
-def learner_options(state, catalog, device, settled=None):
+def learner_options(state, catalog, device, settled=None, *, direct=False):
     options = ["--state", str(state), "--catalog", str(catalog), "--device", device, "--log-progress",
                "--proposal-batch-size", os.getenv("OEIS_PROPOSAL_BATCH_SIZE") or "64",
                "--training-batch-size", os.getenv("OEIS_TRAINING_BATCH_SIZE") or "32"]
@@ -542,10 +548,13 @@ def learner_options(state, catalog, device, settled=None):
         if backend != "device" or variant not in ("compiled", "rust-expanded-graph", "triton-fused-graph"):
             raise ValueError("OEIS_WRITER_VARIANT requires a supported device writer")
         options += ["--writer-variant", variant]
-    for name in ("solver-fit-seconds", "review-workers", "review-bytes", "maintenance"):
+    for name in ("solver-fit-seconds", "review-workers", "review-bytes"):
         if value := os.getenv("OEIS_" + name.upper().replace("-", "_")):
             options += ["--" + name, value]
-    compare = os.getenv("OEIS_COMPARE_REWRITES") or "0"
+    maintenance = "off" if direct else os.getenv("OEIS_MAINTENANCE")
+    if maintenance:
+        options += ["--maintenance", maintenance]
+    compare = "0" if direct else os.getenv("OEIS_COMPARE_REWRITES") or "0"
     if compare == "1":
         options.append("--compare-rewrites")
     elif compare == "matches":
@@ -606,8 +615,11 @@ def invocation(args, kind, clone, catalog, revision, image, settled=None):
         duration = args.rocm_seconds if kind == "training" else getattr(args, kind + "_seconds")
         inner = ["--mode", kind, "--seconds", str(duration), "--warmup-seconds", str(args.warmup_seconds),
                  "--ordinary-timing", getattr(args, "ordinary_timing", "summary"), "--render-node", args.render_node]
+    direct = getattr(args, "direct_only", False)
     if getattr(args, "evaluation_study", False):
         inner.append("--evaluation-study")
+        if direct:
+            inner.append("--direct-only")
     spy = None
     if kind == "python":
         spy = args.spy if hasattr(args, "spy") else find_spy()
@@ -620,7 +632,7 @@ def invocation(args, kind, clone, catalog, revision, image, settled=None):
         if spy:
             env["PATH"] = f"{spy.parent}:{env['PATH']}"
         return [sys.executable, __file__, *inner, "--output", str(args.output / kind), "--",
-                *learner_options(clone, catalog, "cpu", settled)], env
+                *learner_options(clone, catalog, "cpu", settled, direct=direct)], env
     cmd = ["podman", "--runtime=crun", "run", "--rm", "--init", "--userns=keep-id", "--group-add=keep-groups",
            "--network=none", "--device", "/dev/kfd", "--device", args.render_node,
            "-e", f"OEIS_CODE_REVISION={revision}", "-e", f"OEIS_IMAGE_DIGEST=sha256:{image}"]
@@ -654,7 +666,17 @@ def invocation(args, kind, clone, catalog, revision, image, settled=None):
             mount(spy, "/opt/py-spy")
             cmd += ["-e", "OEIS_PY_SPY=/opt/py-spy"]
     return [*cmd, "--entrypoint", "python3", image, "/tools/profile-hip.py", *inner,
-            "--output", f"/report/{kind}", "--", *learner_options("/state", "/catalog", "hip", settled)], env
+            "--output", f"/report/{kind}", "--",
+            *learner_options("/state", "/catalog", "hip", settled, direct=direct)], env
+
+
+def clone_inventory(files, *, direct):
+    if not direct:
+        return files
+    # Paused owners still pin derived pages. Carrying their spill into
+    # the fresh queue would throttle intake even with no inherited service.
+    scratch = {"executions.sqlite" + suffix for suffix in ("", "-shm", "-wal", "-journal")}
+    return {path: record for path, record in files.items() if path not in scratch}
 
 
 def prepare(state, files, temp):
@@ -686,7 +708,7 @@ def collect(args):
     state, out = args.state.expanduser().absolute(), args.output
     selected = source_catalog(state)
     catalog = (args.catalog or selected).expanduser().absolute()
-    settings = learner_options(state, catalog, args.device)
+    studying = getattr(args, "evaluation_study", False)
     if (state / "launch.json").exists() and selected.resolve() != catalog.resolve():
         raise ValueError("Managed catalog differs from requested catalog")
     with host.locked(state, catalog, out):
@@ -699,9 +721,9 @@ def collect(args):
             active, files = source_files(state, current=current)
             if selected != active:
                 raise ValueError("Managed selection changed before profile lock")
-            return host.source_identity(state, catalog, files, current=current), files
+            return host.source_identity(state, catalog, files, current=current)
 
-        identity, files = inspect_source()
+        identity = inspect_source()
         total = sum(f["size"] for f in identity["files"].values())
         # A new writer database, plus the next sealed work and learner pair.
         publication = identity["publication"]
@@ -724,12 +746,11 @@ def collect(args):
                 raise ValueError("Selected render device or KFD is inaccessible")
             with suppress(OSError):
                 runtime["driver"] = Path("/sys/module/amdgpu/version").read_text().strip()
-        profile = host.manifest(dict(revision=revision, image=image, runtime=runtime, source=identity,
-                                     script_digest=host.files_digest(TOOLS, TOOLS.glob("profile*.py")),
-                                     options=settings, schedule=kinds, timing=args.ordinary_timing,
-                                     evaluation_study=getattr(args, "evaluation_study", False),
-                                     warmup=args.warmup_seconds, counters=args.pmc, render_node=args.render_node,
-                                     durations={k: getattr(args, k+"_seconds") for k in ("system","python","native","rocm")}))
+        inputs = dict(revision=revision, image=image, runtime=runtime, source=identity,
+                      script_digest=host.files_digest(TOOLS, TOOLS.glob("profile*.py")),
+                      schedule=kinds, timing=args.ordinary_timing, evaluation_study=studying,
+                      warmup=args.warmup_seconds, counters=args.pmc, render_node=args.render_node,
+                      durations={k: getattr(args, k+"_seconds") for k in ("system","python","native","rocm")})
         tools = {}
         args.spy = None
         if "python" in kinds:
@@ -745,11 +766,12 @@ def collect(args):
                 with suppress(OSError):
                     tools["native"]["paranoid"] = Path("/proc/sys/kernel/perf_event_paranoid").read_text().strip()
 
-        def run(attempt, split, results):
+        def run(attempt, split, results, *, direct):
             kind = attempt.record["kind"]
             note(f"{kind} | attempt {attempt.number}, elapsed {time.monotonic()-start:.0f}s")
             local = argparse.Namespace(**vars(args))
             local.output = attempt.path
+            local.direct_only = direct
             if kind == "native" and not tools.get(kind):
                 return dict(limitations=["perf unavailable"], perf={"reason":"tool"})
             if kind == "calibration":
@@ -764,40 +786,55 @@ def collect(args):
                 shutil.copyfile(shape, attempt.path / "shapes.json")
                 cmd, env = invocation(local, kind, None, catalog, revision, image)
                 return host.supervise(cmd, env, attempt, start, floor, note)
-            host.space(out, total + reserve)
+            inventory = clone_inventory(identity["files"], direct=direct)
+            host.space(out, sum(item["size"] for item in inventory.values()) + reserve)
             with tempfile.TemporaryDirectory(prefix=".profile-", dir=out.parent) as temp:
                 clone = Path(temp)
-                elapsed = prepare(state, files, clone)
-                copies = [clone / f.relative_to(state) for f in files]
-                if identity["files"] != host.files_digest(clone, copies):
+                elapsed = prepare(state, [state / path for path in inventory], clone)
+                if inventory != host.files_digest(clone, [clone / path for path in inventory]):
                     raise ValueError("Copy differs from source")
                 cmd, env = invocation(local, kind, clone, catalog, revision, image, split)
                 result = host.supervise(cmd, env, attempt, start, reserve, note)
                 return dict(result, prepare_s=elapsed)
 
+        # Independent system captures let auto-sizing react to each workload.
+        # The lock, source identity and image span both. Clones never overlap.
+        captures = {}
         try:
-            summary = host.execute(out, profile, tools, run)
+            for scenario in (("backlog", "direct") if studying else ("ordinary",)):
+                direct = scenario == "direct"
+                root = out / "direct" if direct else out
+                options = learner_options(state, catalog, args.device, direct=direct)
+                settings = dict(inputs, options=options)
+                if studying:
+                    note(f"Evaluation study | {scenario} | starting from the stopped checkpoint")
+                    settings["scenario"] = scenario
+                summary = host.execute(root, host.manifest(settings), tools, partial(run, direct=direct))
+                captures[scenario] = (root, summary)
+                if summary["cancelled"]:
+                    break
         finally:
             try:
-                verified = inspect_source()[0] == identity
+                verified = inspect_source() == identity
             except (ValueError, OSError, subprocess.SubprocessError):
                 verified = False
-        summary.update(source_verified=verified, revision=revision, image=image, runtime=runtime,
-                       input_bytes=total, device=args.device, tool_availability=tools,
-                       clock_ticks=os.sysconf("SC_CLK_TCK"), elapsed_s=time.monotonic()-start)
-        if not verified:
-            summary["errors"]["source"] = "Source changed or could not be verified"
-        host.write(out / "summary.json", summary)
-        profile_review.export(out, summary)
-        if getattr(args, "evaluation_study", False) and "system" in summary["results"]:
+        for root, summary in captures.values():
+            summary.update(source_verified=verified, revision=revision, image=image, runtime=runtime,
+                           input_bytes=total, device=args.device, tool_availability=tools,
+                           clock_ticks=os.sysconf("SC_CLK_TCK"), elapsed_s=time.monotonic()-start)
+            if not verified:
+                summary["errors"]["source"] = "Source changed or could not be verified"
+            host.write(root / "summary.json", summary)
+            profile_review.export(root, summary)
+            status = "failed" if summary["errors"] else "interrupted" if summary["cancelled"] else (
+                "limited" if any(v["status"] == "limited" for v in summary["passes"].values()) else "completed")
+            note(f"Review {status} | inspect {root / 'review.md'} before sharing {root / 'review.zip'}")
+        if studying:
             import profile_evaluation
-            profile_evaluation.bundle(out)
-        status = "failed" if summary["errors"] else "interrupted" if summary["cancelled"] else (
-            "limited" if any(v["status"] == "limited" for v in summary["passes"].values()) else "completed")
-        note(f"Review {status} | inspect {out / 'review.md'} before sharing {out / 'review.zip'}")
-        if summary["cancelled"]:
+            profile_evaluation.bundle(out, captures)
+        if any(s["cancelled"] for _, s in captures.values()):
             raise SystemExit(130)
-        if summary["errors"]:
+        if any(s["errors"] for _, s in captures.values()):
             raise SystemExit(1)
 
 
@@ -851,7 +888,9 @@ def main():
     parser.add_argument("--warmup-seconds", type=int, help="per pass after recovery, default 300")
     parser.add_argument("--system-seconds", type=int, default=3900)
     parser.add_argument("--evaluation-study", action="store_true",
-                        help="system pass only. Also export programs, recipient IDs and sampled public b-files")
+                        help="two private system runs with and without inherited work, exporting programs, "
+                             "recipient IDs and sampled public b-files")
+    parser.add_argument("--direct-only", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--python-seconds", type=int, default=120)
     parser.add_argument("--native-seconds", type=int, default=60)
     parser.add_argument("--ordinary-timing", choices=("off", "summary"), default="summary")
@@ -865,6 +904,8 @@ def main():
     args.output = args.output.expanduser().absolute()
     if args.evaluation_study and (args.mode != "system" or args.ordinary_timing != "summary" or args.calibrate):
         parser.error("--evaluation-study requires --mode system and summary timing")
+    if args.direct_only and not (args.evaluation_study and options):
+        parser.error("--direct-only is internal to the two-run evaluation study")
     if args.warmup_seconds is None:
         args.warmup_seconds = 0 if options else 300
     if args.warmup_seconds < 0 or min(args.system_seconds, args.python_seconds, args.native_seconds, args.rocm_seconds) <= 0:
