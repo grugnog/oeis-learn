@@ -2,6 +2,9 @@
 
 from collections import Counter, defaultdict
 from contextlib import closing, contextmanager, suppress
+from functools import cache
+import csv
+import gzip
 import hashlib
 import json
 import math
@@ -12,6 +15,7 @@ import sqlite3
 import stat
 import statistics
 import time
+
 
 if __package__:
     from . import profile_workload as workload
@@ -37,19 +41,70 @@ def summarize(samples):
     return {k: distribution(v) for k, v in series.items()}
 
 
-def footprint(state):
+@contextmanager
+def trace_evaluations(path):
+    """One private stream per detailed coordinator. Do not retain program or recipient IDs."""
+    from oeis_learn.evaluation import CurrentArchive
+
+    salt = os.urandom(16)
+    with gzip.open(path, "xt", encoding="utf8", newline="", compresslevel=1) as stream:
+        writer = csv.writer(stream)
+        writer.writerow(("queue", "work", "epoch", "cursor", "sent_ns", "queue_ns", "worker_ns", "commit_ns"))
+
+        def observe(lease, sent, queued, service, committed):
+            work = hashlib.blake2b(lease.work_id.encode(), key=salt, digest_size=12).hexdigest()
+            writer.writerow((lease.queue, work, lease.epoch, lease.cursor, sent, queued, service, committed))
+
+        if CurrentArchive.slice_observer is not None:
+            raise ValueError("Evaluation timing already active")
+        CurrentArchive.slice_observer = staticmethod(observe)
+        try:
+            yield
+        finally:
+            del CurrentArchive.slice_observer
+
+
+def slice_costs(path, start, end):
+    """Match completions to the same right-closed window as the work counters."""
+    result = defaultdict(Counter)
+    with gzip.open(path, "rt", encoding="utf8", newline="") as stream:
+        for row in csv.DictReader(stream):
+            committed = int(row["commit_ns"])
+            if not start < committed <= end:
+                continue
+            sent, queued, service = (int(row[k]) for k in ("sent_ns", "queue_ns", "worker_ns"))
+            lag = committed - sent - queued - service
+            if min(queued, service, lag) < 0 or row["queue"] not in workload.QUEUES:
+                raise ValueError("Invalid evaluation slice")
+            out = result[row["queue"]]
+            out.update(count=1, continued=int(row["cursor"] != "0"), carried_in=int(sent < start),
+                       queue_ns=queued, worker_ns=service, completion_to_commit_ns=lag)
+            for name, value in (("max_worker_ns", service), ("max_queue_ns", queued), ("max_to_commit_ns", lag)):
+                out[name] = max(out[name], value)
+    return dict(result)
+
+
+def footprint(state, *, inventory=True):
     sizes = Counter()
     for base, dirs, files in os.walk(state, followlinks=False):
         relative = Path(base).relative_to(state)
         if not relative.parts:
-            dirs[:] = [name for name in dirs if name in ("history", "recovery", "prompts")]
+            dirs[:] = [name for name in dirs if inventory and name in ("history", "recovery", "prompts")]
         for name in files:
             with suppress(FileNotFoundError):
                 info = (Path(base) / name).lstat()
                 if not stat.S_ISREG(info.st_mode):
                     continue
                 size = info.st_size
-                sizes["state_bytes"] += size
+                if inventory:
+                    sizes["state_bytes"] += size
+                if name.endswith(".parquet"):
+                    sizes["parquet_bytes"] += size
+                    sizes["parquet_files"] += 1
+                elif name.endswith(".pack"):
+                    sizes["packed_bytes"] += size
+                elif name.endswith(".idx"):
+                    sizes["range_index_bytes"] += size
                 if relative.parts and relative.parts[0] in ("recovery", "prompts"):
                     sizes[relative.parts[0] + "_bytes"] += size
                 if name.endswith("-wal"):
@@ -187,12 +242,18 @@ class Samples:
         self.device = Path("/sys/class/drm") / Path(render).name / "device" if render else None
         self.previous = {}
         self.threads = {}
-        self.clock = self.host = self.stage = None
+        self.clock = self.host = self.stage = self.inventory_ns = None
         self.rows = defaultdict(list)
 
     def take(self, stage, roles, gap):
         now = time.monotonic_ns()
-        metrics = capacity(self.device) | footprint(self.state)
+        # Avoid re-statting every immutable shard at the process sampling rate.
+        inventory = self.stage != stage or self.inventory_ns is None or now-self.inventory_ns >= 60_000_000_000
+        if inventory:
+            self.inventory_ns = now
+        metrics = footprint(self.state, inventory=inventory)
+        metrics["footprint_ns"] = time.monotonic_ns() - now
+        metrics.update(capacity(self.device))
         cpus = {row[0]: list(map(int, row[1:9])) for row in map(str.split, Path("/proc/stat").read_text().splitlines())
                 if row and row[0].startswith("cpu")}
         ticks = cpus["cpu"]
@@ -372,7 +433,11 @@ def training(rows, *, windows=None):
     result["timeline"] = []
     for a, b in zip(rows, rows[1:]):
         w = benchmark_window(a, b)
-        result["timeline"].append(dict(start_ns=a["monotonic_ns"], end_ns=b["monotonic_ns"],
+        current = b.get("verification", {})
+        verification = workload.counters_between(a["verification"], current) if "verification" in a else {}
+        verification.update({k: current[k] for k in workload.GAUGES if k in current})
+        result["timeline"].append(dict(verification=verification, pending_generation=b.get("pending_generation"),
+                                       start_ns=a["monotonic_ns"], end_ns=b["monotonic_ns"],
                                        position=b.get("profile_position", {}),
                                        flow=delta(a.get("profile_flow", {}), b.get("profile_flow", {})),
                                        proposals_s=w["proposals_per_second"], steps_s=w["steps_per_second"],
@@ -389,6 +454,10 @@ def training(rows, *, windows=None):
             result[key] = phases(a, b, key)
         result["input_gaps"] = b["input_gaps"] - a["input_gaps"]
         result["counters"] = delta(a["counters"], b["counters"])
+        # Outstanding originals describe the end of the window. A successful
+        # retry may reduce this gauge even while the cumulative counters rise.
+        result["counters"].update({k: n for k, n in b["counters"].items()
+                                   if k.startswith("checkpoint_outstanding_")})
         result["calls"] = {
             name: histogram_delta(a.get("calls", {}).get(name, {}).get("bins", [0]*64), hist["bins"])
             for name, hist in b.get("calls", {}).items()}
@@ -400,7 +469,11 @@ def training(rows, *, windows=None):
         result["startup"].update({k: v for k, v in a["counters"].items() if k.startswith("recovery_")})
         result["startup"]["deserialize_calls"] = a["counters"].get("calls.deserialize_bundle")
         result["residual_ns"] = round(result["active_seconds"]*1e9)-sum(t[0] for t in result["phase_ns"].values())
-        result["publications"] = [p for p in b.get("publications", []) if p["end_ns"] >= first["monotonic_ns"]]
+        # A capture can precede this window and settle inside it. Retain
+        # the newest observed state even if the last sample evicted the cut.
+        result["publications"] = list({p["generation"]: p for row in rows
+            for p in row["coordinator_timing"].get("publications", [])
+            if p.get("settled_ns", p["end_ns"]) >= first["monotonic_ns"] or p.get("outcome") == "pending"}.values())
         result["updates"] = list({u["batch"]: u for r in rows for u in r["coordinator_timing"].get("updates", [])
                                   if u["end_ns"] >= first["monotonic_ns"]}.values())
         result["pauses"] = [r["coordinator_timing"]["longest_input_gap"] for r in rows[1:]
@@ -1254,3 +1327,225 @@ def kineto(path, window):
         updates.append(u)
     result["training"] = dict(stats, memory=memory, updates=updates, partial=window["partial"])
     return result
+
+
+def storage_categories_path():
+    """Find the pure labels without importing the learner or native solver."""
+    local = Path(__file__).resolve().parents[1] / "src/oeis_learn/storage_categories.py"
+    if local.is_file():
+        return local
+    # A profiling guest mounts only scripts and has a wheel installed.
+    from importlib.util import find_spec
+
+    spec = find_spec("oeis_learn")
+    for folder in spec.submodule_search_locations if spec is not None else ():
+        candidate = Path(folder) / "storage_categories.py"
+        if candidate.is_file():
+            return candidate
+    raise ValueError("storage accounting requires the matching wheel or checkout")
+
+
+@cache
+def _categories():
+    from runpy import run_path
+
+    return run_path(str(storage_categories_path()))
+
+
+def storage_category(role, parts):
+    return _categories()["storage_category"](role, parts)
+
+
+def storage_cut(roots, work=None, *, pins=None):
+    """Full stopped cut. First declared owner wins across overlapping roots."""
+    seen, volumes = set(), {}
+    aliases = links = vanished = allocated = logical = 0
+    # Distinguish an empty verified set from an unavailable inventory.
+    pinned = set()
+    for path in pins or ():
+        path = Path(path)
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("missing or indirect pinned file")
+        info = path.stat()
+        pinned.add((info.st_dev, info.st_ino))
+
+    def fail(error):
+        nonlocal vanished
+        if isinstance(error, FileNotFoundError):
+            vanished += 1
+            return
+        raise error
+
+    for role, root in roots.items():
+        root = Path(root)
+        if root.is_symlink() or not root.is_dir():
+            raise ValueError(f"missing or indirect {role} directory")
+        for path, info in _categories()["inventory_entries"](root, fail):
+            if info is None:
+                links += 1
+                continue
+            identity = info.st_dev, info.st_ino
+            if identity in seen:
+                aliases += 1
+                continue
+            seen.add(identity)
+            device = str(info.st_dev)
+            if device not in volumes:
+                try:
+                    fs = os.statvfs(path.parent)
+                except FileNotFoundError:
+                    vanished += 1
+                    continue
+                volumes[device] = dict(categories={}, free=fs.f_bavail * fs.f_frsize, pinned=None if pins is None else 0,
+                                       logical=0, allocated=0, files=0)
+            volume = volumes[device]
+            category = storage_category(role, path.relative_to(root).parts)
+            group = volume["categories"].setdefault(category, dict(logical=0, allocated=0, files=0))
+            for row in (group, volume):
+                row["files"] += 1
+                row["allocated"] += info.st_blocks * 512
+                row["logical"] += info.st_size
+            if identity in pinned:
+                pinned.remove(identity)
+                volume["pinned"] += info.st_blocks * 512
+                group["pinned"] = group.get("pinned", 0) + info.st_blocks * 512
+            allocated += info.st_blocks * 512
+            logical += info.st_size
+    if pinned:
+        raise ValueError("pin outside the measured inventory")
+    limitations = ["directory metadata", "extent sharing", "open unlinked files", "filesystem compression"]
+    if pins is None:
+        limitations.append("recovery pins unavailable")
+    return dict(allocated=allocated, logical=logical, volumes=volumes, aliases=aliases,
+                symlinks=links, vanished=vanished, work=work or {},
+                per_unit={k: allocated/n if n and n > 0 else None for k, n in (work or {}).items()},
+                limitations=limitations)
+
+
+def storage_interval(before, after, peaks):
+    """Complete, matched save-to-save cuts. Peaks include the transient rotation."""
+    keys = ("run", "build", "policy", "catalog", "layout", "mix")
+    if (any(not before.get(k) or before[k] != after.get(k) for k in keys)
+            or any(cut.get("phase") != "retired" or cut.get("symlinks") for cut in (before, after)) or before["end_ns"] >= after["end_ns"]
+            or before["volumes"].keys() != after["volumes"].keys()
+            or before["work"].keys() != after["work"].keys() or before["vanished"] or after["vanished"]):
+        raise ValueError("incompatible or incomplete storage cut")
+    work = {k: n - before["work"][k] for k, n in after["work"].items()}
+    if (any(not math.isfinite(n) or n < 0 for n in work.values()) or work.get("saves") != 1
+            or not work.get("active_seconds")):
+        raise ValueError("reset clock, work counter or missing save")
+    work["active_hours"] = work.pop("active_seconds") / 3600
+    result = dict(start=before["end_ns"], end=after["end_ns"], work=work, volumes={},
+                  **{k: before[k] for k in keys})
+    for device, last in after["volumes"].items():
+        first = before["volumes"][device]
+        growth = last["allocated"] - first["allocated"]
+        if type(peaks.get(device)) is not int:
+            raise ValueError("missing device peak")
+        transient = peaks[device] - max(last["allocated"], first["allocated"])
+        if transient < 0:
+            raise ValueError("missed observed peak")
+        def sizes(cut):
+            values = Counter({k: v["allocated"] for k, v in cut["categories"].items()})
+            if (any(type(n) is not int or n < 0 for n in values.values())
+                    or values.total() != cut["allocated"]
+                    or (sum(v.get("pinned", 0) for v in cut["categories"].values())
+                        != (0 if cut.get("pinned") is None else cut["pinned"]))
+                    or any(not 0 <= v.get("pinned", 0) <= v["allocated"] for v in cut["categories"].values())):
+                raise ValueError("inconsistent allocation or pin inventory")
+            return values
+        old, new = sizes(first), sizes(last)
+        classes = {k: dict(before=old[k], after=new[k]) for k in sorted(old.keys() | new.keys())}
+        delta = new.copy()
+        delta.subtract(old)
+        disposable = delta["tested"] + delta["executions"] + delta["cache"]
+        # Cache growth does not imply returned blocks. Charge all retained
+        # bytes until an actual retirement or eviction is observed.
+        result["volumes"][device] = dict(growth=growth, categories=dict(delta), transient=transient,
+                                         classes=classes, pinned=last.get("pinned"),
+                                         cache_growth=disposable, reclaimable=None, retained=growth,
+                                         free=last["free"], residual=first["free"]-last["free"]-growth,
+                                         per_unit={k: growth/n if n else None for k, n in work.items()})
+    return result
+
+
+def growth_forecast(intervals, reserves, hours=24):
+    """Protect the largest measured rotation once, above conservative retained growth."""
+    if len(intervals) < 2:
+        return dict(status="unknown", reason="need two complete comparable save intervals")
+    last = intervals[-1]
+    if any(any(a[k] != b[k] for k in ("run", "policy", "build", "catalog", "layout", "mix"))
+           or a["end"] != b["start"]
+           or a["volumes"].keys() != b["volumes"].keys() for a, b in zip(intervals, intervals[1:])):
+        raise ValueError("incompatible storage intervals")
+    if not math.isfinite(hours) or hours <= 0:
+        raise ValueError("invalid horizon")
+    forecasts = {}
+    for device, end in last["volumes"].items():
+        data = [i["volumes"][device] for i in intervals]
+        rates = [r["per_unit"]["active_hours"] for r in data]
+        hourly = max(rates) if all(n and math.isfinite(n) and n > 0 for n in rates) else None
+        rotation = max(r["transient"] for r in data)
+        if type(reserves.get(device)) is not int or reserves[device] < 0:
+            raise ValueError("invalid device reserve")
+        margin = end["free"] - reserves[device] - rotation
+        next_save = margin - max(0, max(r["growth"] for r in data))
+        crossing = 0 if next_save < 0 else margin / hourly if hourly else None
+        status = "unknown" if crossing is None else "insufficient" if crossing < hours else "fit"
+        forecasts[device] = dict(status=status, crossing_hours=crossing, hourly=hourly,
+                                 rotation=rotation, next_save_margin=next_save,
+                                 per_unit=end["per_unit"], residual=end["residual"],
+                                 dominant=max(end["categories"], key=end["categories"].get, default=None))
+    known = [d for d, row in forecasts.items() if row["crossing_hours"] is not None]
+    limiting = min(known, key=lambda d: forecasts[d]["crossing_hours"], default=None)
+    status = next((s for s in ("insufficient", "unknown") if any(
+        r["status"] == s for r in forecasts.values())), "fit" if forecasts else "unknown")
+    return dict(status=status, hours=hours, limiting=limiting,
+                crossing_hours=forecasts[limiting]["crossing_hours"] if limiting else None, volumes=forecasts)
+
+
+def migration_forecast(observations, volumes):
+    """Use total simultaneous device peaks. Evidence credits never reduce the space check."""
+    from oeis_learn.migration_capacity import direct_forecast, verdict
+
+    report = direct_forecast(**observations)
+    margins = {}
+    for name, row in volumes.items():
+        if any(type(row[k]) is not int or row[k] < 0 for k in ("free", "reserve")):
+            raise ValueError("invalid device budget")
+        margins[name] = {}
+        for key in ("conversion", "next_save"):
+            value = row.get(key)
+            if value is not None and (type(value) is not int or value < 0):
+                raise ValueError("invalid device peak")
+            free = row["free"]-row["reserve"]
+            margins[name][key] = dict(status=verdict(value or 0, value, free),
+                                      remaining=None if value is None else free-value)
+    for key in ("conversion", "next_save"):
+        states = {dev[key]["status"] for dev in margins.values()}
+        report[key] = "fit" if states == {"fit"} else "insufficient" if "insufficient" in states else "unknown"
+        report["review"] |= report[key] != "fit"
+    return dict(report, devices=margins)
+
+
+def stopped_growth(estimate, observations):
+    """Join a stopped estimate to equal-policy, post-install training cuts."""
+    try:
+        cuts = observations["cuts"]
+        peaks = observations["peaks"]
+        if len(cuts) < 3 or len(peaks) != len(cuts)-1:
+            raise ValueError("missing complete intervals")
+        expected = dict(run=estimate["source"]["run_id"], build=estimate["build"],
+                        catalog=estimate["target_revision"], policy=estimate["policy"],
+                        layout=estimate["layout"], mix=observations["mix"])
+        if any(cuts[0].get(k) != value for k, value in expected.items()):
+            raise ValueError("unmatched stopped estimate")
+        intervals = [storage_interval(a, b, peak)
+                     for a, b, peak in zip(cuts[:-1], cuts[1:], peaks, strict=True)]
+        reserves = {d: volume["reserve"] for d, volume in estimate["volumes"].items()
+                    if {"work", "python_temp", "temp"}.intersection(volume["roles"]) or d in cuts[0]["volumes"]}
+        if set(reserves) != set(cuts[0]["volumes"]):
+            raise ValueError("unmatched work devices")
+        return dict(growth_forecast(intervals, reserves, observations["hours"]), intervals=intervals)
+    except (TypeError, KeyError, ValueError, OverflowError, IndexError, AttributeError):
+        return dict(status="unknown", reason="need comparable retired saves and peaks for every device")

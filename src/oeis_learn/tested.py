@@ -164,9 +164,12 @@ class TestedStore:
         while self.db.execute("SELECT bytes FROM cache_size").fetchone()[0] > self.durable_bytes:
             # Keys are distributed by fingerprint. Evict a small page, keeping
             # memory and transaction size independent of the warm population.
-            if not self.db.execute("""DELETE FROM completed WHERE (fingerprint,identity) IN
-                    (SELECT fingerprint,identity FROM completed ORDER BY fingerprint,identity LIMIT 64)""").rowcount:
+            removed = self.db.execute("""DELETE FROM completed WHERE (fingerprint,identity) IN
+                    (SELECT fingerprint,identity FROM completed ORDER BY fingerprint,identity LIMIT 64)""").rowcount
+            if not removed:
                 break
+            if self.observed is not None:
+                self.observed["durable_evictions"] += removed
 
     def put(self, stage, identity, value):
         key, data = encode(["tested/v2", stage, identity]), encode(value)

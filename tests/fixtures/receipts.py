@@ -51,3 +51,13 @@ def learning_summary(db):
             used.add(entry)
     return dict(step=step, model_version=version, by_verdict=records,
                 offered=sorted(offered), sampled=sorted(sampled), used=sorted(used))
+
+
+def comparisons(publisher, identity):
+    """All paired decisions in the public proposal, recipient and key order."""
+    if not publisher.db.execute("SELECT 1 FROM sqlite_schema WHERE name='comparison_links'").fetchone():
+        return []
+    return list(publisher._decisions("""FROM recipient_verdicts v
+        JOIN fitted_proposals p ON p.evaluation=v.evaluation
+        JOIN comparison_links i ON i.proposal=p.id LEFT JOIN comparison_log l ON l.key=i.key
+        WHERE v.id=? ORDER BY i.proposal,i.entry,i.key""", identity))

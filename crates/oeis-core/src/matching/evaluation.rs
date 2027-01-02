@@ -114,6 +114,10 @@ impl CatalogIndex {
         self.0.residual(&spans).map_err(error)
     }
 
+    fn prompt_length(&self, entry: &str) -> PyResult<Option<usize>> {
+        self.0.prompt_length(entry).map_err(error)
+    }
+
     fn prompt(&self, entry: &str) -> PyResult<Option<Terms>> {
         self.0.prompt(entry).map_err(error)
     }

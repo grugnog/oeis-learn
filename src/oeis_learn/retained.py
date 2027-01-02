@@ -35,16 +35,32 @@ def with_lineage(binding, proposal):
     return dict(binding, refit=_read_refit(binding, proposal, original))
 
 
-def live_donor_parent(view, db, entry, structure):
+def selection_history(raw, proposal, reader, *, binding=None, donor=False):
+    history = json.loads(raw)
+    if history and "evidence_ordinal" in history:
+        if donor and history.get("trace") == [] and history.get("refit") is False:
+            return None
+        if reader is None:
+            raise ValueError("missing installed selection reader")
+        if binding is not None:
+            return reader.selection(history["evidence_ordinal"], proposal, binding)
+        record, = reader.page([history["evidence_ordinal"]])
+        if not record[3] or record[3][1] != proposal:
+            raise ValueError("wrong installed selection identity")
+        return record[1]["history"]
+    return history
+
+
+def live_donor_parent(view, db, entry, structure, reader=None):
     """Read the surviving origin without exposing held-out outcomes to edits."""
     from .attribution import recipient_route
 
     binding, proposal = view.donor(entry, structure)
     proposal["origin"]["route"] = recipient_route(proposal, entry)
-    return donor_parent(dict(entry=entry, binding=binding, supporting_proposal=proposal), db)
+    return donor_parent(dict(entry=entry, binding=binding, supporting_proposal=proposal), db, reader)
 
 
-def donor_parent(row, db):
+def donor_parent(row, db, reader=None):
     """Use the actual support even if another run was linked earlier in sort order."""
     from .attribution import reference
 
@@ -53,7 +69,9 @@ def donor_parent(row, db):
         prior = db.execute("SELECT history FROM selection_history WHERE proposal=?",
                            (proposal["id"],)).fetchone()
         if prior and prior[0]:
-            proposal = dict(proposal, rewrite=json.loads(prior[0]) or proposal["rewrite"])
+            history = selection_history(prior[0], proposal["id"], reader, binding=row["binding"],
+                                        donor=proposal["solver"] == "reattest")
+            proposal = dict(proposal, rewrite=history or proposal["rewrite"])
     selected = with_lineage(row["binding"], proposal)
     return dict(origin=proposal["origin"], proposal=proposal["id"],
                 reference=reference(row["entry"], selected["structure"], selected["assignment"]),

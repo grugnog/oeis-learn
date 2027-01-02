@@ -19,6 +19,12 @@ def positive_integer(value):
     return result
 
 
+def sample_hours(value):
+    if not value.isascii() or not value.isdecimal():
+        raise argparse.ArgumentTypeError("expected nonnegative whole hours")
+    return int(value)
+
+
 def solver_seconds(value):
     try:
         return validate_solver_fit_seconds(float(value))
@@ -27,6 +33,17 @@ def solver_seconds(value):
 
 
 def main(argv=None):
+    from .evidence_parquet import BackendUnavailable
+    try:
+        return _dispatch(argv)
+    except BackendUnavailable as error:
+        import json
+        import sys
+        print(json.dumps(dict(error="storage_backend_unavailable", message=str(error))), file=sys.stderr)
+        return 2
+
+
+def _dispatch(argv):
     started = time.monotonic()
     parser = argparse.ArgumentParser(prog="oeis-learn", description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -57,6 +74,8 @@ def main(argv=None):
                                  help="device writer (default compiled). The Rust graph keeps the native grammar.")
             command.add_argument("--solver-fit-seconds", type=solver_seconds, default=DEFAULT_SOLVER_FIT_SECONDS,
                                  help="deadline for each started solver fit (default: %(default)s seconds)")
+            command.add_argument("--attempt-sample-hours", type=sample_hours, default=24, metavar="H",
+                                 help="keep optional local no-assignment examples for H hours (24, 0 disables)")
             command.add_argument("--log-progress", action="store_true",
                                  help="also keep every JSONL report in a new file under STATE/progress/")
             command.add_argument(
@@ -116,19 +135,35 @@ def main(argv=None):
     migrate = commands.add_parser("migrate", help="preview or activate a stopped publication")
     migrate.add_argument("--state", required=True)
     migrate.add_argument("--catalog", required=True)
-    migrate.add_argument("--previous-catalog", help="authenticate the previous source when changing snapshots")
+    migrate.add_argument("--previous-catalog", help="pin the prior catalog for a changed revision (repeat for apply). Same revision uses --catalog")
     migrate.add_argument("--destination", required=True)
     migrate.add_argument("--stage", metavar="PATH",
                          help="seal a reusable preview in a fresh directory, or reuse it with --apply")
+    migrate.add_argument("--resume", action="store_true",
+                         help="continue a partial preview or verify a sealed one and finish scratch cleanup")
     migrate.add_argument("--workers", type=positive_integer, metavar="N",
-                         help="format-6 proof workers (default two for 4096+ events, one otherwise)")
+                         help="proof workers for staged preparation (default one)")
     migrate.add_argument("--progress", action=argparse.BooleanOptionalAction, default=True,
                          help="emit migration phases and progress to stderr (default on)")
+    migrate.add_argument("--template-count", choices=["estimated"],
+                         help="explicitly stage estimated future template reporting, repeat on apply")
     migrate.add_argument("--archive-transfer", action=argparse.BooleanOptionalAction,
                          help="explicitly change donor availability for the new epoch")
     mode = migrate.add_mutually_exclusive_group(required=True)
+    migrate.add_argument("--reserve-bytes", type=positive_integer, default=0,
+                         help="minimum additional free bytes to protect on each device")
+    mode.add_argument("--estimate", action="store_true", help="assess stopped storage without staging or approval")
     mode.add_argument("--preview", action="store_true")
     mode.add_argument("--apply", metavar="DIGEST")
+    history = commands.add_parser("history", help="authenticate retained epochs and locate their original readers")
+    history.add_argument("--state", required=True)
+    cleanup = commands.add_parser("cleanup", help="inspect or reclaim unreferenced recovery files")
+    cleanup.add_argument("--state", required=True)
+    cleanup.add_argument("--apply", action="store_true", help="remove proven unreferenced files")
+    repack = commands.add_parser("repack", help="repack a stopped installed epoch into a new directory")
+    repack.add_argument("--state", required=True)
+    repack.add_argument("--destination", required=True)
+    repack.add_argument("--page-size", type=positive_integer)
     reports = commands.add_parser("list", help="browse solutions from a completed save")
     kinds = reports.add_subparsers(dest="kind", required=True)
     for kind in ("sequences", "programs"):
@@ -156,6 +191,31 @@ def main(argv=None):
     from . import review
     review.register(commands, positive_integer)
     args = parser.parse_args(argv)
+    if args.command == "history":
+        import json
+        from .migration_source import history
+        print(json.dumps(history(args.state), sort_keys=True))
+        return 0
+    if args.command in ("cleanup", "repack"):
+        import json
+        from pathlib import Path
+        from . import archive_reader, repack, state
+        from .migration_io import locked_directory
+
+        root = Path(args.state).resolve()
+        try:
+            if args.command == "repack":
+                result = repack.repack(root, Path(args.destination), page_size=args.page_size)
+            else:
+                with archive_reader.stopped(root), locked_directory(root):
+                    result = state.RecoveryPoints(root).cleanup_report(apply=args.apply)
+        except (BlockingIOError, ValueError) as error:
+            if not isinstance(error, BlockingIOError) and not isinstance(error.__cause__, BlockingIOError):
+                raise
+            print(json.dumps(dict(status="deferred", reasons=["publisher or reader is busy"])))
+            return 1
+        print(json.dumps(result, sort_keys=True))
+        return 0
     if args.command == "review":
         return review.dispatch(args)
     if args.command == "run":

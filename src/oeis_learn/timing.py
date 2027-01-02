@@ -4,6 +4,7 @@ import ctypes
 import faulthandler
 import gc
 import os
+import resource
 import sys
 import time
 from collections import Counter, deque
@@ -126,6 +127,23 @@ class CoordinatorTiming:
         entry["min_ns"] = min(entry["min_ns"], value)
         entry["max_ns"] = max(entry["max_ns"], value)
 
+    @contextmanager
+    def scan(self, name):
+        """Attribute thread CPU and actual block I/O without sampling training workers."""
+        if not self.enabled:
+            yield
+            return
+        before = resource.getrusage(resource.RUSAGE_THREAD)
+        start = time.thread_time_ns()
+        try:
+            yield
+        finally:
+            prefix = "checkpoint_" + name
+            self.counters[prefix + "_cpu_ns"] += time.thread_time_ns() - start
+            after = resource.getrusage(resource.RUSAGE_THREAD)
+            self.counters[prefix + "_in_blocks"] += after.ru_inblock - before.ru_inblock
+            self.counters[prefix + "_out_blocks"] += after.ru_oublock - before.ru_oublock
+
     def span(self, phase):
         return self._span(phase) if self.enabled else self.idle_context
 
@@ -133,7 +151,7 @@ class CoordinatorTiming:
     def _span(self, phase):
         if self._checkpoint is not None and phase in (
             "capture_loops", "publish", "lineage_flush", "capture_training_snapshot",
-            "pack_parents", "serialize_bundle", "bundle_fsync", "bundle_hash", "compact_weights",
+            "pack_parents", "serialize_bundle", "bundle_fsync", "bundle_hash", "bundle_replica", "compact_weights",
             "commit_generation", "seal_training_snapshot", "publication", "export_model",
         ):
             self._checkpoint_progress(phase)
@@ -179,7 +197,10 @@ class CoordinatorTiming:
             for save in reversed(self.publications):
                 if save["next_update_ns"] is not None:
                     break
-                save["next_update_ns"] = self.wall
+                if save["outcome"] == "pending":
+                    save["overlap_updates"] += 1
+                elif save["outcome"] == "complete":
+                    save["next_update_ns"] = self.wall
             self.gap_start = self.wall, self.cpu
             self.gap_phases = {}
             if self.mark:
@@ -281,7 +302,7 @@ class CoordinatorTiming:
             faulthandler.cancel_dump_traceback_later()
 
     @contextmanager
-    def checkpoint(self, generation):
+    def checkpoint(self, generation, *, trigger="explicit"):
         if not self.enabled:
             yield
             return
@@ -297,11 +318,15 @@ class CoordinatorTiming:
             "training_row_block_bytes", "parent_entries", "parent_block_bytes", "loop_records", "loop_text_bytes",
         )}
         self._checkpoint = generation, self.wall
+        self._commit_ns = None
+        self._export_base = exported
+        self._cut_counts = self._checkpoint_counts()
+        self.capture_pending = False
         outcome = "failed"
         try:
             self._checkpoint_progress("begin")
             yield
-            outcome = "complete"
+            outcome = "pending" if self.capture_pending else "complete"
         finally:
             self._checkpoint_progress(outcome)
             self.switch(self.phase)
@@ -309,6 +334,8 @@ class CoordinatorTiming:
                       for k, v in self.totals.items() if initial.get(k) != v}
             self.publications.append(dict(generation=generation, start_ns=self._checkpoint[1],
                 end_ns=self.wall, phases=phases, outcome=outcome, last_update_ns=self.last_update,
+                trigger=trigger, overlap_updates=0, commit_ns=self._commit_ns,
+                counters=self._checkpoint_changes(),
                 next_update_ns=None, export_bytes=self.counters["export_written_bytes"]-exported,
                 bundle_bytes=self.counters["bundle_written_bytes"] - before,
                 **{k: self.counters[k] - n for k, n in payload.items()}))
@@ -317,10 +344,34 @@ class CoordinatorTiming:
                 self.watchdog = True
                 self.heartbeat()
 
-    def _checkpoint_progress(self, phase):
+    def _checkpoint_counts(self):
+        prefixes = ("verified_", "reused_verified_", "evidence_", "new_work_", "publication_",
+                    "background_", "checkpoint_", "settle_", "export_", "bundle_", "range_")
+        return Counter({k: n for k, n in self.counters.items() if k.startswith(prefixes)})
+
+    def _checkpoint_changes(self):
+        current = self._checkpoint_counts()
+        return {k: n if k.startswith("checkpoint_outstanding_") else n - self._cut_counts[k]
+                for k, n in current.items()}
+
+    def committed(self, generation):
+        if self.enabled:
+            self._commit_ns = time.monotonic_ns()
+            if self._checkpoint is None and self.publications and self.publications[-1]["generation"] == generation:
+                self.publications[-1]["commit_ns"] = self._commit_ns
+
+    def settled_checkpoint(self, outcome, started):
+        row = self.publications[-1]
+        now = time.monotonic_ns()
+        row.update(outcome=outcome, settle_start_ns=started, settled_ns=now, settle_ns=now-started,
+                   export_bytes=self.counters["export_written_bytes"]-self._export_base,
+                   counters=self._checkpoint_changes())
+        self._checkpoint_progress(outcome, (row["generation"], row["start_ns"]))
+
+    def _checkpoint_progress(self, phase, checkpoint=None):
         # Keep the JSON progress stream clean even if stderr is unavailable.
         if sys.stderr is not None:
-            generation, started = self._checkpoint
+            generation, started = checkpoint or self._checkpoint
             elapsed = (time.monotonic_ns() - started) / 1e9
             with suppress(OSError, ValueError):
                 print(f"checkpoint generation={generation} phase={phase} elapsed={elapsed:.3f}s",
@@ -331,6 +382,21 @@ class CoordinatorTiming:
             self.last_heartbeat_ns = time.monotonic_ns()
             # The interpreter watchdog can report a blocked thread even while it holds the GIL.
             faulthandler.dump_traceback_later(10)
+
+
+def available_memory():
+    """Best-effort spare bytes within both host and cgroup limits."""
+    try:
+        with open("/proc/meminfo") as stream:
+            free = next(int(line.split()[1]) * 1024 for line in stream if line.startswith("MemAvailable:"))
+        with open("/sys/fs/cgroup/memory.max") as stream:
+            limit = stream.read().strip()
+        if limit != "max":
+            with open("/sys/fs/cgroup/memory.current") as stream:
+                free = min(free, max(0, int(limit) - int(stream.read())))
+        return free
+    except (OSError, IndexError, StopIteration, ValueError):
+        return None
 
 
 class WorkerResources:
@@ -363,17 +429,9 @@ class WorkerResources:
             self.peak = max(self.peak or 0, rss)
         except (OSError, IndexError, ValueError):
             pass
-        try:
-            with open("/proc/meminfo") as stream:
-                free = next(int(line.split()[1]) * 1024 for line in stream if line.startswith("MemAvailable:"))
-            with open("/sys/fs/cgroup/memory.max") as stream:
-                limit = stream.read().strip()
-            if limit != "max":
-                with open("/sys/fs/cgroup/memory.current") as stream:
-                    free = min(free, max(0, int(limit) - int(stream.read())))
+        free = available_memory()
+        if free is not None:
             self.available = free if self.available is None else min(self.available, free)
-        except (OSError, StopIteration, ValueError):
-            pass
 
     @staticmethod
     def cpu_capacity():

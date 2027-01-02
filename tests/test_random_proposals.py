@@ -74,10 +74,14 @@ def test_same_count_substitution_blocks_restart(catalog, tmp_path):
     with Run(root, source, "cpu") as run:
         prompt, = next_page(run)
         run.novelty.record(prompt, 128, "(program (return $index))", (5., 1000, False), allocation=run.allocation)
-        run.archive.db.execute("UPDATE templates SET digest=?", ("7"*64,))
+        original = run.novelty.snapshot()
+    # Verification now happens before publishing even the second marker.
     with pytest.raises(ValueError, match="checkpoint template membership differs"):
-        with Run(root, source, "cpu"):
-            pytest.fail("accepted changed proposal identity")
+        with Run(root, source, "cpu") as run:
+            run.archive.db.execute("UPDATE proposal_templates SET digest=?", ("7"*64,))
+    with Run(root, source, "cpu") as resumed:
+        assert resumed.archive.generation == 1
+        assert resumed.novelty.snapshot() == original
 
 
 def test_template_promotion_requires_writer_transaction_and_rolls_back():
@@ -119,7 +123,7 @@ def test_template_promotion_requires_writer_transaction_and_rolls_back():
 
 
 def test_template_commitment_is_required_and_excludes_future_rows():
-    import sqlite3
+    from contextlib import closing
     from types import SimpleNamespace
 
     import pytest
@@ -129,7 +133,7 @@ def test_template_commitment_is_required_and_excludes_future_rows():
     period = saved["template_period"]
     saved["template_count"] = 1
     del saved["template_digest"]
-    with sqlite3.connect(":memory:") as db:
+    with closing(_native.Store(":memory:")) as db:
         db.execute("CREATE TABLE proposal_templates(period, digest, generation)")
         db.executemany("INSERT INTO proposal_templates VALUES(?,?,?)",
                        [(period, "a"*64, 1), (period, "b"*64, 2)])
@@ -142,24 +146,98 @@ def test_template_commitment_is_required_and_excludes_future_rows():
         assert reopened.snapshot() == saved
 
 
-def test_template_verification_reuses_prefix_and_preserves_encoding():
+def test_template_verification_preserves_historical_encoding():
     import hashlib
-    import sqlite3
-    from unittest.mock import patch
+    from contextlib import closing
 
     from oeis_learn import novelty
 
     keys = ["a" * 64, "7" * 64, "A" * 64, "Ω", '"', "\n", "\\" * 64]
-    with sqlite3.connect(":memory:") as db:
+    with closing(_native.Store(":memory:")) as db:
         db.execute("CREATE TABLE proposal_templates(period, digest, generation)")
         for period in ('per"iod', 'π\n'):
             db.executemany("INSERT INTO proposal_templates VALUES(?,?,1)", [(period, key) for key in keys])
             total = sum(int.from_bytes(hashlib.sha256(novelty.encode([period, k])).digest(), "big") for k in keys)
             saved = dict(template_period=period, template_count=len(keys),
                          template_digest=novelty.commitment(period, len(keys), total))
-            with patch.object(novelty, "encode", wraps=novelty.encode) as encode:
-                assert novelty.verify_templates(saved, db, 1) == (len(keys), total)
-                assert [period, keys[0]] not in [c.args[0] for c in encode.call_args_list]
+            assert novelty.verify_templates(saved, db, 1) == (len(keys), total)
+
+
+def test_observer_never_replaces_independent_fit_inputs(catalog, tmp_path, monkeypatch):
+    """Compare every dispatched independent tree and seed with observation disabled."""
+    from oeis_learn.run import Run
+
+    root = catalog({"A000001": [(i, i) for i in range(24)]})
+    original = "(program (return (add $index (int 0))))"
+    normalized = "(program (return $index))"
+    draws = (original, normalized, "unparseable", original)
+
+    def replay(enabled):
+        run = Run(root, tmp_path / str(enabled), "cpu", seed=1701, fast_workers=1,
+                  solver_workers=1, check_workers=1)
+        try:
+            submitted = []
+            prompt, = next_page(run)
+            if not enabled:
+                monkeypatch.setattr(run.novelty, "record", lambda *a, **kw: None)
+            monkeypatch.setattr(run, "budget", lambda: 32)
+            monkeypatch.setattr(run, "propose", lambda p, raw, **kw: submitted.append((p, raw, kw)))
+            for draw in draws:
+                monkeypatch.setattr(_native, "draws", lambda inputs: [draw])
+                run.decoded_pages.append([(prompt, normalized)])
+                run.release_page()
+            return submitted, run.rng.getstate(), run.novelty.snapshot()
+        finally:
+            run.close()
+
+    plain, rng, _ = replay(False)
+    observed, after, snapshot = replay(True)
+    assert plain == observed and rng == after
+    assert tuple(tree for _, tree, kw in observed if kw["source"] == "independent") == draws
+    assert snapshot["counts"] == {"raw_draws": 4, "exact_repeats": 2}
+    # The invalid draw still contributes its raw template, never an exact context hit.
+    assert len(snapshot["history"]) == 1 and snapshot["template_count"] == 2
+
+
+def test_empty_tiny_and_duplicate_periods_keep_their_own_committed_identity():
+    from contextlib import closing
+    from types import SimpleNamespace
+    import pytest
+    from oeis_learn.compact import publication_transaction
+
+    with closing(_native.Store(":memory:")) as db:
+        db.executescript("""
+            CREATE TABLE templates(period, digest, PRIMARY KEY(period, digest));
+            CREATE TABLE proposal_templates(period, digest, generation, PRIMARY KEY(period, digest));
+        """)
+        archive = SimpleNamespace(db=db, generation=0)
+        first = Novelty()
+        empty = first.snapshot()
+        first = Novelty(empty)
+        archive.generation = 1
+        first.attach(archive)
+        assert first.report()["distinct_canonical_submissions"] == 0
+        key = "a"*64
+        first.record_template(key)
+        with publication_transaction(db):
+            _native.promote_templates(db, 2)
+        # A correct future key is still invisible at generation one.
+        Novelty(empty).attach(archive)
+        archive.generation = 2
+        saved = first.snapshot()
+        resumed = Novelty(saved)
+        resumed.attach(archive)
+        resumed.record_template(key)
+        assert resumed.snapshot() == saved
+        other = Novelty().snapshot()
+        Novelty(other).attach(archive)
+        for change in (dict(template_period=other["template_period"]), dict(template_count=0),
+                       dict(template_digest="0"*64)):
+            with pytest.raises(ValueError):
+                Novelty(dict(saved, **change)).attach(archive)
+        db.execute("UPDATE proposal_templates SET digest=?", ("b"*64,))
+        with pytest.raises(ValueError, match="membership"):
+            Novelty(saved).attach(archive)
 
 
 def test_allocation_retains_incumbent_streams_through_maturity_and_restore():

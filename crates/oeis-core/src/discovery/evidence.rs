@@ -51,7 +51,7 @@ struct Check {
     allowance: u64,
 }
 
-fn before(a: &str, b: &str) -> bool {
+pub(super) fn before(a: &str, b: &str) -> bool {
     let neg = a.starts_with('-');
     match (neg, b.starts_with('-')) {
         (true, false) => true,

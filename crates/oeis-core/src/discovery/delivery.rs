@@ -40,18 +40,23 @@ impl Pending {
     }
 
     fn acknowledge(&self, db: &Connection) -> PyResult<()> {
-        let deleted = db
-            .prepare_cached(concat!(
-                "DELETE FROM visible_order WHERE seq=? AND work IS ? AND request=? AND delta=? AND seq=(",
-                head!("seq"), ")"
-            ))
-            .map_err(sqlite_error)?
-            .execute((self.seq, &self.work, &self.request, &self.delta))
-            .map_err(sqlite_error)?;
-        if deleted != 1 {
-            return Err(PyValueError::new_err("stale visible delivery prefix"));
-        }
-        Ok(())
+        super::ledger::atomic(db, || {
+            let deleted = db
+                .prepare_cached(concat!(
+                    "DELETE FROM visible_order WHERE seq=? AND work IS ? AND request=? AND delta=? AND seq=(",
+                    head!("seq"), ")"
+                ))?
+                .execute((self.seq, &self.work, &self.request, &self.delta))?;
+            if deleted != 1 || db.prepare_cached(
+                "DELETE FROM continuation_checks WHERE kind=5 AND key=? AND part=0",
+            )?.execute([self.seq])? != 1 {
+                return Err(rusqlite::Error::QueryReturnedNoRows);
+            }
+            Ok(())
+        }).map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => PyValueError::new_err("stale visible delivery prefix"),
+            _ => sqlite_error(e),
+        })
     }
 }
 

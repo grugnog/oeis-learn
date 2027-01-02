@@ -45,6 +45,15 @@ def sha(data):
 # Export numeric fields from known counter families only. Raw names, path
 # fragments, symbols, process identities and exception messages stay local.
 FAMILIES = re.compile(
+    r"verified_(?:files|file_bytes|integrity_ns|imported_events|imported_blocks|template_keys|template_logical_bytes)|"
+    r"reused_verified_file_bytes|evidence_(?:written|reused)_bytes|new_work_image_bytes|bundle_written_bytes|"
+    r"evidence_(?:(?:inventory|bounds|paths|metadata|digest|copy)_ns|digest_hits|digest_misses|repairs|files)|"
+    r"checkpoint_(?:ledger|references|pack|prefetch|expand)_(?:cpu_ns|in_blocks|out_blocks)|"
+    r"checkpoint_(?:prefetch_bytes|queued_bytes|(?:background|background_cpu|wait|settle|verification_lag)_ns|"
+    r"(?:packing|deferred|outstanding|reclaimed)_(?:bytes|allocated_bytes|unknown)|defer_(?:proof|reader|inventory|replacement))|"
+    r"settle_(?:recheck|training|export|commit|retire)_ns|range_(?:frames|(?:written|reused|changed|index)_bytes)|"
+    r"background_(?:archive_ranges|rotate|prefetch_work|verify_[a-z_]+|publication_[a-z_]+|bundle_[a-z_]+|"
+    r"deserialize_bundle|export_[a-z_]+|other)_ns|"
     r"shared\.(?:hits|writes|bypasses|reads|read_bytes|write_bytes)|indexed_(?:probes|evaluations)_sampled|"
     r"indexed\.(?:local_hits|shared_hits|executions)|"
     r"wasm\.(?:compilations|compile_ns|module_hits|prepared_hits|executions|execute_ns|"
@@ -58,6 +67,7 @@ FAMILIES = re.compile(
     r"publication|recovery|loss|slow|deferral|results|proposals|optimizer|proposal|examples|result)"
     r"[a-z0-9_.]{0,96}")
 RESOURCE = re.compile(
+    r"footprint_ns|parquet_(?:bytes|files)|packed_bytes|range_index_bytes|"
     r"tree_(?:cpu|elapsed)_ns|(?:supervisor|helper)\.(?:running|runnable|blocked_estimate|unclassified)_ns|"
     r"(?:(?:fast|solver|check|coordinator)\.)?(?:cpu|memory|io|host|cgroup|other_host|gpu|mem|"
     r"power|temp|freq|fan|wal|state|pss|rss|shared|private|free|minor|major|main|read|write|rchar|"
@@ -66,6 +76,11 @@ RESOURCE = re.compile(
     r"executions\.sqlite|current\.sqlite|cache\.sqlite|requests\.sqlite|"
     r"recovery_bytes|prompts_bytes)[a-z0-9_.]{0,64}")
 ROLES = (*POOLS, "coordinator", "other", "unresolved", "background")
+CHECKPOINT_COSTS = {"prefetch_work", "bundle_replica", "verify_live_steps", "freeze_ledger", "sqlite_backup", "verify_prior",
+                    "verify_fallback", "verify_new", "archive_ranges", "verify_ranges",
+                    "publication_roots", "publication_inputs", "publication_expand", "publication_membership",
+                    "verify_references", "evidence_pair", "verify_imported", "verify_ledger",
+                    "verify_transition", "verify_publication", "verify_steps", "verify_training", "verify_projection", "retire"}
 SITES = ("allocation", "qualification", "simplification", "solving", "fitting", "execution", "data",
          "supervision", "scheduling", "shared_execution", "retained", "sqlite", "z3_integer", "anonymous", "extension",
          "worker", "training", "generation", "wait", "unresolved")
@@ -81,7 +96,7 @@ worker_dispatch training_draw prepare_input upload_input forward_loss targets pr
 backward optimizer optimizer_completion chunk_encoding sequence_encoding grammar_mask grammar_step decode_step prefill update_to_input
 sample_choice compact_rows deferred wait sampling apply_choice worker_wake worker_results
 review verification evaluation evaluation_enqueue evaluation_publish
-sqlite_write sqlite_backup checkpoint_owner""".split())
+sqlite_write checkpoint_owner""".split()) | CHECKPOINT_COSTS
 SOURCES = set("""archive_transfer independent edit model unattributed unknown transfer_refit cross original
 direct cross_target expression_mutation stateful_mutation constant_refit transfer_mutation requalification""".split()) | set(workload.BANDS)
 # Older archives can still contain live query spans and a capped final band.
@@ -131,8 +146,16 @@ def sample_records(rows):
                    report_gap_s=row["report_gap_s"])
 
 
+def slice_summary(data):
+    fields = ("count", "continued", "carried_in", "queue_ns", "worker_ns", "completion_to_commit_ns",
+              "max_worker_ns", "max_queue_ns", "max_to_commit_ns")
+    return {name: numbers(row, fields) for name, row in data.items() if name in workload.QUEUES}
+
+
 def window_record(name, w):
     record = dict(id=name, **numbers(w, WINDOW_FIELDS))
+    if "evaluation_slices" in w:
+        record["evaluation_slices"] = slice_summary(w["evaluation_slices"])
     if "coordination" in w:
         record["coordination"] = numbers(w["coordination"], workload.COORDINATION)
     if "verification" in w:
@@ -221,10 +244,11 @@ def add_pass(root, name, meta, data, tables):
         tables["windows"].append(window_record(name, w))
         for row in w["timeline"]:
             add("timeline", "work", **numbers(row, ("start_ns", "end_ns", "submissions", "updates", "tokens",
-                                                    "waits_s", "saves_s", "failures")),
+                                                    "waits_s", "saves_s", "failures", "pending_generation")),
+                verification=numbers(row.get("verification", {}), workload.WORK | workload.STOPS | set(workload.GAUGES)),
                 queued=numbers(row["queued"], LANES), pending=numbers(row["pending"], LANES),
                 position=numbers(row.get("position", {}), ("catalog_pass", "usable", "released_pages", "submitted")),
-                flow=counters(row.get("flow", {}), re.compile(r"(?:admit|cross_admit|solver|cache)\.[a-z0-9_.]{1,96}")),
+                flow=counters(row.get("flow", {}), re.compile(r"(?:admit|cross_admit|solver|cache|fast|evaluation|check|visible)\.[a-z0-9_.]{1,96}")),
                 phase_ns=phases(row["phase_ns"]),
                 occupancy={k:numbers(v, ("assigned", "service")) for k, v in row["occupancy"].items() if k in POOLS})
         for row in w.get("timeouts", ()):
@@ -235,7 +259,8 @@ def add_pass(root, name, meta, data, tables):
         for kind, keys in (("gc", ("generation", "start_ns", "end_ns", "thread_cpu_ns", "collected", "uncollectable")),
                            ("pauses", ("start_ns", "end_ns", "wall_ns", "cpu_ns")),
                            ("publications", ("generation", "start_ns", "end_ns", "last_update_ns", "next_update_ns",
-                                             "export_bytes", *workload.PAYLOAD))):
+                                             "export_bytes", "settled_ns", "settle_ns", "commit_ns",
+                                             "settle_start_ns", "overlap_updates", *workload.PAYLOAD))):
             records = list(w.get(kind, []))
             if kind == "publications":
                 records.extend(data.get("exit_saves", []))
@@ -250,8 +275,10 @@ def add_pass(root, name, meta, data, tables):
                     if row.get("phase") in PHASES:
                         values["phase"] = row["phase"]
                 if kind == "publications":
-                    values["trigger"] = "exit" if row.get("trigger") == "exit" else "periodic"
-                    if row.get("outcome") in ("failed", "complete"):
+                    values["trigger"] = row["trigger"] if row.get("trigger") in ("exit", "explicit") else "periodic"
+                    if "counters" in row:
+                        values["counters"] = counters(row["counters"])
+                    if row.get("outcome") in ("failed", "pending", "complete"):
                         values["outcome"] = row["outcome"]
                     hit = [r["values"] for r in resources if row["start_ns"] <= r["start_ns"] <= row["end_ns"]]
                     values["samples"] = len(hit)
@@ -393,6 +420,8 @@ def between_pauses(window, timeline):
     if window.get("save_stalls") and not any(r["saves_s"] for r in work):
         return
     pauses = full + [r for r in rows if r["kind"] == "publications" and r["trigger"] == "periodic"]
+    pauses += [dict(start_ns=r["settle_start_ns"], end_ns=r["settled_ns"]) for r in pauses
+               if "settle_start_ns" in r and "settled_ns" in r]
     starts, ends = [], []
     for pause in sorted(pauses, key=lambda r: r["start_ns"]):
         starts.append(pause["start_ns"])
@@ -744,7 +773,7 @@ AREAS = {
 }
 STORAGE = set("""capture_state capture_loops publish lineage_flush pack_parents capture_training_snapshot
 bundle_write bundle_serialize serialize_bundle bundle_fsync bundle_directory_fsync bundle_hash compact_weights
-commit_generation seal_training_snapshot publication export_model export_serialize export_fsync rotate""".split())
+commit_generation seal_training_snapshot publication export_model export_serialize export_fsync rotate""".split()) | CHECKPOINT_COSTS
 
 
 def findings(windows):
@@ -1071,6 +1100,8 @@ def chart(name, tables):
         elif r["kind"] in ("gc","publications","gap"):
             lane = {"gc":"GC","publications":"Save","gap":"Device idle ≥10 ms"}[r["kind"]]
             lanes[lane].append((t,r["end_ns"],1))
+            if r["kind"] == "publications" and "settle_start_ns" in r and "settled_ns" in r:
+                lanes[lane].append((r["settle_start_ns"], r["settled_ns"], 1))
     out = ['<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="780" viewBox="0 0 1100 780">',
            '<rect width="1100" height="780" fill="#f6f9fc"/><g font-family="sans-serif" fill="#17324a">',
            f'<text x="16" y="28" font-size="19">{escape(name)} · {span/1e9:.3f} seconds · empty lanes lack samples</text>']

@@ -196,6 +196,60 @@ _CURRENT_LENGTHS = """SELECT c.entry, max(json_extract(v.result,'$.matched')) AS
     FROM current_support c JOIN recipient_verdicts v ON v.id=c.verdict"""
 
 
+def current_lengths(db, entries):
+    """Read both maxima independently across all live supports on this writer.
+
+    Populate on first use. An admission can raise either maximum, even if
+    another binding wins. Discard an entry on withdrawal and rebuild it just
+    once after all changes in the publication, including any replacement.
+    """
+    if not entries:
+        return
+    if db.execute("""SELECT count(*) FROM sqlite_temp_schema WHERE name IN
+            ('qualification_lengths','qualification_add','qualification_withdraw')""").fetchone() != (3,):
+        db.executescript("""
+            CREATE TEMP TABLE IF NOT EXISTS qualification_lengths(
+                entry TEXT PRIMARY KEY, matched INTEGER, held INTEGER, version INTEGER
+            ) WITHOUT ROWID;
+            CREATE TEMP TRIGGER IF NOT EXISTS qualification_add AFTER INSERT ON main.recipient_verdicts
+            BEGIN
+                UPDATE qualification_lengths SET
+                    matched=max(matched,json_extract(new.result,'$.matched')),
+                    held=max(held,json_extract(new.result,'$.held_out'))
+                WHERE entry=new.entry AND json_extract(new.result,'$.eligible')
+                    AND (matched<json_extract(new.result,'$.matched') OR held<json_extract(new.result,'$.held_out'));
+            END;
+            CREATE TEMP TRIGGER IF NOT EXISTS qualification_withdraw AFTER INSERT ON main.membership_events
+            WHEN new.kind='withdrawal' BEGIN
+                DELETE FROM qualification_lengths WHERE entry=(
+                    SELECT entry FROM recipient_verdicts WHERE id=new.verdict);
+            END;
+        """)
+    # SQLite backup can replace main without dropping TEMP objects. Its
+    # schema cookie changes even when the incoming generation is identical.
+    # Use the winner index only to skip empty entries. A cold entry must
+    # count every surviving alternative, including those that never won.
+    missing = []
+    for entry, matched, held in db.execute("""
+            SELECT k.value,q.matched,q.held FROM json_each(?) k
+            LEFT JOIN qualification_lengths q ON q.entry=k.value
+                AND q.version=(SELECT schema_version FROM pragma_schema_version)
+            WHERE q.entry IS NOT NULL OR EXISTS(
+                SELECT 1 FROM current_examples c WHERE c.entry=k.value)""", (json.dumps(entries),)):
+        if matched is None:
+            missing.append(entry)
+        else:
+            yield entry, matched, held
+    if missing:
+        yield from db.execute("""
+            INSERT OR REPLACE INTO qualification_lengths
+            SELECT c.entry,max(json_extract(v.result,'$.matched')),max(json_extract(v.result,'$.held_out')),
+                   (SELECT schema_version FROM pragma_schema_version)
+            FROM current_support c JOIN recipient_verdicts v ON v.id=c.verdict
+            WHERE c.entry IN (SELECT value FROM json_each(?)) GROUP BY c.entry
+            RETURNING entry,matched,held""", (json.dumps(missing),))
+
+
 @contextmanager
 def track_bands(db, entries):
     """Compare only entries touched by one atomic publication.
@@ -203,12 +257,11 @@ def track_bands(db, entries):
     A withdrawn alternative can leave eligibility unchanged. Derive losses
     and reclassifications from entry transitions, never from net totals.
     """
-    keys = json.dumps(sorted(set(entries)))
-    query = _CURRENT_LENGTHS + " WHERE c.entry IN (SELECT value FROM json_each(?)) GROUP BY c.entry"
-    before = dict(db.execute(query, (keys,)))
+    keys = sorted(set(entries))
+    before = {e: n for e, n, _ in current_lengths(db, keys)}
     yield
     if before:
-        after = dict(db.execute(query, (keys,)))
+        after = {e: n for e, n, _ in current_lengths(db, list(before))}
         losses = len(before.keys() - after.keys())
         moves = sum(current_band(before[k]) != current_band(after[k])
                     for k in before.keys() & after.keys() if before[k] != after[k])
@@ -424,7 +477,7 @@ def publish_extension(db, verdict, check):
     observed = check.get("extension_observation")
     if observed is None:
         return
-    row = db.execute(f"""SELECT v.evaluation,v.entry,v.result FROM recipient_verdicts v
+    row = db.execute(f"""SELECT v.evaluation,v.entry,v.result FROM {db.publication_tables()[2]} v
         WHERE v.id=? AND {ACTIVE_VERDICTS}""", (verdict,)).fetchone()
     if row is None:
         return
@@ -445,7 +498,7 @@ def publish_extension(db, verdict, check):
 
 def read_extension(db, verdict):
     if has_extensions(db):
-        row = db.execute(f"""SELECT v.evaluation,v.entry,v.result,x.observation FROM recipient_verdicts v
+        row = db.execute(f"""SELECT v.evaluation,v.entry,v.result,x.observation FROM {db.publication_tables()[2]} v
             JOIN extension_observations x ON x.verdict=v.id WHERE v.id=? AND {ACTIVE_VERDICTS}""",
             (verdict,)).fetchone()
         if row is not None:

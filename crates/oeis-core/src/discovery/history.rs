@@ -18,10 +18,12 @@ CREATE TABLE learning_baseline(verdict TEXT PRIMARY KEY REFERENCES recipient_ver
     used INTEGER NOT NULL,generation INTEGER,first_step INTEGER,step INTEGER,version INTEGER);
 CREATE TABLE learning_supports(id INTEGER PRIMARY KEY,verdict TEXT NOT NULL REFERENCES recipient_verdicts,
     proposal TEXT NOT NULL REFERENCES fitted_proposals,weight INTEGER NOT NULL,UNIQUE(verdict,proposal,weight));
-CREATE TABLE learning_steps(step INTEGER PRIMARY KEY,consumed INTEGER NOT NULL,produced INTEGER NOT NULL,
-    snapshot TEXT NOT NULL,epoch INTEGER NOT NULL,generation INTEGER NOT NULL,draws BLOB NOT NULL,refs BLOB NOT NULL);
 INSERT INTO learning_baseline SELECT verdict,used,applied_generation,first_step,step,model_version
-    FROM learning_use WHERE used>0;";
+    FROM learning_use WHERE used>0;
+CREATE TABLE learning_steps(
+    step INTEGER PRIMARY KEY,consumed INTEGER NOT NULL,produced INTEGER NOT NULL,
+    snapshot TEXT NOT NULL,epoch INTEGER NOT NULL,generation INTEGER NOT NULL,
+    draws BLOB NOT NULL,refs BLOB NOT NULL)";
 
 #[derive(Serialize, Deserialize, PartialEq, Eq, Clone)]
 #[serde(deny_unknown_fields)]
@@ -123,29 +125,27 @@ fn baseline(db: &Connection, step: i64, version: i64) -> Result<(Marker, Totals)
     ))
 }
 
-struct Step {
+struct Step<'a> {
     number: i64,
     consumed: i64,
     produced: i64,
-    snapshot: String,
+    snapshot: &'a str,
     epoch: i64,
     generation: i64,
-    draws: Vec<u8>,
-    refs: Vec<u8>,
+    draws: &'a [u8],
+    refs: &'a [u8],
 }
 
-const STEPS: &str =
-    "SELECT step,consumed,produced,snapshot,epoch,generation,draws,refs FROM learning_steps";
-
-impl Step {
-    fn read(r: &Row<'_>) -> Result<Self> {
-        // Reject oversized values while they are still borrowed SQLite blobs.
-        let bytes = |i: usize, max: usize| -> Result<Vec<u8>> {
+impl<'a> Step<'a> {
+    fn read(r: &'a Row<'_>) -> Result<Self> {
+        // Consume the current SQLite row before advancing. A full replay
+        // need not allocate copies of the snapshot and both blobs per step.
+        let bytes = |i: usize, max: usize| -> Result<&'a [u8]> {
             let b = r.get_ref(i)?.as_blob().map_err(|_| INVALID)?;
             if b.is_empty() || b.len() > max {
                 return Err(INVALID);
             }
-            Ok(b.to_vec())
+            Ok(b)
         };
         let draws = bytes(6, 4)?;
         let refs = bytes(7, 32 * 8)?;
@@ -159,7 +159,7 @@ impl Step {
             number: r.get(0)?,
             consumed: r.get(1)?,
             produced: r.get(2)?,
-            snapshot: r.get(3)?,
+            snapshot: r.get_ref(3)?.as_str().map_err(|_| INVALID)?,
             epoch: r.get(4)?,
             generation: r.get(5)?,
             draws,
@@ -198,8 +198,8 @@ impl Step {
             hash.update(value.to_be_bytes());
         }
         hash.update([self.draws.len() as u8]);
-        hash.update(&self.draws);
-        hash.update(&self.refs);
+        hash.update(self.draws);
+        hash.update(self.refs);
         marker.last = self.number;
         marker.uses = marker
             .uses
@@ -219,24 +219,22 @@ fn bind(hash: &mut Sha256, verdict: &str, proposal: &str, weight: i64) {
 
 pub(super) fn append(db: &Connection, batch: &Batch) -> Result<()> {
     let cursor = &batch.boundary;
-    let mut coverage = if exists(db, "learning_coverage")? {
+    let covered = exists(db, "learning_coverage")?;
+    let mut coverage = if covered {
         marker(db)?
     } else {
         // The working copy alone receives the extension. Never infer steps
         // before this boundary from the endpoints of aggregate-only saves.
-        db.execute_batch(SCHEMA)?;
+        if exists(db, "proposal_keys")? {
+            db.execute_batch(
+                &SCHEMA.replace("REFERENCES fitted_proposals", "REFERENCES proposal_keys"),
+            )?;
+        } else {
+            db.execute_batch(SCHEMA)?;
+        }
         baseline(db, cursor.step, batch.consumed)?.0
     };
-    let mut step = Step {
-        number: cursor.step + 1,
-        consumed: batch.consumed,
-        produced: batch.consumed + 1,
-        snapshot: cursor.snapshot.clone(),
-        epoch: cursor.epoch,
-        generation: cursor.generation,
-        draws: batch.draws.clone(),
-        refs: Vec::with_capacity(8 * batch.ordered.len()),
-    };
+    let mut refs = Vec::with_capacity(8 * batch.ordered.len());
     let mut insert = db.prepare_cached(
         "INSERT INTO learning_supports(verdict,proposal,weight)
         VALUES(?,?,?) ON CONFLICT(verdict,proposal,weight) DO NOTHING",
@@ -248,16 +246,26 @@ pub(super) fn append(db: &Connection, batch: &Batch) -> Result<()> {
         let key = (&s.verdict, &s.proposal, s.weight);
         coverage.supports += insert.execute(key)? as i64;
         let id: i64 = find.query_row(key, |r| r.get(0))?;
-        step.refs.extend_from_slice(&id.to_be_bytes());
+        refs.extend_from_slice(&id.to_be_bytes());
     }
+    let step = Step {
+        number: cursor.step + 1,
+        consumed: batch.consumed,
+        produced: batch.consumed + 1,
+        snapshot: &cursor.snapshot,
+        epoch: cursor.epoch,
+        generation: cursor.generation,
+        draws: &batch.draws,
+        refs: &refs,
+    };
     let mut hash = step.extend(&mut coverage)?;
     for s in &batch.ordered {
         bind(&mut hash, &s.verdict, &s.proposal, s.weight);
     }
     coverage.digest = digest(hash);
-    db.execute(
-        "INSERT INTO learning_steps VALUES(?,?,?,?,?,?,?,?)",
-        (
+    let changed = db
+        .prepare_cached("INSERT INTO learning_steps VALUES(?,?,?,?,?,?,?,?)")?
+        .execute((
             step.number,
             step.consumed,
             step.produced,
@@ -266,13 +274,15 @@ pub(super) fn append(db: &Connection, batch: &Batch) -> Result<()> {
             step.generation,
             step.draws,
             step.refs,
-        ),
-    )?;
-    db.execute(
+        ))?;
+    if changed != 1 {
+        return Err(INVALID);
+    }
+    db.prepare_cached(
         "INSERT INTO learning_coverage VALUES(1,?)
         ON CONFLICT(singleton) DO UPDATE SET marker=excluded.marker",
-        [serde_json::to_string(&coverage).map_err(|_| INVALID)?],
-    )?;
+    )?
+    .execute([serde_json::to_string(&coverage).map_err(|_| INVALID)?])?;
     Ok(())
 }
 
@@ -289,11 +299,12 @@ struct Reference {
 // must still match this verdict and exist by the step's generation.
 fn prepare_references(db: &Connection) -> Result<CachedStatement<'_>> {
     let links = linked(db)?;
+    let (_, _, verdicts) = super::active::tables(db)?;
     let sql = format!(
         "SELECT s.verdict,s.proposal,s.weight,v.result,r.source,v.entry,e.revision,
         u.offered_generation,(SELECT min(m.generation) FROM membership_events m
         WHERE m.verdict=v.id AND m.kind='withdrawal')
-        FROM learning_supports s JOIN recipient_verdicts v ON v.id=s.verdict
+        FROM learning_supports s JOIN {verdicts} v ON v.id=s.verdict
         JOIN recipient_sources r ON r.entry=v.entry JOIN fitted_evaluations e ON e.id=v.evaluation
         JOIN learning_use u ON u.verdict=v.id
         JOIN fitted_proposals p ON p.id=s.proposal AND p.evaluation=v.evaluation
@@ -388,7 +399,10 @@ pub(super) fn verify(db: &Connection, parent: Option<i64>) -> Result<Option<Stri
     let mut known = BTreeMap::new();
     let mut prefix = None;
     let mut references = prepare_references(db)?;
-    let mut stmt = db.prepare(&format!("{STEPS} ORDER BY step"))?;
+    let mut stmt = db.prepare(
+        "SELECT step,consumed,produced,snapshot,epoch,generation,draws,refs
+         FROM learning_steps ORDER BY step",
+    )?;
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
         let step = Step::read(r)?;
@@ -401,7 +415,7 @@ pub(super) fn verify(db: &Connection, parent: Option<i64>) -> Result<Option<Stri
         generation = step.generation;
         let mut hash = step.extend(&mut actual)?;
         let mut keys = step.keys();
-        for size in &step.draws {
+        for size in step.draws {
             let mut drawn = BTreeSet::new();
             for _ in 0..*size {
                 let key = keys.next().ok_or(INVALID)?;
@@ -454,12 +468,19 @@ pub(super) fn lookup(db: &Connection, number: i64) -> Result<Option<String>> {
     if !exists(db, "learning_coverage")? || number < marker(db)?.first {
         return Ok(None);
     }
-    let mut stmt = db.prepare_cached(&format!("{STEPS} WHERE step=?"))?;
+    let boundary = Boundary::read(db)?;
+    let mut stmt = db.prepare_cached(
+        "SELECT step,consumed,produced,snapshot,epoch,generation,draws,refs
+         FROM learning_steps WHERE step=?",
+    )?;
     let mut rows = stmt.query([number])?;
     let Some(row) = rows.next()? else {
         return Ok(None);
     };
     let step = Step::read(row)?;
+    if step.snapshot != boundary.snapshot || step.epoch != boundary.epoch {
+        return Err(INVALID);
+    }
     let mut references = prepare_references(db)?;
     let supports: Vec<Value> = step
         .keys()

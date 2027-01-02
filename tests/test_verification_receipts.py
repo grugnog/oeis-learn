@@ -8,15 +8,10 @@ import pytest
 
 from fixtures.drivers import advance_check, drain_checks, open_groups
 from fixtures.catalog import CatalogEntry
-from fixtures.publication import IDENTITY, LONG, SHORT, evaluated
+from fixtures.publication import EXPENSIVE, IDENTITY, LONG, SHORT, evaluated
 from oeis_learn import _native, attribution, evidence, matching, publication, qualification
+from fixtures.publication import create_history
 from oeis_learn.tested import TestedStore as Results
-
-EXPENSIVE = ("(program (local $b0 bigint) (local $c0 control) "
-             "(loop $c0 (to_control (select (lt $index (param.get p0)) (int 0) $index)) "
-             "(set $b0 (add (get $b0) (int 1)))) "
-             "(return (select (lt $index (param.get p0)) $index (get $b0))))")
-
 
 def group_for(root, tmp_path, entry, program=IDENTITY, assignment=()):
     path = tmp_path / "projection"
@@ -777,7 +772,7 @@ def test_step_history_binds_order_origin_and_usage_after_withdrawal(catalog, tmp
 
 def test_step_history_checks_reattestation_for_each_recipient(catalog, tmp_path):
     from random import Random
-    from oeis_learn import migration, training_snapshot
+    from oeis_learn import training_snapshot
 
     snapshot, evaluate = evaluated(catalog, tmp_path)
     with closing(_native.Store(":memory:")) as db:
@@ -790,7 +785,7 @@ def test_step_history_checks_reattestation_for_each_recipient(catalog, tmp_path)
         step = training_snapshot.learning_step(db, 1)
 
         # A shared proposal needs a separate link for each re-attested recipient.
-        migration.create_history(db)
+        create_history(db)
         db.execute("UPDATE origin_summary SET solver='reattest'")
         db.execute("INSERT INTO attested_links(verdict,proposal) SELECT verdict,proposal FROM learning_supports")
         assert training_snapshot.step_coverage(db) == marker

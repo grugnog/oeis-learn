@@ -76,7 +76,7 @@ def print_rows(kind, rows, output, limit):
 def run_listing(args):
     try:
         entries = entry_filter(args.entry, args.ids_file)
-        with RecoveryPoints(args.state).publication(args.generation) as (record, owner):
+        with RecoveryPoints(args.state).publication(args.generation, metadata=True) as (record, owner):
             rows = program_rows(owner.db, record["generation"], args, entries)
             if args.kind == "sequences":
                 rows = sequence_rows(rows)
@@ -117,35 +117,71 @@ def program_rows(db, generation, args, entries):
             raise ValueError("catalog revision mismatch")
         return keywords_pass(catalog_build.pinned_keywords(reader, entry)[1], include, exclude)
 
-    observation, link = "NULL", ""
+    # Resolve a narrow page on the (entry,evaluation) tree. The native
+    # store freezes the entire result of execute(), even for fetchone().
+    # Keep large observations, bindings and programs out of that cursor.
+    programs = getattr(args, "kind", "programs") == "programs"
+    detail = programs and getattr(args, "format", None) != "ids"
+    # Sequence groups and Python-side filters can consume more candidates
+    # than the requested output. Keep their normal seek window.
+    page_size = 64
+    limit = getattr(args, "limit", None)
+    if programs and not (args.tier or include or exclude) and type(limit) is int and 0 < limit < page_size:
+        page_size = limit
     if extensions:
-        observation = "x.observation"
-        how = "JOIN" if args.category == "possible-extension" else "LEFT JOIN"
-        link = f"{how} extension_observations x ON x.verdict=v.id"
-    query = f"""SELECT v.entry,v.id,v.result,e.binding,e.revision,e.rules,e.id,{observation}
-        FROM recipient_verdicts v JOIN fitted_evaluations e ON e.id=v.evaluation {link}
+        observed = "EXISTS(SELECT 1 FROM extension_observations x WHERE x.verdict=v.id)"
+        verdicts = db.publication_tables()[2]
+    else:
+        observed = "0"
+    query = f"""SELECT v.entry,v.evaluation,v.id,e.revision,
+            json_extract(v.result,'$.matched'),json_extract(v.result,'$.eligible'),
+            json_extract(v.result,'$.stop_reason'),{observed}
+        FROM recipient_verdicts v CROSS JOIN fitted_evaluations e ON e.id=v.evaluation
         WHERE json_extract(v.result,'$.stop_reason') IN ('source_end','source_limited')
         AND {qualification.ACTIVE_VERDICTS}"""
-    values = []
-    if entries is not None:
-        query += " AND v.entry IN (SELECT value FROM json_each(?))"
-        values.append(json.dumps(entries))
-    for row in db.execute(query + " ORDER BY v.entry,v.evaluation", values):
-        entry, verdict, raw, encoded, revision, rules, evaluation, observed = row
-        check = json.loads(raw)
-        prediction = qualification.extension_projection(evaluation, entry, check, json.loads(observed) if observed else None)
-        tier = qualification.current_band(check["matched"]) if check["eligible"] else None
-        if ((args.category == "qualified" and tier is None) or (args.tier and tier not in args.tier)
-                or not allowed(entry, revision)):
+    if args.category == "possible-extension":
+        query += " AND " + observed
+    if args.category == "qualified" or args.tier:
+        query += " AND json_extract(v.result,'$.eligible')"
+
+    def candidates():
+        if entries is None:
+            seek = "(v.entry,v.evaluation)>(?,?)"
+            selected = ("",)
+        else:
+            seek = "v.entry=? AND v.evaluation>?"
+            selected = sorted(set(entries))
+        for key in selected:
+            after = key, ""
+            sql = query + f" AND {seek} ORDER BY v.entry,v.evaluation LIMIT ?"
+            while page := db.execute(sql, (*after, page_size)).fetchall():
+                yield from page
+                if len(page) != page_size:
+                    break
+                after = page[-1][:2]
+
+    for entry, evaluation, verdict, revision, matched, eligible, stop, extended in candidates():
+        tier = qualification.current_band(matched) if eligible else None
+        if (args.tier and tier not in args.tier) or not allowed(entry, revision):
             continue
-        binding = json.loads(encoded)
-        assignment = binding["assignment"]
-        yield dict(generation=generation, entry=entry, tier=tier, matched=check["matched"],
-                   held_out=check["held_out"], qualification_policy=ORIGINAL_POLICY,
-                   full_match=check["stop_reason"] == "source_end", qualified=check["eligible"],
-                   stop_reason=check["stop_reason"], possible_extension=prediction, audit_id=verdict,
-                   source_id=check["source_id"], assignment=assignment, rule=json.loads(rules)[0],
-                   program=_native.validate_assignment(binding["structure"], assignment))
+        prediction = None
+        if extended:
+            result, observation = db.execute(f"""SELECT v.result,x.observation FROM {verdicts} v
+                JOIN extension_observations x ON x.verdict=v.id WHERE v.id=+?""", (verdict,)).fetchone()
+            prediction = qualification.extension_projection(evaluation, entry, json.loads(result),
+                                                               json.loads(observation))
+        row = dict(generation=generation, entry=entry, tier=tier, matched=matched,
+                   qualification_policy=ORIGINAL_POLICY, full_match=stop == "source_end",
+                   qualified=bool(eligible), stop_reason=stop, possible_extension=prediction)
+        if detail:
+            structure, raw, rules, held, source = db.execute("""SELECT e.structure,e.assignment,e.rules,
+                    json_extract(v.result,'$.held_out'),json_extract(v.result,'$.source_id')
+                FROM recipient_verdicts v JOIN fitted_evaluations e ON e.id=v.evaluation WHERE v.id=+?""",
+                (verdict,)).fetchone()
+            assignment = json.loads(raw)
+            row.update(held_out=held, audit_id=verdict, source_id=source, assignment=assignment,
+                       rule=json.loads(rules)[0], program=_native.validate_assignment(structure, assignment))
+        yield row
 
 
 def sequence_rows(rows):

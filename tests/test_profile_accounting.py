@@ -397,3 +397,352 @@ def test_intermediate_active_and_suspended_balances_are_checked(profile_cli):
         with pytest.raises(ValueError, match="balance"):
             workload.verification(rows)
         rows[1]["verification"][key] -= 1
+
+
+def test_storage_cut_deduplicates_allocation_and_keeps_residuals(tmp_path):
+    import os
+    from scripts.profile_report import storage_cut
+
+    state = tmp_path / "state"
+    state.mkdir()
+    data = state / "current.sqlite"
+    with data.open("wb") as output:
+        output.seek(8 << 20)
+        output.write(b"x")
+    (state / "current.sqlite-wal").write_bytes(b"journal")
+    (state / "current.sqlite-shm").write_bytes(b"mapped")
+    (state / "other").write_bytes(b"?")
+    (state / "pointer").symlink_to(data)
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    os.link(data, stage / "work.sqlite")
+    (stage / "bundle.pt").write_bytes(b"hi")
+    cut = storage_cut({"state": state, "stage": stage}, {"attempts": 2, "resolved": 0})
+    assert cut["logical"] == (8 << 20) + 17
+    assert cut["aliases"] == 1 and cut["symlinks"] == 1
+    assert cut["allocated"] == sum(file.stat().st_blocks * 512 for file in [
+        data, state / "current.sqlite-wal", state / "current.sqlite-shm", state / "other", stage / "bundle.pt"])
+    volume, = cut["volumes"].values()
+    assert volume["categories"]["sidecars"]["logical"] == 13
+    assert volume["categories"]["residual"]["logical"] == 1
+    assert cut["per_unit"] == {"attempts": cut["allocated"]/2, "resolved": None}
+
+
+def test_storage_cut_uses_device_and_inode(tmp_path, monkeypatch):
+    from pathlib import Path
+    from types import SimpleNamespace
+    from scripts.profile_report import storage_cut
+
+    for filename in ("left", "right"):
+        (tmp_path / filename).write_bytes(b"data")
+    original = Path.lstat
+
+    def split(path):
+        info = original(path)
+        if path.name in ("left", "right"):
+            return SimpleNamespace(st_mode=info.st_mode, st_dev=int(path.name == "right"),
+                                   st_ino=11, st_size=4, st_blocks=1)
+        return info
+
+    monkeypatch.setattr(Path, "lstat", split)
+    result = storage_cut({"state": tmp_path})
+    assert result["allocated"] == 1024 and len(result["volumes"]) == 2
+
+
+def test_table_budget_without_dbstat(tmp_path):
+    import sqlite3
+    from contextlib import closing
+    from scripts.profile_storage import database_cut
+
+    path = tmp_path / "copy.sqlite"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("CREATE TABLE evidence(id INTEGER PRIMARY KEY, data BLOB)")
+        db.execute("CREATE INDEX by_data ON evidence(data)")
+        db.executemany("INSERT INTO evidence(data) VALUES(?)", [(b"bytes",)] * 20)
+    before = path.read_bytes()
+    for fallback in (True, False):
+        cut = database_cut(path, fallback=fallback)
+        field = cut["tables"]["evidence"]["fields"]["data"]
+        assert field == dict(values=20, unique=1, bytes=100, largest=5, max_fanout=20)
+        assert cut["page_count"] * cut["page_size"] == len(before)
+        if cut["pages"] is not None:
+            assert cut["pages"]["by_data"] > 0
+        else:
+            assert cut["tables"]["evidence"]["rebuilt_bytes"] > 0
+    assert path.read_bytes() == before
+
+
+def test_database_cut_stopped_inventory_and_source_guard(tmp_path):
+    from contextlib import closing
+    import sqlite3
+    import unittest
+    from unittest.mock import patch
+    from scripts import profile_storage
+
+    check = unittest.TestCase()
+    for name in ("requests.sqlite", "cache.sqlite", "current.sqlite", "executions.sqlite", "unrelated.sqlite"):
+        with closing(sqlite3.connect(tmp_path / name)) as db, db:
+            db.execute("CREATE TABLE counts(value TEXT)")
+            db.execute("INSERT INTO counts VALUES('leave this private')")
+    def inventory():
+        return {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in tmp_path.iterdir()}
+    before = inventory()
+    result = profile_storage.stopped_databases(tmp_path)
+    assert set(result) == set(before) - {"unrelated.sqlite"}
+    assert "leave this private" not in str(result) and inventory() == before
+    source = tmp_path / "requests.sqlite"
+    for suffix in ("-wal", "-journal"):
+        side = tmp_path / ("executions.sqlite"+suffix)
+        side.write_bytes(b"pending")
+        with check.assertRaisesRegex(ValueError, "standalone"):
+            profile_storage.stopped_databases(tmp_path)
+        assert side.read_bytes() == b"pending"
+        side.unlink()
+    with patch.object(profile_storage, "database_cut", side_effect=lambda p: p.touch()):
+        with check.assertRaisesRegex(ValueError, "changed"):
+            profile_storage.stopped_databases(tmp_path)
+    source.unlink()
+    source.symlink_to(tmp_path / "current.sqlite")
+    with check.assertRaisesRegex(ValueError, "standalone"):
+        profile_storage.stopped_databases(tmp_path)
+
+
+def test_database_cut_samples_generations_entries_and_periods(tmp_path):
+    import json
+    import sqlite3
+    from contextlib import closing
+    from scripts.profile_storage import database_cut
+
+    path = tmp_path / "legacy.sqlite"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executescript("""
+            CREATE TABLE clean_events(generation,entry,result,extra);
+            CREATE INDEX by_entry ON clean_events(entry);
+            CREATE INDEX by_generation ON clean_events(generation);
+            CREATE TABLE proposal_templates(period,digest,generation,
+                PRIMARY KEY(period,digest)) WITHOUT ROWID;
+        """)
+        for i in range(1000):
+            # A prefix has no coverage of the other entries or late history.
+            entry = "early" if i < 600 else "rare" if i == 613 else "late"
+            extra = json.dumps({"origin": {"private": "same"}, "rewrite":
+                                "last" * 1000 if i == 999 else str(i), "untrusted-key": i})
+            db.execute("INSERT INTO clean_events(rowid,generation,entry,result,extra) VALUES(?,?,?,?,?)",
+                       (2*i-500, i//200, entry, i%2, extra))
+            db.execute("INSERT INTO proposal_templates VALUES(?,?,?)", (f"private-{i//250}", i, 1))
+    before = path.read_bytes()
+    for fallback in (False, True):
+        out = database_cut(path, limit=64, fallback=fallback)
+        events = out["tables"]["clean_events"]
+        assert events["rows"] == 1000 and 5 <= events["sampled"] <= 64
+        assert events["fields"]["entry"]["unique"] == 3
+        assert events["fields"]["generation"]["unique"] == 5
+        assert events["fields"]["result"]["max_fanout"] > 1
+        assert events["nested"]["extra.origin"]["max_fanout"] == events["sampled"]
+        assert events["nested"]["extra.rewrite"]["largest"] >= 4000
+        assert out["tables"]["proposal_templates"]["fields"]["period"]["unique"] == 4
+        assert out["index_owners"]["by_entry"] == "clean_events"
+        assert events["sampling"]["basis"] == "stratified sample"
+        assert "private" not in json.dumps(out) and "untrusted-key" not in json.dumps(out)
+        if out["pages"] is None:
+            assert "sample only" in events["estimate_basis"]
+        else:
+            assert out["page_count"] * out["page_size"] == sum(out["pages"].values()) + out["unassigned"]
+    assert path.read_bytes() == before
+
+
+def test_database_cut_handles_sparse_rows_and_large_fields(tmp_path):
+    import sqlite3
+    from contextlib import closing
+    from scripts.profile_storage import database_cut
+
+    path = tmp_path / "copy.db"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute('CREATE TABLE "odd""name"(id INTEGER PRIMARY KEY, data)')
+        db.executemany('INSERT INTO "odd""name" VALUES(?,?)',
+                       [(-19, None), (5, b"{invalid"), (2**62, b"x" * (2 << 20))])
+        db.execute("CREATE TABLE empty(x)")
+    snap = database_cut(path, fallback=True)
+    cut = snap["tables"]['odd"name']
+    assert cut["sampled"] == 3
+    assert cut["sampling"]["omitted"] == {"data": 1}
+    assert cut["sampling"]["invalid_json"] == {"data": 1}
+    assert snap["tables"]["empty"]["sampled"] == 0
+    assert database_cut(path, limit=1)["tables"]['odd"name']["sampled"] == 1
+
+
+def test_interval_growth_uses_deltas_and_one_reserve():
+    from scripts.profile_report import storage_interval, growth_forecast
+
+    def cut(n, free):
+        categories = {"discovery": {"allocated": n*90}, "tested": {"allocated": 10*n}}
+        return dict(run="r", policy="p", build="a", catalog="c", layout="migration/v1", mix="m",
+                    phase="retired", vanished=0, end_ns=n*10**9,
+                    volumes={"disk": dict(allocated=n*100, categories=categories, free=free)},
+                    work=dict(attempts=n*10, resolved=n*5, saves=n, active_seconds=n*3600))
+
+    a, b, c = cut(1, 1000), cut(2, 900), cut(3, 800)
+    first = storage_interval(a, b, {"disk": 260})
+    second = storage_interval(b, c, {"disk": 320})
+    data = first["volumes"]["disk"]
+    assert data["per_unit"] == dict(attempts=10, resolved=20, saves=100, active_hours=100)
+    assert data["cache_growth"] == 10 and data["reclaimable"] is None
+    assert data["retained"] == 100 and data["transient"] == 60
+    report = growth_forecast([first, second], {"disk": 100}, hours=12)
+    assert report["crossing_hours"] == 6.4 and report["limiting"] == "disk"
+    assert report["status"] == "insufficient"
+    assert growth_forecast([second], {"disk": 100})["status"] == "unknown"
+    from scripts.profile_report import stopped_growth
+    estimate = dict(source=dict(run_id="r"), build="a", policy="p", layout="migration/v1", target_revision="c",
+                    volumes={"disk": dict(roles=["work"], reserve=100)})
+    observations = dict(mix="m", cuts=[a, b, c], peaks=[{"disk": 260}, {"disk": 320}], hours=1)
+    assert stopped_growth(estimate, observations)["status"] == "fit"
+    for field in ("catalog", "mix", "run", "layout", "policy", "build", "phase"):
+        changed = dict(b, **{field: "wrong"})
+        assert stopped_growth(estimate, dict(observations, cuts=[a, changed, c]))["status"] == "unknown"
+    for segment in (first, second):
+        row = segment["volumes"]["disk"]
+        segment["volumes"]["other"] = dict(row, per_unit=dict(active_hours=None))
+    short = growth_forecast([first, second], {"disk": 700, "other": 0}, hours=.1)
+    assert short["status"] == "insufficient" and short["limiting"] == "disk"
+    assert short["volumes"]["disk"]["next_save_margin"] == -60
+    assert short["volumes"]["other"]["status"] == "unknown"
+    with pytest.raises(ValueError, match="cut"):
+        storage_interval(b, a, {"disk": 320})
+
+
+def test_database_cut_interior_keys_omissions_and_sparse_strata(tmp_path):
+    import sqlite3
+    from contextlib import closing
+    from scripts.profile_storage import database_cut
+
+    path = tmp_path / "fields.db"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executescript("""
+            CREATE TABLE snapshots(period TEXT, key INTEGER, value,
+                PRIMARY KEY(period, key DESC)) WITHOUT ROWID;
+            CREATE TABLE sparse(period INTEGER, part INTEGER, value,
+                PRIMARY KEY(period DESC, part)) WITHOUT ROWID;
+            CREATE TABLE big_keys(id BLOB PRIMARY KEY, payload) WITHOUT ROWID;
+            CREATE TABLE text_ids(id TEXT PRIMARY KEY, payload) WITHOUT ROWID;
+        """)
+        db.executemany("INSERT INTO snapshots VALUES('private',?,?)", (
+            (i, b'i'*4000 if 125 <= i <= 374 else b'e'*2000 if i == 0 else None) for i in range(500)))
+        db.executemany("INSERT INTO sparse VALUES(9,?,?)", (
+            (i*10**9, b'x'*300 if 2200 <= i <= 2800 else b'e') for i in range(5001)))
+        db.execute("INSERT INTO big_keys VALUES(zeroblob(2000000),1),(X'AA', NULL),(X'BB',zeroblob(2000000))")
+        db.executemany("INSERT INTO text_ids VALUES(?,0)", ((str(i),) for i in range(5001)))
+    for fallback in (False, True):
+        tables = database_cut(path, limit=64, fallback=fallback)["tables"]
+        indexed = tables["snapshots"]
+        assert indexed["fields"]["value"]["largest"] == 4000
+        assert indexed["fields"]["value"]["unique"] == 2
+        assert indexed["sampling"]["interior"] == "rank windows"
+        assert indexed["sampling"]["unsampled_rows"] == 500-indexed["sampled"]
+        assert tables["sparse"]["fields"]["value"]["largest"] == 300
+        assert tables["sparse"]["sampling"]["interior"] == "numeric key ranges"
+        cut = tables["big_keys"]
+        assert cut["sampled"] == 2 and cut["sampling"]["oversized_key_seeks"] == 1
+        assert cut["sampling"]["omitted"] == {"payload": 1}
+        assert cut["sampling"]["nulls"] == {"payload": 1}
+        assert "rebuilt_bytes" not in cut
+        assert tables["text_ids"]["sampling"]["interior"] == "unverified"
+        assert "private" not in repr(tables)
+
+
+def test_retention_charges_pins_once_even_across_roles(tmp_path):
+    from scripts.profile_report import storage_cut, storage_interval
+
+    state, stage = tmp_path/"state", tmp_path/"stage"
+    for directory in (stage, state/"recovery"/"pages"/"replica-0", state/"attempt-samples", state/"history"):
+        directory.mkdir(parents=True)
+    files = [state/"current.sqlite", state/"current.sqlite-wal", state/"history"/"old",
+             state/"attempt-samples"/"example", state/"recovery"/"pages"/"replica-0"/"part",
+             stage/"retained"]
+    for i, path in enumerate(files, 1):
+        path.write_bytes(b"x" * (i*4096))
+    alias = stage/"shared"
+    alias.hardlink_to(files[4])
+    cost = [path.stat().st_blocks*512 for path in files]
+
+    def cut(n):
+        row = storage_cut(dict(state=state, stage=stage), pins=[files[4], alias, files[5]])
+        return dict(row, run="r", build="b", policy="p", catalog="c", layout="sqlite", mix="m",
+                    phase="retired", end_ns=n, work=dict(saves=n, active_seconds=n))
+
+    first = cut(1)
+    device, = first["volumes"]
+    volume = first["volumes"][device]
+    assert volume["allocated"] == sum(cost)
+    assert volume["pinned"] == cost[4] + cost[5] and first["aliases"] == 1
+    assert volume["categories"]["attempt-samples"]["allocated"] == cost[3]
+    assert volume["categories"]["replica-0"]["allocated"] == cost[4]
+    files[0].rename(state/"attempt-samples"/"relabeled")
+    second = cut(2)
+    interval = storage_interval(first, second, {device: sum(cost) + 100})["volumes"][device]
+    assert interval["growth"] == 0 and interval["reclaimable"] is None
+    assert interval["classes"]["discovery"]["after"] == 0
+    assert interval["pinned"] == cost[4] + cost[5]
+    second["volumes"][device]["categories"]["stage"]["allocated"] += cost[4]
+    with pytest.raises(ValueError, match="inventory"):
+        storage_interval(first, second, {device: sum(cost) + 100})
+    with pytest.raises(ValueError, match="pin"):
+        storage_cut(dict(state=state), pins=[files[5]])
+    files[4].unlink()
+    with pytest.raises(ValueError, match="pin"):
+        cut(3)
+
+
+def test_immutable_image_pages_charge_indexes_once(tmp_path):
+    from scripts.profile_storage import database_cut
+    import sqlite3
+    from contextlib import closing
+
+    path = tmp_path / "work.sqlite"
+    with closing(sqlite3.connect(path)) as db:
+        db.executescript("""
+            CREATE TABLE items(value TEXT);
+            CREATE INDEX by_value ON items(value);
+            INSERT INTO items VALUES ('one'), ('two');
+        """)
+        size = db.execute("PRAGMA page_size").fetchone()[0]
+        available = db.execute("SELECT 1 FROM pragma_module_list WHERE name='dbstat'").fetchone()
+    before = path.read_bytes()
+    report = database_cut(path)
+    if available:
+        assert report["table_bytes"]["items"] == 2 * size
+        assert report["index_owners"] == {"by_value": "items"}
+        assert report["pages"]["by_value"] == size
+        assert sum(report["table_bytes"].values()) == len(before)
+    else:
+        assert report["table_bytes"] is report["pages"] is None
+    assert database_cut(path, fallback=True)["table_bytes"] is None
+    assert path.read_bytes() == before and list(tmp_path.iterdir()) == [path]
+
+
+def test_growth_cut_verifies_recovery_pins_or_reports_unknown(tmp_path, stopped_publication, capsys):
+    from scripts import profile_storage
+    from oeis_learn.state import RecoveryPoints
+    import sys
+    import json
+    from unittest.mock import patch
+
+    state = stopped_publication.state
+    metadata = tmp_path/"metadata.json"
+    metadata.write_text(json.dumps(dict(phase="retired", build="b", policy="p", run="r", catalog="c",
+                                        layout="sqlite", mix="m", work={"saves": 1})))
+
+    def capture():
+        with patch.object(sys, "argv", ["profile_storage", str(state), "--growth-cut", str(metadata)]):
+            profile_storage.main()
+        return json.loads(capsys.readouterr().out)
+
+    report = RecoveryPoints(state).cleanup_report()
+    measured = capture()
+    total = sum(v["pinned"] for v in measured["volumes"].values())
+    assert total == report["pinned_allocated_bytes"] > 0
+    assert measured["allocated"] == report["physical_allocated_bytes"]
+    next((state/"recovery").glob("*.commit")).unlink()
+    partial = capture()
+    assert all(v["pinned"] is None for v in partial["volumes"].values())
+    assert any("pin" in reason for reason in partial["limitations"])

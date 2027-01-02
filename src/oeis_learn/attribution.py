@@ -30,6 +30,16 @@ def origin(operation, earlier=None, parent=None):
                 parent=parent["reference"] if parent else None, earlier=earlier or {})
 
 
+FAILURE_REASONS = frozenset(("inconsistent", "invalid_source", "invalid_operation",
+                             "resource_exhausted", "indeterminate", "unsupported", "timeout"))
+
+
+def failure_category(proposal):
+    solver, reason = proposal.get("solver"), proposal.get("terminal_reason")
+    return (solver if solver in ("solver", "fast") else "other",
+            reason if reason in FAILURE_REASONS else "unknown")
+
+
 def proposal(run, cursor, prompt, origin, model_version, policy, rng_ref, solver, structure, assignment,
              *, fit_inputs=None):
     """A retry at one run position has one ID even if the result is redelivered."""
@@ -211,16 +221,25 @@ class CurrentDiscovery:
         self.membership = Counter()
         self.breakdown = {k: Counter() for k in ("by_route", "by_strategy", "indirect", "earlier", "by_band", "full_by_source")}
 
-    def report(self):
-        from .qualification import current_band
-
-        for rowid, entry, kind, solver, origin_entry, encoded, length in self.db.execute("""
+    def _admissions(self):
+        # The owner is single-threaded and reporting makes no writes.
+        # Advance by the immutable membership rowid to avoid staging the
+        # whole publication when rebuilding counters after a cold start.
+        after = self.cursor
+        while rows := self.db.execute("""
                 SELECT m.rowid, v.entry, m.kind, p.solver, p.entry,
                        CASE WHEN m.kind='first_current' THEN p.tags END,
                        CASE WHEN m.kind='first_current' THEN json_extract(v.result,'$.matched') END
                 FROM membership_events m JOIN recipient_verdicts v ON m.verdict=v.id
                 JOIN origin_summary p ON m.proposal=p.proposal
-                WHERE m.rowid>? ORDER BY m.rowid""", (self.cursor,)):
+                WHERE m.rowid>? ORDER BY m.rowid LIMIT 256""", (after,)).fetchall():
+            yield from rows
+            after = rows[-1][0]
+
+    def report(self):
+        from .qualification import current_band
+
+        for rowid, entry, kind, solver, origin_entry, encoded, length in self._admissions():
             self.cursor = rowid
             self.membership[kind] += 1
             if solver in ("reattest", "review") and kind in ("first_current", "first_historical"):

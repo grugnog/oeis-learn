@@ -306,7 +306,9 @@ def test_independent_draws_keep_their_prompt_rows(catalog, tmp_path, monkeypatch
     entries = {f"A{i:06}": [(n, n) for n in range(4)] for i in range(1, 5)}
     root = catalog(entries)
     identity = "(program (return $index))"
-    structures = [f"(program (return (int {i})))" for i in selected]
+    # Make every pending draw representable in the structural vocabulary.
+    structures = [f"(program (return {expr}))" for expr in
+                  ("(int 0)", "(int 1)", "(add $index (int 1))", "(mul $index $index)")]
     draws = []
 
     def native_draw(inputs):

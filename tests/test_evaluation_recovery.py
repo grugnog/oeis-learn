@@ -9,7 +9,7 @@ import pytest
 from fixtures.admission import proposal
 from fixtures.drivers import FittedReplay, advance_check, drain_checks, open_groups
 from fixtures.receipts import learning_summary, membership_events
-from oeis_learn import _native, attribution, matching, rewrite, state
+from oeis_learn import _native, attribution, checkpoint_reports, matching, rewrite, state
 from oeis_learn.evaluation import CurrentArchive, unpack
 from oeis_learn.obligations import WorkLedger, WorkPressure
 
@@ -68,6 +68,88 @@ def test_duplicate_mid_slice_and_after_cache_eviction(catalog, tmp_path):
         assert resumed.stats()["reused"] == 2
         assert [p["cursor"] for rows, _ in resumed.deliveries() for p in rows] == [1, 2, 3]
         assert sum(e["kind"] == "repeat" for e in membership_events(resumed.publisher.db)) == 2
+
+
+def test_cold_screen_keeps_zero_hits_gaps_origin_scores_and_hidden_failures(catalog, tmp_path):
+    from fixtures.evaluation import evaluate
+
+    hidden, exact, shifted = "A000002", "A000003", "A000004"
+    root = catalog({
+        ENTRY: [(n, n + (n == 3)) for n in range(40)],
+        hidden: [(n, n + (n == 27)) for n in range(40)],
+        exact: [(n, n) for n in range(40)],
+        shifted: [(n, n+1) for n in range(40)],
+    })
+    path = tmp_path / "state"
+
+    def check(session, cursor, program, origin, assignment=()):
+        package = json.loads(_native.frozen_package(program, list(assignment)))
+        expected = evaluate(root, package, [origin])
+        drain_checks(session)
+        (proposals, visible), = session.deliveries()
+        assert [p["cursor"] for p in proposals] == [cursor]
+        assert visible["origins"] == expected["origins"]
+        assert visible["survivors"] == expected["survivors"]
+        assert not session.ledger.pending()
+        return visible
+
+    with CurrentArchive(root, path) as session:
+        miss = "(program (return (int 0)))"
+        session.enqueue([proposal(1, miss)])
+        empty = check(session, 1, miss, ENTRY)
+        assert empty["survivors"] == []
+        assert session.stats()["empty_screens"] == 1 and not session.stats()["failed_fits"]
+        assert not session.stats()["new_verdicts"]
+        session.ledger.slice_limit = 1
+        session.enqueue([proposal(2)])
+        assert advance_check(session)
+        assert session.ledger.pending() and not list(session.deliveries())
+        session.publish({}, {}, lambda: 0)
+    with CurrentArchive(root, path) as resumed:
+        assert check(resumed, 2, IDENTITY, ENTRY)["survivors"] == [hidden, exact]
+        assert resumed.publisher.training().entry_ids == [exact]
+        assert resumed.stats()["new_verdicts"] == 2
+        resumed.publish({}, {}, lambda: 0)
+    for name in ("executions.sqlite", "cache.sqlite"):
+        (path / name).unlink(missing_ok=True)
+    with CurrentArchive(root, path) as cold:
+        # The earlier survivors do not contain this new origin's score.
+        cold.enqueue([proposal(3, entry=shifted)])
+        again = check(cold, 3, IDENTITY, shifted)
+        assert again["origins"][shifted]["exact"] == 0
+        assert again["survivors"] == [hidden, exact] and cold.stats()["new_verdicts"] == 2
+        changed = "(program (return (add $index (param.get p0))))"
+        for i, offset in enumerate(("1", "2"), 4):
+            cold.enqueue([proposal(i, changed, [offset])])
+            result = check(cold, i, changed, ENTRY, [offset])
+            assert result["survivors"] == ([shifted] if offset == "1" else [])
+        assert cold.publisher.training().entry_ids == [exact, shifted]
+        # The source proposal is durable. The old ledger retired the visible
+        # delivery. Reconstruct the answer from the saved binding and pinned
+        # prompt domain. A missing recipient verdict cannot answer this query.
+        binding, original = cold.db.execute("""SELECT e.binding,p.data FROM fitted_evaluations e
+            JOIN fitted_proposals p ON p.evaluation=e.id WHERE json_extract(p.data,'$.cursor')=1""").fetchone()
+        archived = json.loads(binding)
+        assert json.loads(original)["structure"] == miss
+        restored = evaluate(root, archived["executable"], [ENTRY])
+        assert not restored["unresolved"] and restored["survivors"] == []
+        assert restored["origins"] == empty["origins"]
+        before = cold.stats()["new_verdicts"]
+        for cursor, origin, limit in ((6, ENTRY, 256), (7, shifted, 256), (8, ENTRY, 1)):
+            cold.ledger.slice_limit = limit
+            cold.enqueue([proposal(cursor, miss, entry=origin)])
+            result = check(cold, cursor, miss, origin)
+            assert not result["survivors"]
+            if origin == ENTRY:
+                assert result["origins"] == empty["origins"]
+            assert cold.stats()["new_verdicts"] == before
+        assert not cold.db.execute("SELECT 1 FROM work_gaps LIMIT 1").fetchone()
+    other = catalog({ENTRY: [(n, 0) for n in range(40)]}, name="changed", revision="different")
+    with CurrentArchive(other, tmp_path / "changed-state") as session:
+        session.enqueue([proposal(1, miss)])
+        drain_checks(session)
+        (_, visible), = session.deliveries()
+        assert visible["survivors"] == [ENTRY]
 
 
 def test_blocked_reserve_and_bounded_failure_retry(catalog, tmp_path):
@@ -267,8 +349,9 @@ def test_semantic_fallback_and_elapsed_clock(catalog, tmp_path, monkeypatch, cap
         # Make a valid commit with an inconsistent cursor. Then one whose
         # learner is unreadable despite matching its new content address.
         saved = run.capture()
+        from fixtures.drivers import corrupt_publication
         saved["catalog_order_cursor"] = ("bad", 0, 0)
-        run.archive.publish(saved, run.progress(), run.elapsed)
+        corrupt_publication(run, saved, monkeypatch)
         marker = run.archive.points._records()[0]
         record = json.loads(marker.read_bytes())
         record.update(generation=3)
@@ -280,7 +363,7 @@ def test_semantic_fallback_and_elapsed_clock(catalog, tmp_path, monkeypatch, cap
         (marker.parent / f"{3:016}-{hashlib.sha256(raw).hexdigest()}.commit").write_bytes(raw)
     from oeis_learn import migration
     with pytest.raises(ValueError, match="recover the damaged"):
-        migration.migrate(dest, root, tmp_path / "epoch")
+        migration.migrate(dest, root, tmp_path / "epoch", stage=tmp_path/"stage")
     with closing(Run(root, dest, "cpu", **options)) as run:
         assert run.archive.generation == 1
         assert len(run.archive.rejected) == 2
@@ -404,17 +487,17 @@ def test_draining_recovered_work_before_migration(catalog, tmp_path, monkeypatch
         assert session.claim()
         assert session.ledger.pending() == 3
         run.save()
-    blocked = migration.migrate(path, root, target)
+    blocked = migration.migrate(path, root, target, stage=tmp_path/"stage")
     assert blocked["pending"]["blockers"]["drain_work_items"] == 3
     monkeypatch.setattr(signal, "signal", lambda *args: None)
     args = ["run", "--catalog", str(root), "--state", str(path), "--device", "cpu",
             "--drain", "--fast-workers", "1", "--solver-workers", "1", "--check-workers", "1"]
     assert cli.main(args) == 0
-    assert migration.migrate(path, root, target)["pending"]["blockers"]["drain_work_items"] == 1
+    assert migration.migrate(path, root, target, stage=tmp_path/"stage")["pending"]["blockers"]["drain_work_items"] == 1
     assert cli.main([*args, "--retry-verification"]) == 0
-    preview = migration.migrate(path, root, target)
+    preview = migration.migrate(path, root, target, stage=tmp_path/"stage")
     assert not preview["pending"]["blockers"]
-    migration.migrate(path, root, target, preview["digest"])
+    migration.migrate(path, root, target, preview["digest"], stage=tmp_path/"stage")
     for folder in (target, path):
         with closing(Run(root, folder, "cpu", **workers)) as run:
             assert not run.archive.ledger.pending() and not run.submitted
@@ -469,10 +552,10 @@ def test_replay_regenerates_instructions_and_preserves_bound_limits(catalog, tmp
         session.publish({}, {}, lambda: 0)
         verdict, = session.view.support.values()
         proof = session.publisher.verdict(verdict)
-        state._rebuild_selection(proof)
+        checkpoint_reports._rebuild_selection(proof)
         proof["proposals"][0]["rewrite"]["original"]["executable"]["wasm"] = "wrong"
         with pytest.raises(ValueError, match="rebuilt original"):
-            state._rebuild_selection(proof)
+            checkpoint_reports._rebuild_selection(proof)
     report, = state.replay(root, path, ENTRY)
     assert report["outcome"] == "pass" and report["membership"] == "active"
 
@@ -486,7 +569,7 @@ def test_late_repair_preserves_feedback_behind_earlier_lease(catalog, tmp_path):
     path = tmp_path / "state"
     with CurrentArchive(root, path) as arc:
         arc.enqueue([proposal(1, "(program (return (int 1)))"), proposal(2, count)])
-        head = arc.claim()
+        assert arc.claim() is not None
         drain_checks(arc)
         assert arc.retry(extra_tiers=1) == 1
         drain_checks(arc)
@@ -1235,12 +1318,14 @@ def test_busy_intake_waits_for_replacement_or_another_service_round(catalog, tmp
             while arc.ledger.fresh_pending():
                 assert advance_check(arc)
         # No fresh fits remain but all five long bindings still need work.
-        assert arc.defer_intake(1, 1, backlog=True)
+        assert arc.defer_intake(1, 1, backlog=True) == "service"
+        assert arc.defer_intake(1, 1, backlog=True, fitting=1) == "fitting"
         for _ in range(4):
             assert advance_check(arc)
         assert not arc.defer_intake(1, 1, backlog=True)
         assert arc.stats()["pending"] == 5
         arc.enqueue([proposal(6, "(program (return (int 1)))")])
+        assert arc.defer_intake(1, 1, backlog=True) == "fresh"
         while arc.stats()["pending"] > 5:
             assert advance_check(arc)
         assert not arc.defer_intake(1, 1, backlog=True)
@@ -1349,3 +1434,29 @@ def test_parked_owners_repair_under_active_pressure_across_restarts(catalog, tmp
             group, = open_groups(batch)
             control.publisher.publish(publication.prepare(group, {}))
         assert recovered == control.publisher.verify()
+
+
+def test_settled_failures_sample_only_after_commit_and_never_consume_retry_credit(catalog, tmp_path, monkeypatch):
+    from oeis_learn import attempt_samples
+
+    root = catalog({ENTRY: [(i, i) for i in range(40)]})
+    with CurrentArchive(root, tmp_path/"state") as session:
+        db = session.db
+        store = session.attempt_samples = attempt_samples.Examples(tmp_path)
+        fail = dict(proposal(1), assignment=None, terminal_reason="inconsistent")
+        with monkeypatch.context() as m:
+            m.setattr(session, "count", lambda **kw: (_ for _ in ()).throw(WorkPressure("busy")))
+            with pytest.raises(WorkPressure):
+                session.enqueue([fail, proposal(2)])
+        assert not list(db.execute("SELECT * FROM proposals_seen")) and not store.rows()
+        assert session.enqueue([fail, proposal(2)]) == 1
+        assert session.enqueue([fail, proposal(2)]) == 0
+        assert len(store.rows()) == 1
+        assert dict(db.execute("SELECT * FROM evaluation_counts"))["failed_fits"] == 1
+        assert list(db.execute("SELECT failed IS NOT NULL FROM proposals_seen ORDER BY rowid")) == [(1,), (0,)]
+        for malformed in (dict(fail, terminal_reason="needs_solver"), dict(fail, executable={})):
+            with pytest.raises(ValueError):
+                session.enqueue([malformed])
+        drain_checks(session)
+        session.refresh()
+        assert session.entry_ids == [ENTRY]

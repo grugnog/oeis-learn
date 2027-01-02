@@ -2,22 +2,27 @@
 
 import json
 
+import pytest
+
+from fixtures.review import add_audit
 from fixtures.drivers import drain_checks, drain_run
-from oeis_learn import _native, attribution, migration, review
+from oeis_learn import _native, attribution, review
+from fixtures.publication import create_history
 from oeis_learn.evaluation import CurrentArchive
+
+pytestmark = pytest.mark.usefixtures("review_occurrences")
 
 
 PROGRAM = "(program (return $index))"
 
 
 def add_history(session, count=1, missing=False):
-    migration.create_history(session.db)
+    create_history(session.db)
     original = dict(structure=PROGRAM, assignment=[],
                     executable=json.loads(_native.frozen_package(PROGRAM, [])))
     for i in range(count):
         data = dict(binding=original, history=dict(original=original), origin=attribution.origin("model"))
-        session.db.execute("INSERT INTO historical_audits VALUES(?,?,?,?,?,?,?,?,?,NULL)",
-                           (f"p{i}", 1, f"A{i+1:06}", 1, "pending", "cap", 0, 10001, json.dumps(data)))
+        add_audit(session.db, f"p{i}", f"A{i+1:06}", data)
     if missing:
         session.db.execute("INSERT INTO historical_audits VALUES('missing',1,'A999999',0,'unavailable',"
                            "'missing',0,0,'{}',NULL)")
@@ -117,13 +122,14 @@ def test_live_review_settings_and_controls_survive_exit(catalog, tmp_path, capsy
     assert json.loads(capsys.readouterr().out)["maintenance"]["mode"] == "follow"
 
 
-def test_migrated_fit_drains_and_training_advances(stopped_publication, tmp_path, capsys):
+def test_activation_preserves_scoring_and_training_advances(stopped_publication, tmp_path, capsys):
     from oeis_learn.cli import main
     from oeis_learn.run import Run
 
     old = stopped_publication
     new = tmp_path / "active"
-    args = ["migrate", "--state", str(old.state), "--catalog", str(old.catalog), "--destination", str(new)]
+    args = ["migrate", "--state", str(old.state), "--catalog", str(old.catalog),
+            "--destination", str(new), "--stage", str(tmp_path/"stage")]
     capsys.readouterr()
     assert main([*args, "--preview"]) == 0
     digest = json.loads(capsys.readouterr().out)["digest"]
@@ -134,7 +140,7 @@ def test_migrated_fit_drains_and_training_advances(stopped_publication, tmp_path
         assert main(["score-model", "--state", str(state), "--generation", str(generation)]) == 0
         return json.loads(capsys.readouterr().out)
 
-    before, after = old.score, score(new, 1)
+    before, after = score(old.state, 1), score(new, 1)
     assert before["score"] == after["score"]
     assert before["compact_weights_sha256"] == after["compact_weights_sha256"]
     assert after["generation"] == 1 and after["model_version"] == before["model_version"]
@@ -162,8 +168,8 @@ def test_follow_watermark_and_reduced_limit_preserve_ready_cursor(catalog, tmp_p
         drain_checks(run)
         service.tick()
         assert service.report(ident)["state"] == "following"
-        run.db.execute("""INSERT INTO historical_audits SELECT 'p2',2,'A000002',representative,status,
-                       reason,prefix,matched,data,NULL FROM historical_audits WHERE id='p0'""")
+        seed, = run.db.execute("SELECT data FROM test_occurrences WHERE id='p0'").fetchone()
+        add_audit(run.db, "p2", "A000002", json.loads(seed), generation=2)
         assert service.tick() == 1
         key, = run.db.execute("SELECT id FROM work_items").fetchone()
         review.command("resume", state, identity=ident, budget=1)
@@ -230,8 +236,8 @@ def test_review_rotation_priority_and_per_job_cost(catalog, tmp_path):
         db.execute("UPDATE historical_audits SET reason='incomplete_coverage' WHERE entry='A000002'")
         db.execute("""UPDATE historical_audits SET data=json_set(data,'$.coverage.count',250000),
                     reason='legacy_cap' WHERE entry='A000003'""")
-        db.execute("""INSERT INTO historical_audits SELECT 'p3',generation,entry,0,status,reason,
-                      prefix,matched,data,NULL FROM historical_audits WHERE id='p2'""")
+        seed, = db.execute("SELECT data FROM test_occurrences WHERE id='p2'").fetchone()
+        add_audit(db, "p3", "A000003", json.loads(seed), representative=0, reason="legacy_cap", count=250000)
         assert [entry for _,entry,_ in review.sources(db, "qualify")] == [
             "A000003", "A000001", "A000002", "A000003"]
         service = review.Service(session)

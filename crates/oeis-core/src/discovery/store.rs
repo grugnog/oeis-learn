@@ -30,6 +30,11 @@ pyo3::import_exception!(sqlite3, ProgrammingError);
 
 pub(crate) fn sqlite_error(error: rusqlite::Error) -> PyErr {
     let message = error.to_string();
+    // SQLite surfaces a scalar function's rejection as a generic SQL
+    // error. Only explicit invalid data permits checkpoint fallback.
+    if message == super::active::INVALID {
+        return PyValueError::new_err(message);
+    }
     match error.sqlite_error_code() {
         Some(ErrorCode::OutOfMemory) => PyMemoryError::new_err(message),
         Some(ErrorCode::ConstraintViolation | ErrorCode::TypeMismatch) => {
@@ -100,9 +105,9 @@ impl Arguments {
     }
 }
 
-type Row = Vec<Value>;
+pub(super) type Row = Vec<Value>;
 
-fn python_row(py: Python<'_>, row: Row) -> PyResult<Py<PyTuple>> {
+pub(super) fn python_row(py: Python<'_>, row: Row) -> PyResult<Py<PyTuple>> {
     let cells: PyResult<Vec<_>> = row
         .into_iter()
         .map(|cell| match cell {
@@ -116,7 +121,7 @@ fn python_row(py: Python<'_>, row: Row) -> PyResult<Py<PyTuple>> {
     Ok(PyTuple::new(py, cells?)?.unbind())
 }
 
-fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
+pub(super) fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
     (0..row.as_ref().column_count())
         .map(|i| row.get(i))
         .collect()
@@ -133,41 +138,57 @@ struct Results {
     through: i64,
 }
 
+const WINDOW: usize = 1 << 20;
+
+fn row_bytes(row: &Row) -> usize {
+    row.iter()
+        .map(|v| {
+            std::mem::size_of::<Value>()
+                + match v {
+                    Value::Text(s) => s.len(),
+                    Value::Blob(b) => b.len(),
+                    _ => 0,
+                }
+        })
+        .sum()
+}
+
 impl Results {
     fn collect(mut source: rusqlite::Rows<'_>) -> rusqlite::Result<Self> {
         let mut result = Self::default();
         let mut bytes = 0;
         while let Some(row) = source.next()? {
             let row = read_row(row)?;
-            bytes += row
-                .iter()
-                .map(|v| {
-                    std::mem::size_of::<Value>()
-                        + match v {
-                            Value::Text(s) => s.len(),
-                            Value::Blob(b) => b.len(),
-                            _ => 0,
-                        }
-                })
-                .sum::<usize>();
-            if bytes <= 1 << 20 || result.rows.is_empty() {
+            let size = row_bytes(&row);
+            bytes += size;
+            if bytes <= WINDOW || result.rows.is_empty() {
                 result.rows.push_back(row);
                 continue;
             }
+            // Never expose a partially collected result. Commits only
+            // bound dirty pages on this private throwaway connection.
             let temp = Connection::open("")?;
             let names: Vec<_> = (0..row.len()).map(|i| format!("c{i}")).collect();
             temp.execute_batch(&format!(
-                "PRAGMA cache_size=-512; CREATE TABLE spool({}); BEGIN",
+                "PRAGMA cache_size=-2048; CREATE TABLE spool({}); BEGIN",
                 names.join(",")
             ))?;
             let args = vec!["?"; row.len()].join(",");
             {
                 let mut insert = temp.prepare(&format!("INSERT INTO spool VALUES({args})"))?;
                 insert.execute(params_from_iter(&row))?;
+                let mut pending = size;
                 while let Some(next) = source.next()? {
-                    insert.execute(params_from_iter(read_row(next)?))?;
+                    if pending >= WINDOW {
+                        temp.execute_batch("COMMIT; BEGIN")?;
+                        pending = 0;
+                    }
+                    let values = read_row(next)?;
+                    pending += row_bytes(&values);
+                    insert.execute(params_from_iter(values))?;
                 }
             }
+            temp.execute_batch("COMMIT")?;
             result.overflow = Some(temp);
             break;
         }
@@ -175,19 +196,25 @@ impl Results {
     }
 
     fn next(&mut self) -> rusqlite::Result<Option<Row>> {
-        if let Some(row) = self.rows.pop_front() {
-            return Ok(Some(row));
+        if self.rows.is_empty() {
+            if let Some(db) = &self.overflow {
+                let mut select = db
+                    .prepare_cached("SELECT * FROM spool WHERE rowid>? ORDER BY rowid LIMIT 512")?;
+                let mut rows = select.query([self.through])?;
+                let mut bytes = 0;
+                while bytes < WINDOW {
+                    let Some(next) = rows.next()? else { break };
+                    let row = read_row(next)?;
+                    bytes += row_bytes(&row);
+                    self.rows.push_back(row);
+                    self.through += 1;
+                }
+            }
+            if self.rows.is_empty() {
+                self.overflow = None;
+            }
         }
-        if let Some(db) = &self.overflow {
-            let mut select = db.prepare_cached("SELECT * FROM spool WHERE rowid=?")?;
-            self.through += 1;
-            return select
-                .query([self.through])?
-                .next()?
-                .map(read_row)
-                .transpose();
-        }
-        Ok(None)
+        Ok(self.rows.pop_front())
     }
 }
 
@@ -235,12 +262,31 @@ impl Cursor {
     }
 }
 
+/// Only content receipts move between the writer and a standalone
+/// checkpoint reader. Neither the SQLite connection nor its callbacks do.
+#[pyclass(frozen)]
+#[derive(Default)]
+pub(crate) struct SelectorReceipts(Mutex<super::active::OfferChecks>);
+
+#[pymethods]
+impl SelectorReceipts {
+    #[new]
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn capacity(&self) -> (usize, usize) {
+        self.0.lock().unwrap().capacity()
+    }
+}
+
 #[pyclass(frozen)]
 pub(crate) struct Store {
     db: Mutex<Option<Connection>>,
     owner: ThreadId,
     destination: Mutex<Option<PathBuf>>,
     frozen: Mutex<Option<recovery::Freeze>>,
+    offer_checks: Arc<Mutex<super::active::OfferChecks>>,
     trace_log: Arc<Mutex<Vec<String>>>,
     pub(crate) learning: Gate,
 }
@@ -319,11 +365,14 @@ impl Store {
                 .map_err(sqlite_error)?;
             Ok(db)
         })?;
+        let offer_checks = Arc::default();
+        super::active::register(&db, Arc::clone(&offer_checks)).map_err(sqlite_error)?;
         Ok(Self {
             db: Mutex::new(Some(db)),
             owner: thread::current().id(),
             destination: Mutex::new(restore.then_some(path)),
             frozen: Mutex::default(),
+            offer_checks,
             trace_log: Arc::default(),
             learning: Gate::default(),
         })
@@ -442,13 +491,99 @@ impl Store {
         py.detach(|| self.with_db(|db| db.execute_batch(sql).map_err(sqlite_error)))
     }
 
+    // Stream typed rows straight into the delta instead of staging every
+    // SQLite value in a generic cursor before copying it into a Python list.
+    fn changed_keys(&self, py: Python<'_>, since: i64) -> PyResult<Vec<(String, String)>> {
+        py.detach(|| {
+            self.with_db(|db| {
+                let mut statement = db
+                    .prepare_cached(
+                        "SELECT DISTINCT v.entry,e.structure
+                FROM membership_events m CROSS JOIN recipient_verdicts v ON v.id=m.verdict
+                CROSS JOIN fitted_evaluations e ON e.id=v.evaluation
+                WHERE m.generation>? AND m.kind!='repeat' ORDER BY v.entry,e.structure",
+                    )
+                    .map_err(sqlite_error)?;
+                let rows = statement
+                    .query_map([since], |row| Ok((row.get(0)?, row.get(1)?)))
+                    .map_err(sqlite_error)?;
+                rows.collect::<rusqlite::Result<_>>().map_err(sqlite_error)
+            })
+        })
+    }
+
+    fn publication_inputs(&self, py: Python<'_>) -> PyResult<[String; 4]> {
+        py.detach(|| {
+            self.with_db(|db| crate::training_seal::publication_inputs(db).map_err(sqlite_error))
+        })
+    }
+
+    fn checkpoint_evidence(
+        &self,
+        py: Python<'_>,
+        mut parts: crate::training_seal::EvidenceParts,
+        receipts: &SelectorReceipts,
+    ) -> PyResult<(String, crate::training_seal::EvidenceParts, [u64; 2])> {
+        py.detach(|| {
+            self.with_db(|db| {
+                let mut saved = receipts.0.lock().unwrap();
+                saved.begin();
+                // Only this thread can execute statements on this Store.
+                // Return the receipts even if the SQL scan rejects a row.
+                std::mem::swap(&mut *self.offer_checks.lock().unwrap(), &mut *saved);
+                let root = crate::training_seal::current_seal(db, "evidence", &mut parts);
+                std::mem::swap(&mut *self.offer_checks.lock().unwrap(), &mut *saved);
+                let counts = saved.finish();
+                Ok((root?, parts, counts))
+            })
+        })
+    }
+
+    fn verified_membership(&self, py: Python<'_>) -> PyResult<String> {
+        py.detach(|| self.with_db(crate::training_seal::verified_membership))
+    }
+
+    fn template_commitment(
+        &self,
+        py: Python<'_>,
+        period: &str,
+        generation: i64,
+        seed: bool,
+    ) -> PyResult<super::variety::Commitment> {
+        py.detach(|| {
+            self.with_db(|db| {
+                super::variety::commitment(db, period, generation, seed, false).map(|r| r.0)
+            })
+        })
+    }
+
+    fn template_census(
+        &self,
+        py: Python<'_>,
+        period: &str,
+        generation: i64,
+        seed: bool,
+    ) -> PyResult<(super::variety::Commitment, (u64, u64))> {
+        py.detach(|| {
+            self.with_db(|db| super::variety::commitment(db, period, generation, seed, true))
+        })
+    }
+
+    fn compact_publication(&self) -> PyResult<bool> {
+        self.with_db(|db| super::active::enabled(db).map_err(sqlite_error))
+    }
+
+    fn publication_tables(&self) -> PyResult<(&'static str, &'static str, &'static str)> {
+        self.with_db(|db| super::active::tables(db).map_err(sqlite_error))
+    }
+
     fn initialize_work(&self, py: Python<'_>) -> PyResult<()> {
         py.detach(|| self.with_db(recovery::initialize_work))
     }
 
     #[pyo3(signature = (*, bound=false))]
     fn proposal_link(&self, py: Python<'_>, bound: bool) -> PyResult<String> {
-        let verdict = if bound { ":verdict" } else { "v.id" };
+        let verdict = if bound { "+:verdict" } else { "v.id" };
         py.detach(|| {
             self.with_db(|db| {
                 super::membership::proposal_link(
@@ -461,14 +596,22 @@ impl Store {
         })
     }
 
-    fn verify_ledger(&self, py: Python<'_>) -> PyResult<()> {
+    /// Always verify both layers. Report the SQLite share of the total ledger time.
+    fn verify_ledger(&self, py: Python<'_>) -> PyResult<u64> {
         py.detach(|| self.with_db(recovery::verify_ledger))
     }
 
-    fn freeze(&self, py: Python<'_>, generation: u64, version: Option<i64>) -> PyResult<u64> {
+    #[pyo3(signature=(generation, version, *, defer_integrity=false))]
+    fn freeze(
+        &self,
+        py: Python<'_>,
+        generation: u64,
+        version: Option<i64>,
+        defer_integrity: bool,
+    ) -> PyResult<u64> {
         py.detach(|| {
             self.with_db(|db| {
-                let paused = recovery::Freeze::begin(db, generation, version)?;
+                let paused = recovery::Freeze::begin(db, generation, version, defer_integrity)?;
                 let token = paused.ticket;
                 *self.frozen.lock().unwrap() = Some(paused);
                 Ok(token)
@@ -496,9 +639,9 @@ impl Store {
         self.learning.ready()?;
         py.detach(|| {
             self.with_connection(|db| {
-                let guard = self.frozen.lock().unwrap();
+                let mut guard = self.frozen.lock().unwrap();
                 let paused = guard
-                    .as_ref()
+                    .as_mut()
                     .ok_or_else(|| PyRuntimeError::new_err("checkpoint is not frozen"))?;
                 paused.prepare(db, token, &path, &data)
             })
@@ -535,8 +678,12 @@ impl Store {
             }
             let mut pending = self.destination.lock().unwrap();
             source.with_db(|db| {
+                recovery::require_layout(db)?;
                 if let Some(path) = pending.as_ref() {
-                    *dest = recovery::install(db, path)?;
+                    let installed = recovery::install(db, path)?;
+                    super::active::register(&installed, Arc::clone(&self.offer_checks))
+                        .map_err(sqlite_error)?;
+                    *dest = installed;
                     *pending = None;
                     Ok(())
                 } else {

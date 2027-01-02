@@ -51,7 +51,7 @@ If the solver sets `b = 0` in `a * n + b`, the [simplifier](crates/oeis-core/src
 
 The learner [simplifies each fitted program](src/oeis_learn/rewrite.py) and independently checks the selected executable against each matching sequence. New programs start with 16 million fuel per input and a 64 MiB memory limit. Replay and pending admissions retain the limits recorded for their executables.
 
-The current discovery path uses `typed-rewrite/v6`. It can remove a redundant assignment after the same calculation succeeded on every path, remove unused control and boolean locals in loops, and omit a round trip through a control value when both bounds are proven. It also skips a redundant literal pass. New runs use universal matching with background review off. Use the [migration procedure](specs/008-expand-program-discovery/quickstart.md#2-preview-migrate-and-restore) for a stopped older save.
+The current discovery path uses `typed-rewrite/v6`. It can remove a redundant assignment after the same calculation succeeded on every path, remove unused control and boolean locals in loops, and omit a round trip through a control value when both bounds are proven. It also skips a redundant literal pass. New runs use universal matching with background review off. Use the [direct migration procedure](#format-boundary) for a stopped older save.
 
 See [Track and replay simplifier failures](#track-and-replay-simplifier-failures) to inspect a comparison.
 
@@ -132,7 +132,13 @@ scripts/run-hip.sh --monitor
 Exit the attached monitor with Ctrl+C. To stop a detached run, use
 `podman stop --time -1 "${OEIS_CONTAINER:-oeis-discovery}"` and allow the final save to complete.
 For foreground training run `scripts/run-hip.sh` and press Ctrl+C once to stop.
-Training saves roughly hourly. Repeating the start command resumes the same run.
+Training saves roughly hourly. After the first save, training can continue
+while one periodic checkpoint is verified. During that interval
+`pending_generation` identifies the capture and `save_generation` stays at
+the last verified save. A clean stop waits for verification and saves any
+later work. A verification error stops training. Check the reported error
+before restarting with the same command. Recovery uses a verified save,
+so work since that save, including training during verification, can be lost.
 
 ### Configuration
 
@@ -152,6 +158,7 @@ can pin an older image with different defaults.
 | Solver processes, fixed | `--solver-workers 2` | `OEIS_SOLVER_WORKERS=16` |
 | Check workers, fixed | `--check-workers 2` | `OEIS_CHECK_WORKERS=12` |
 | Seconds per started solver fit | `--solver-fit-seconds 5` | `OEIS_SOLVER_FIT_SECONDS=5` |
+| Keep examples of fits with no assignment | `--attempt-sample-hours 24`, set to `0` to disable collection | `OEIS_ATTEMPT_SAMPLE_HOURS=24` or pass `--attempt-sample-hours H` |
 | Maximum programs sampled together | `--proposal-batch-size 64` | `OEIS_PROPOSAL_BATCH_SIZE=64` |
 | Maximum examples per update (8, 16 or 32) | `--training-batch-size 8` | `OEIS_TRAINING_BATCH_SIZE=32` |
 | [Matching other sequences](#matching-other-sequences) | Every fit against all visible prompts | Same |
@@ -207,9 +214,9 @@ missing sources or free space, then repeat the run with
 `--drain --retry-verification`. A retry covers the jobs suspended when
 the pass began. Further suspensions remain visible for the next decision.
 
-Use [drain and recovery](specs/008-expand-program-discovery/quickstart.md#2-preview-migrate-and-restore)
-to finish pending checks before migration, retry repaired inputs or raise
-the verification fuel budget.
+Use the producing revision to finish outstanding checks before
+[migration](#format-boundary). Recheck the publication and take a fresh
+backup after any drain that saves new work.
 
 ### Profiling a stopped run
 
@@ -281,6 +288,22 @@ generations were skipped. Process CPU already includes coordinator helper
 threads. Combine it with separately attributed worker effort only when
 both are present. Missing timing or incomplete coverage leaves a gap in
 the report. Keep the stopped source and local capture for recovery.
+
+The work timeline pairs verification queue depths and checkpoint activity
+with interval counts of positions, guest calls, fuel, verdicts and SQL
+work. When a save settles during shutdown the timeline includes its final
+outcome. Detailed pass reports distinguish capture, concurrent verification
+and settlement. Live samples include the current database and WAL.
+Complete inventories of the recovery tree run on stage changes and about
+once per minute. An absent inventory means no measurement at that tick.
+
+The Python pass alone writes a private `python/evaluation.csv.gz` under
+its numbered attempt. The rows give dispatch time, queue delay, worker
+service and commit time in monotonic nanoseconds. Within this file an
+anonymous ID links successive slices of the same work. A slice can serve
+several recipients and a qualification can require many slices. The
+portable review includes queue totals and maxima without identifiers.
+Normal training collects no such trace.
 
 The **full profile** measures at least 65 active minutes in the ordinary
 pass. Separate copies collect idle-inclusive Python stacks, native user
@@ -533,8 +556,12 @@ and saved policy. A damaged latest
 checkpoint can fall back to the complete predecessor. Keep the entire state
 directory and its matching catalog for recovery. The current format keeps
 the latest two usable training checkpoints. Older generations can share
-compressed database ranges and compact scoring weights. Offline maintenance
-can save new evidence without rewriting unchanged model and optimizer state.
+compressed database ranges and compact scoring weights. They support
+historical inspection, replay and scoring. Training restart requires one
+of the two recent complete pairs. When offline reviews keep the learner
+unchanged, consecutive saves alternate two independent files with the same
+verified digest. The first repeat copies the learner once. Keep both files,
+including any `.replica` file, when moving the archive.
 
 Before upgrading, stop training and copy the complete state and matching
 catalog. For rollback use the previous wheel or image with that untouched
@@ -545,28 +572,68 @@ discoveries in the current epoch, excluding migration and review catch-up.
 
 ### Workstation state layout
 
-The selected workstation uses `~/oeis-state/` as its backup root. Stop training
+The workstation uses `~/oeis-state/` as its active save. Stop training
 cleanly before copying it. Current runs store the working database in
-`current.sqlite`, paired saves and shared historical ranges in `recovery/`,
+`current.sqlite`, paired saves and indexed historical packs in `recovery/`,
 index inputs in `prompts/` and review controls in `requests.sqlite`.
 Preserve the whole stopped directory, including `recovery/pages/`.
 `cache.sqlite` and `executions.sqlite` are disposable. Progress logs go in
 `progress/` when enabled.
 
+The optional `attempt-samples/` directory contains private diagnostic
+examples. Only visible inputs are sampled, at most once per solver and
+failure reason per UTC minute, including restarts on the same state.
+All lifetimes share a 1 MiB budget per UTC hour. Each sweep checks the
+current hour and up to eight due buckets. A changed file, an uncertain
+clock or an oversized directory can defer cleanup. The writer reports
+the backlog and training can continue.
+Each example keeps its original expiry when you change the setting.
+Cleanup runs while the writer is active. Disabling collection leaves
+durable counts, replay and checkpoints intact. You can omit this
+directory when copying a stopped run.
+
 ### Format boundary
 
-Use [preview and migration](specs/008-expand-program-discovery/quickstart.md#2-preview-migrate-and-restore)
-on a stopped format-6 source with its matching catalog. Keep the source,
-its history, model files and producing version for rollback. Use that
-version for old reports, bit-ranking queries, preserved model digests and
-cold evidence. The current reader never resumes a format-6 run in place.
-See the [older revision guide](specs/004-harden-discovery/quickstart.md#historical-revisions)
-for earlier layouts.
+The workstation now uses SQLite for current work and recovery images,
+with immutable Parquet shards for imported evidence. Keep the entire
+stopped directory, including `history/` and the installation receipts,
+together with its catalog. The workstation image includes PyArrow. For
+a local install that reads these saves, use `python -m pip install '.[storage]'`.
 
-For a large archive, pass `--stage PATH` to both `migrate --preview` and
-`migrate --apply DIGEST` to reuse the reviewed rebuild. Choose a fresh
-private sibling of the destination on the same filesystem. Keep the stage
-through any retries. Without it, apply repeats preparation. Read the JSON
-report on stdout and watch phases, event counts and copy progress on stderr
-(`--no-progress` disables these). Use `--workers 1` to cap proof checks at
-one process. Review a fresh preview after changing builds or staging mode.
+The original one-time import is complete. An old directory containing
+`archive.sqlite` needs its producing build. The [retirement record](specs/010-reduce-discovery-storage/cleanup.md)
+identifies that build and the archived migration tools. Keep the original
+backup separate. Never run training against both copies.
+
+For **future catalog changes**, stop the current run and choose a new
+private workspace outside all inputs. The launcher uses `OEIS_RUN`
+(default `~/oeis-state`), the target `OEIS_CATALOG` and, when changing
+revisions, `OEIS_PREVIOUS_CATALOG`. Keep the inputs and checkout fixed.
+
+```bash
+WORK=$(mktemp -d "$HOME/oeis-activation.XXXXXXXX")
+NEW="$WORK/new"
+./scripts/migrate-storage.sh --estimate "$WORK"
+./scripts/migrate-storage.sh --preview "$WORK" >"$WORK/review.json"
+```
+
+If preview is interrupted, keep the workspace and all inputs intact.
+Run `./scripts/migrate-storage.sh --resume "$WORK" >"$WORK/recovered.json"`.
+This continues partial preparation. If the preview was already sealed,
+it verifies the stage, finishes retiring owned scratch and returns the
+same approval digest. Repeating resume never installs the result.
+
+Inspect the estimates, blockers, changes in membership and digest.
+Once approved, use
+`./scripts/migrate-storage.sh --apply "$WORK" "$REVIEWED_DIGEST"`.
+This installs only at `$NEW`. It leaves the selected run untouched.
+See the [activation guide](specs/010-reduce-discovery-storage/quickstart.md#current-command-map)
+for the CPU CLI, recovery and reporting choices.
+
+Use `oeis-learn history --state "$NEW"` to authenticate the original
+epochs and locate the producing readers. Preserve the matching external
+catalog separately. For a stopped save, `oeis-learn cleanup --state "$NEW"`
+inspects reclaimable recovery files. Add `--apply` to remove only verified,
+unreferenced files. Use `oeis-learn repack --state "$NEW" --destination "$COPY"`
+to build an independent copy. Check its page sizes, skipped images and
+required catalog before use.

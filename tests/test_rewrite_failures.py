@@ -8,10 +8,14 @@ from contextlib import closing
 
 import pytest
 
+from fixtures.receipts import comparisons
+from fixtures.review import add_audit
 from fixtures.drivers import advance_check, drain_checks, open_groups
 from fixtures.receipts import affected_records
 from oeis_learn import _native
 from oeis_learn.rewrite_failures import export_failures, replay_failures
+
+pytestmark = pytest.mark.usefixtures("review_occurrences")
 
 
 # A015936, G52 audit 6ab8d8 with its original v4 policy.
@@ -131,6 +135,9 @@ def test_semantic_error_withdraws_dependent_records_and_reviews_original(catalog
         while advance_check(session):
             pass
         assert len(session.publisher.training().support) == 4
+        independent_ids = {key: verdict for key, verdict in session.publisher.training().support.items()
+                           if any(p["cursor"] == 3 for p in session.publisher.verdict(verdict)["proposals"])}
+        assert {key[0] for key in independent_ids} == {entry, late}
         # Only the next occurrence changes a return, at the very last input.
         monkeypatch.setattr(_native, "normalize", faulty)
         session.enqueue([dict(proposal, cursor=4)])
@@ -151,6 +158,7 @@ def test_semantic_error_withdraws_dependent_records_and_reviews_original(catalog
         assert not set(affected[0]["verdicts"]) & set(session.publisher.training().support.values())
         assert session.db.execute("SELECT count(*) FROM membership_events WHERE kind='withdrawal'").fetchone() == (2,)
         assert rewrite_failures.revoke_on_difference(session, failure) == 0
+        assert independent_ids.items() <= session.publisher.training().support.items()
         service = maintenance.Service(session)
         maintenance.request(service.inbox, "retry", root, session.snapshot["snapshot"], "both", "once", 1, 1 << 20)
         assert service.tick() == 1
@@ -163,7 +171,9 @@ def test_semantic_error_withdraws_dependent_records_and_reviews_original(catalog
             pass
         service.tick()
         # A yielded seat now admits the two surviving current links as
-        # well. Only one of the three completions is an original repair.
+        # well. The independently supported bindings retain their proofs.
+        assert independent_ids.items() <= session.publisher.training().support.items()
+        # Only one of the three completions is an original repair.
         rows = session.db.execute("""SELECT source,entry FROM review_items
                                   WHERE id='retry' AND state='done' ORDER BY number""").fetchall()
         assert service.report("retry")["completed"] == len(rows) == 3
@@ -183,15 +193,14 @@ def test_semantic_error_withdraws_dependent_records_and_reviews_original(catalog
         assert restored.compare_rewrites
         assert set(failure["replay"]["trace"]).isdisjoint(restored.rules)
         assert restored.publisher.training().entry_ids == [entry, late]
+        assert independent_ids.items() <= restored.publisher.training().support.items()
 
 
 def historical_candidate(session, entry, binding, history):
-    from oeis_learn.migration import create_history
+    from fixtures.publication import create_history
 
     create_history(session.db)
-    data = json.dumps(dict(binding=binding, history=history))
-    session.db.execute("INSERT INTO historical_audits VALUES('h',1,?,1,'pending','cap',0,10001,?,NULL)",
-                       (entry, data))
+    add_audit(session.db, "h", entry, dict(binding=binding, history=history))
 
 
 def test_universal_review_keeps_earlier_recipients_across_restart(catalog, tmp_path):
@@ -285,7 +294,7 @@ def test_rejected_review_restarts_universally_under_the_original_binding(catalog
             assert session.publisher.verdict(identity)["binding"] == history["original"]
             # Restrict the qualification only after comparing all applicable
             # survivors. Fallback carries both the veto and the agreement.
-            pair, other = session.publisher.comparisons(identity)
+            pair, other = comparisons(session.publisher, identity)
             assert other["entry"] == sibling and other["evidence"]["disposition"] == "agreement"
             assert pair["entry"] == entry
             assert pair["evidence"]["disposition"] == "rejected"

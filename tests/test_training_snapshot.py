@@ -4,16 +4,116 @@ import pytest
 
 from fixtures.drivers import drain_checks
 from fixtures.receipts import membership_events
-from fixtures.format6 import identity_check
-from oeis_learn import _native, format6, retained
+from fixtures.activation import identity_check
+from oeis_learn import _native, retained
+from oeis_learn import migration_source
 from oeis_learn.timing import CoordinatorTiming
 
 
-def test_inline_parent_rows_preserve_aliases_and_integer_keys():
-    parent = dict(structure="x", assignment=["0"], score={"exact": 1, "errors": [0.0, 0.1]})
-    search = dict(parents={"a": (parent, {8: parent, 2: parent.copy()})}, tied_parents={"a": [parent]})
-    batch = format6.inline_batch(search)
-    assert batch == {"a": ([parent, parent], [(8, 0), (2, 1)], [0])}
+def test_step_history_matches_every_prefix_and_point(catalog, tmp_path):
+    from hashlib import sha256
+    from random import Random
+    from struct import pack
+
+    from fixtures.publication import IDENTITY, SHORT, evaluated
+    from oeis_learn import publication, training_snapshot as history
+
+    snapshot, evaluate = evaluated(catalog, tmp_path)
+    path = tmp_path / "steps"
+    markers, points, support_ids = [], {}, {}
+    with closing(_native.Store(path)) as db:
+        owner = publication.Publisher(db, snapshot)
+        ids = owner.publish(publication.prepare(*evaluate()))
+        view = owner.training()
+        # An aggregate-only predecessor can have no known first-use step.
+        view.sample_batch(Random(1), (2,), 0)
+        db.execute("UPDATE learning_state SET step=1,version=1,used=2")
+        db.execute("UPDATE learning_entries SET used=1")
+        db.execute("UPDATE discovery_totals SET uses=2")
+        db.execute("UPDATE learning_use SET used=1,applied_generation=?,step=1,model_version=1",
+                   (view.generation,))
+        chain = sha256(b"learning-baseline/v1\0" + pack(">qq", 1, 1))
+        for verdict in sorted(view.support.values()):
+            use = dict(used=1, generation=view.generation, first=None, step=1, version=1)
+            chain.update(json.dumps([verdict, use], separators=(",", ":")).encode())
+        for version in range(1, 6):
+            if version == 4:
+                owner.publish(withdraw=[ids[SHORT]])
+                view = owner.training()
+            sizes = (2, 2) if version < 4 else (1,)
+            ticket, draws = view.sample_batch(Random(version), sizes, version)
+            assert view.apply(ticket, version, lambda: None)
+            # Bind v1 bytes independently from the actual ordered draws,
+            # including the eight-byte references and exact binary64 weights.
+            supports = []
+            for entry, (_, _, weight) in draws:
+                verdict = ids[entry]
+                proposal = view.origins[entry, IDENTITY]
+                key = support_ids.setdefault((verdict, proposal, weight), len(support_ids) + 1)
+                supports.append(dict(id=key, entry=entry, verdict=verdict, proposal=proposal, weight=weight))
+            step = version + 1
+            points[step] = dict(step=step, consumed=version, produced=step, snapshot=owner.snapshot,
+                                epoch=owner.epoch, generation=view.generation, draws=list(sizes), supports=supports)
+            chain = sha256(b"learning-step/v1\0" + chain.hexdigest().encode() + owner.snapshot.encode())
+            chain.update(pack(">qqqqqB", step, version, step, owner.epoch, view.generation, len(sizes)))
+            chain.update(bytes(sizes))
+            for support in supports:
+                chain.update(pack(">q", support["id"]))
+            for support in supports:
+                for field in ("verdict", "proposal"):
+                    raw = support[field].encode()
+                    chain.update(pack(">Q", len(raw)) + raw)
+                chain.update(pack(">d", support["weight"]))
+            marker = history.step_coverage(db)
+            assert marker["first"] == 2 and marker["digest"] == chain.hexdigest()
+            markers.append(marker)
+    with closing(_native.Store(path)) as db:
+        for marker in markers[:-1]:
+            history.verify_steps(db, {"step_history": markers[-1]}, {"step_history": marker})
+        for i in (1, 6, 3, 5, 2, 4, 7):
+            assert history.learning_step(db, i) == points.get(i)
+        for damage in ("epoch=epoch+1", "snapshot='other'"):
+            db.execute("SAVEPOINT damage")
+            db.execute(f"UPDATE learning_steps SET {damage} WHERE step=2")
+            with pytest.raises(ValueError, match="history"):
+                history.step_coverage(db)
+            with pytest.raises(ValueError, match="history"):
+                history.learning_step(db, 2)
+            db.execute("ROLLBACK TO damage")
+            db.execute("RELEASE damage")
+        # Renumber both the support and its uses. Logical verdicts
+        # still resolve, but the ordered bytes in the old chain differ.
+        db.execute("UPDATE learning_supports SET id=id+100")
+        for number, refs in db.execute("SELECT step,refs FROM learning_steps").fetchall():
+            shifted = b"".join((int.from_bytes(refs[i:i+8], "big")+100).to_bytes(8, "big")
+                               for i in range(0, len(refs), 8))
+            db.execute("UPDATE learning_steps SET refs=? WHERE step=?", (shifted, number))
+        with pytest.raises(ValueError, match="history"):
+            history.verify_steps(db, {"step_history": markers[-1]}, {"step_history": markers[0]})
+
+
+def test_verifying_next_step_checks_the_whole_saved_prefix(catalog, tmp_path):
+    from random import Random
+    from fixtures.publication import evaluated
+    from oeis_learn import publication, training_snapshot as history
+
+    snapshot, evaluate = evaluated(catalog, tmp_path)
+    with closing(_native.Store(tmp_path / "steps")) as db:
+        owner = publication.Publisher(db, snapshot)
+        owner.publish(publication.prepare(*evaluate()))
+        view = owner.training()
+        # Start at zero and add one step beyond the original 128-row read page.
+        rng = Random(1)
+        for version in range(129):
+            if version == 128:
+                previous = {"step_history": history.step_coverage(db)}
+            ticket, _ = view.sample_batch(rng, (2,), version)
+            assert view.apply(ticket, version, lambda: None)
+        current = {"step_history": history.step_coverage(db)}
+        history.verify_steps(db, current, previous)
+        db.execute("UPDATE learning_steps SET consumed=1 WHERE step=1")
+        with pytest.raises(ValueError, match="history"):
+            history.verify_steps(db, current, previous)
 
 
 def test_parent_blocks_track_order_aliases_and_ties():
@@ -89,28 +189,144 @@ def test_incremental_training_view_tracks_only_changed_entries(catalog, tmp_path
         current = publisher.training()
         group, checks = evaluate()
         publisher.publish(publication.prepare(group, {LONG: checks[LONG]}))
-        assert publisher.changed_entries(current.generation) == [LONG]
         changed, _ = publisher.advance_training(current)
         assert changed == [LONG]
         previous = next(iter(current.examples[LONG].values()))
         entry_ids = current.entry_ids
         ids = publisher.publish(publication.prepare(group, checks))
-        assert publisher.changed_entries(current.generation) == [SHORT]
-        publisher.advance_training(current)
+        changed, _ = publisher.advance_training(current)
+        assert changed == [SHORT]
         assert current.entry_ids is entry_ids
         assert current.entry_ids == [SHORT, LONG] and next(iter(current.examples[LONG].values())) is previous
         assert current.support == publisher.training().support
         new, repeated = evaluate(2)
         publisher.publish(publication.prepare(new, repeated))
-        assert not publisher.changed_entries(current.generation)
+        changed, _ = publisher.advance_training(current)
+        assert not changed
         publisher.publish(withdraw=[ids[LONG]])
-        assert publisher.changed_entries(current.generation) == [LONG]
-        publisher.advance_training(current)
+        changed, _ = publisher.advance_training(current)
+        assert changed == [LONG]
         assert current.entry_ids == [SHORT]
         assert current.examples == publisher.training().examples
         assert LONG not in current.examples and not any(k[0] == LONG for k in current.support)
         with pytest.raises(ValueError, match="generation"):
-            publisher.changed_entries(publisher.generation + 1)
+            publisher._changed_keys(publisher.generation + 1, publisher.generation)
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_training_delta_keeps_other_structures_and_matches_rebuilt_draws(catalog, tmp_path, indexed):
+    from random import Random
+
+    from fixtures.publication import BRANCH, IDENTITY, LONG, SHORT, evaluated
+    from oeis_learn import compact, publication, training_snapshot
+
+    snapshot, evaluate = evaluated(catalog, tmp_path)
+    with closing(_native.Store(":memory:")) as db:
+        publisher = publication.Publisher(db, snapshot)
+        if indexed:
+            with compact.publication_transaction(db):
+                _native.create_evidence_store(db)
+                db.execute("CREATE TABLE selection_history(proposal TEXT PRIMARY KEY,history TEXT)")
+                _native.install_occurrences(db)
+        db.execute("CREATE TABLE revoked_proposals(proposal TEXT PRIMARY KEY,witness TEXT)")
+        first = publication.prepare(*evaluate())
+        original = publisher.publish(first)
+        view = publisher.training()
+        entries = view.entry_ids
+        untouched = view.examples[SHORT][IDENTITY]
+
+        # Coalesce several events for the same key, including a winner change.
+        candidate = publication.prepare(*evaluate(2, assignment=["80", "2"]))
+        db.execute("BEGIN")
+        publisher.publish(candidate)
+        db.execute("ROLLBACK")
+        assert publisher.advance_training(view) == ((), ())
+        assert view.support == publisher.training().support
+        fallback = publisher.publish(candidate)
+        winner = publisher.publish(publication.prepare(*evaluate(3, assignment=["80", "1"])))
+        assert publisher.advance_training(view) == ([SHORT, LONG], {SHORT, LONG})
+        assert view.examples[SHORT][IDENTITY] is untouched
+        assert view.support[SHORT, BRANCH] == winner[SHORT]
+        assert list(view.examples[SHORT]) == sorted([IDENTITY, BRANCH])
+
+        # A withdrawal can either reveal another support or remove just one choice.
+        publisher.publish(withdraw=[winner[SHORT], winner[LONG], fallback[LONG]])
+        assert publisher.advance_training(view) == ([SHORT, LONG], {SHORT, LONG})
+        assert view.support[SHORT, BRANCH] == fallback[SHORT]
+        assert list(view.examples[LONG]) == [IDENTITY]
+        assert view.examples[SHORT][IDENTITY] is untouched
+        branch = view.examples[SHORT][BRANCH]
+
+        # Replacing an origin alone grants no new training opportunity.
+        other = publication.prepare(*evaluate(4, origin=LONG))
+        assert publisher.publish(other) == original
+        db.execute("INSERT INTO revoked_proposals VALUES(?,'revoked')", (first["proposals"][0]["id"],))
+        assert publisher.advance_training(view) == ((), set())
+        assert view.examples[SHORT][BRANCH] is branch
+        assert view.origins[SHORT, IDENTITY] == other["proposals"][0]["id"]
+        rebuilt = publisher.training()
+        assert view.entry_ids is entries and entries == rebuilt.entry_ids
+        assert view.generation == rebuilt.generation
+        assert view.examples == rebuilt.examples
+        assert view.support == rebuilt.support and view.origins == rebuilt.origins
+
+        rng, control = Random(7), Random(7)
+        sizes = (8, 8, 8, 8)
+        _, expected = rebuilt.sample_batch(control, sizes, 0)
+        ticket, rows = view.sample_batch(rng, sizes, 0)
+        assert rows == expected and rng.getstate() == control.getstate()
+        assert view.apply(ticket, 0, lambda: None)
+        receipt = training_snapshot.learning_step(db, 1)
+        keys = [(entry, next(k for k, v in rebuilt.examples[entry].items() if v is row))
+                for entry, row in expected]
+        assert [(s["verdict"], s["proposal"]) for s in receipt["supports"]] == [
+            (rebuilt.support[k], rebuilt.origins[k]) for k in keys]
+
+        publisher.publish(withdraw=view.support.values())
+        assert publisher.advance_training(view) == ([SHORT, LONG], {SHORT, LONG})
+        assert not entries and not view.support and not view.examples and not view.origins
+        publisher.publish(publication.prepare(*evaluate(5, assignment=["80", "0"])))
+        assert publisher.advance_training(view) == ([SHORT, LONG], set())
+        assert entries == [SHORT, LONG] and view.support == publisher.training().support
+
+
+def test_training_delta_reads_only_changed_proofs_and_rejects_damage(catalog, tmp_path):
+    from random import Random
+
+    from fixtures.publication import BRANCH, IDENTITY, LONG, SHORT, evaluated
+    from oeis_learn import publication
+
+    snapshot, evaluate = evaluated(catalog, tmp_path)
+    with closing(_native.Store(":memory:")) as db:
+        publisher = publication.Publisher(db, snapshot)
+        original = publisher.publish(publication.prepare(*evaluate(1, assignment=["80", "2"])))
+        view = publisher.training()
+        cursor = view.generation
+        ids = publisher.publish(publication.prepare(*evaluate(2)))
+        # Fail the last changed row. No earlier replacement may become visible.
+        db.execute("SAVEPOINT damage")
+        db.execute("UPDATE recipient_verdicts SET result='{}' WHERE id=?", (ids[LONG],))
+        with pytest.raises(ValueError, match="support"):
+            publisher.advance_training(view)
+        assert view.generation == cursor and (SHORT, IDENTITY) not in view.support
+        db.execute("ROLLBACK TO damage")
+        db.execute("RELEASE damage")
+
+        # An unrelated proof is read only at its own check or a full rebuild.
+        db.execute("UPDATE recipient_verdicts SET result='{}' WHERE id=?", (original[LONG],))
+        assert publisher.advance_training(view) == ([SHORT, LONG], {SHORT, LONG})
+        assert view.support[LONG, IDENTITY] == ids[LONG]
+        assert list(view.examples[LONG]) == [IDENTITY, BRANCH]
+        rng = Random(7)  # The first draw selects LONG's branch.
+        before = rng.getstate()
+        with pytest.raises(ValueError, match="support"):
+            view.sample_batch(rng, (2,), 0)
+        assert rng.getstate() == before
+        assert db.execute("SELECT sampled FROM learning_state").fetchone() == (0,)
+        with pytest.raises(ValueError, match="support"):
+            view.donor(LONG, BRANCH)
+        with pytest.raises(ValueError, match="support"):
+            publisher.training()
 
 
 def test_capped_and_authenticated_ends_need_distinct_reassessment(catalog):
@@ -216,7 +432,7 @@ def test_native_delivery_acks_only_the_consumed_prefix(catalog, tmp_path):
 
     # The migration source is still an exact, unmodified inventory of both queues.
     with ExitStack() as stack:
-        source = migration._current(path, stack)
+        source = migration_source.current(path, stack)
         source.bundle.update(pending_search=dict(jobs=[]), catalog_order_cursor=("", 0, 0))
         pending = migration._pending(source, SimpleNamespace(snapshot=snapshot))
         assert pending["blockers"] == dict(drain_visible_delivery=3, drain_visible_order=2)
@@ -266,6 +482,7 @@ def test_native_delivery_acks_only_the_consumed_prefix(catalog, tmp_path):
 
 def test_delivery_upgrade_failure_cannot_replace_working_copy(catalog, tmp_path):
     import sqlite3
+    from hashlib import sha256
     from oeis_learn.evaluation import CurrentArchive
 
     root = catalog({"A000001": [(i, i) for i in range(24)]})
@@ -274,12 +491,25 @@ def test_delivery_upgrade_failure_cannot_replace_working_copy(catalog, tmp_path)
         session.db.executescript("""
           CREATE TABLE IF NOT EXISTS visible_delivery(seq INTEGER PRIMARY KEY,request BLOB,delta BLOB);
           INSERT INTO visible_delivery VALUES(1,x'01',x'00'),(2,x'02',x'ff');
-          CREATE TRIGGER interrupt_upgrade BEFORE INSERT ON visible_order WHEN new.delta=x'ff'
-            BEGIN SELECT RAISE(ABORT, 'interrupted upgrade'); END;
         """)
         session.publish({}, {}, lambda: 0)
         image = session.points.root / session.points.head["work"]
-        original = image.read_bytes()
+        marker, = session.points._records()
+    # Reproduce an authenticated predecessor. A modern live writer refuses
+    # a changed trigger set before publishing the image.
+    with closing(sqlite3.connect(image)) as db, db:
+        db.executescript("""
+          PRAGMA user_version=0;
+          DELETE FROM continuation_checks WHERE kind>5;
+          CREATE TRIGGER interrupt_upgrade BEFORE INSERT ON visible_order WHEN new.delta=x'ff'
+            BEGIN SELECT RAISE(ABORT, 'interrupted upgrade'); END;
+        """)
+    original = image.read_bytes()
+    row = dict(json.loads(marker.read_bytes()), work=sha256(original).hexdigest())
+    image = image.rename(image.parent / row["work"])
+    raw = json.dumps(row).encode()
+    marker.write_bytes(raw)
+    marker.rename(marker.parent / f"{1:016}-{sha256(raw).hexdigest()}.commit")
     tail = path / "current.sqlite"
     tail.write_bytes(b"uncommitted tail")
     with pytest.raises(sqlite3.IntegrityError, match="interrupted upgrade"):
@@ -337,7 +567,7 @@ def test_sampling_and_history_preserve_exact_weight_bits_on_decimal_roundtrip(ca
         assert [s["weight"].hex() for s in step["supports"]] == [(15 / 95).hex()] * 2
 
 
-def test_archive_refresh_queries_changed_entries_once(catalog, tmp_path, monkeypatch):
+def test_archive_refresh_queries_changed_entries_once(catalog, tmp_path):
     from fixtures.admission import proposal
     from oeis_learn.evaluation import CurrentArchive
 
@@ -345,14 +575,8 @@ def test_archive_refresh_queries_changed_entries_once(catalog, tmp_path, monkeyp
     with CurrentArchive(root, tmp_path / "live") as archive:
         archive.enqueue([proposal()])
         drain_checks(archive)
-        seen = []
-        changes = archive.publisher.changed_entries
-
-        def observed(generation):
-            seen.append(generation)
-            return changes(generation)
-
-        monkeypatch.setattr(archive.publisher, "changed_entries", observed)
+        archive.db.trace(True)
         assert archive.refresh() == (["A000001"], set())
         assert archive.refresh() == ((), ())
-        assert seen == [0]
+        queries = ["".join(sql.lower().split()) for sql in archive.db.trace(False)]
+        assert sum("frommembership_eventsm" in sql and "m.generation>" in sql for sql in queries) == 1

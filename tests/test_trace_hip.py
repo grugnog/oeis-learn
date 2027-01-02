@@ -90,6 +90,7 @@ def test_clone_inputs_and_mounts(profile_cli, tmp_path, monkeypatch):
     from argparse import Namespace
 
     state, catalog, out, clone = [tmp_path / name for name in ("state", "catalog", "out", "clone")]
+    clone.mkdir()
     args = Namespace(device="hip", output=out, system_seconds=5, python_seconds=5,
                      rocm_seconds=5, warmup_seconds=0, pmc=[], render_node="/dev/dri/renderD128")
     monkeypatch.setattr(profile_cli, "find_spy", lambda: Path("/nix/store/pkg/bin/py-spy"))
@@ -100,6 +101,8 @@ def test_clone_inputs_and_mounts(profile_cli, tmp_path, monkeypatch):
         assert str(state) not in " ".join(cmd) and "--auto-workers" in cmd
         assert f"type=bind,src={catalog},dst=/catalog,readonly" in cmd
         assert f"type=bind,src={clone},dst=/state" in cmd
+        assert "TMPDIR=/state/.scratch" in cmd and "SQLITE_TMPDIR=/state/.scratch" in cmd
+        assert (clone/".scratch").is_dir() and not (state/".scratch").exists()
         assert ("--cap-add=SYS_PTRACE" in cmd) == (kind == "python")
         assert ("type=bind,src=/nix/store,dst=/nix/store,readonly" in cmd) == (kind == "python")
     for kind in ("python", "rocm"):

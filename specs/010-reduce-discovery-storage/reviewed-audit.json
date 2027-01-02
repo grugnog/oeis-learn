@@ -1,0 +1,9 @@
+{
+  "format": "checkpoint-series/v1",
+  "candidate_revision": "a79cfa9e927756094fd06f205f1759343d3884e2",
+  "report_sha256": "b06d02873edb7213bb6a6b5b14aebdd45e6d33efe62a44012a683505e612e172",
+  "installation": "e5cf43fd0890db89b2d36d2df9892984d370b9a0da400b9d78d765f9ea527b81",
+  "initial": "eaecb482965bda0047f2b6839e0597ed2ccf674b413cc4ce6fca4ef45c5ecfad",
+  "reader": "2fde23ed4c45a509d76d0db225662e0935ba522ddf03a00092306235702f3abe",
+  "native": "159c4422981934bdf091800ac27aa6b0c9af1f31c2e872c3a955dde66b226a45"
+}

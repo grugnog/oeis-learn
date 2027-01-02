@@ -27,14 +27,29 @@ def compact_model(saved, publication):
                    for name in ("encoder", "writer")})
 
 
+def update_tensor_digest(digest, tensor):
+    """Feed exactly the logical CPU bytes of a frozen tensor to the digest."""
+    octets = tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8)
+    # A uint8 view handles every saved dtype, including bfloat16. Keep
+    # storage offsets and omit unused capacity in a sliced tensor.
+    try:
+        buffer = octets.numpy()
+    except RuntimeError:
+        # PyTorch also runs without its optional NumPy bridge. Bound the
+        # temporary list even for a large optimizer tensor in an old save.
+        for start in range(0, octets.numel(), 65536):
+            digest.update(bytes(octets[start:start + 65536].tolist()))
+    else:
+        digest.update(buffer)
+
+
 def compact_weights_digest(model):
     digest = hashlib.sha256()
     for module in ("encoder", "writer"):
         for name, tensor in sorted(model[module].items()):
             metadata = json.dumps((module, name, str(tensor.dtype), tuple(tensor.shape)))
             digest.update(metadata.encode() + b"\0")
-            octets = tensor.detach().cpu().contiguous().reshape(-1).view(torch.uint8)
-            digest.update(bytes(octets.tolist()))
+            update_tensor_digest(digest, tensor)
     return digest.hexdigest()
 
 
@@ -175,8 +190,9 @@ class Learner:
                 with self.timing.span("targets"):
                     inputs, labels = targets(rows, self.device)
                 if self.timing.enabled:
-                    self.timing.counters["train_target_tokens"] += sum(map(len, rows))
-                    self.timing.counters["train_target_positions"] += labels.numel()
+                    tokens, positions = sum(map(len, rows)), labels.numel()
+                    self.timing.counters["train_target_tokens"] += tokens
+                    self.timing.counters["train_target_positions"] += positions
                     for row in rows:
                         self.timing.counters[f"train_length_{len(row)}"] += 1
                     self.timing.shape("training_labels", labels)
@@ -210,8 +226,8 @@ class Learner:
         if self.timing.enabled:
             t = self.timing
             t.updates.append(dict(batch=t.batch, page=t.pages, consumed=t.model_version, published=self.writer.version,
-                                  start_ns=start, end_ns=t.wall, examples=len(rows), tokens=sum(map(len, rows)),
-                                  positions=labels.numel(), draws=len(draw_sizes)))
+                                  start_ns=start, end_ns=t.wall, examples=len(rows), tokens=tokens,
+                                  positions=positions, draws=len(draw_sizes)))
             if t.update_gate:
                 t.update_gate(t, "end")
         return len(rows)

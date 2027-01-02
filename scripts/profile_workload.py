@@ -259,6 +259,11 @@ def checkpoint(event, recovery):
     elapsed = event.get("phase_ns", {}).get(phase, [0])[0]
     complete = event.get("deserialize_calls") == 1 if load else event.get("outcome") == "complete"
     speed = payload["bundle_bytes"] * 1000 / elapsed if complete and elapsed and "bundle_bytes" in payload else None
+    if not load:
+        if "start_ns" in event and "end_ns" in event:
+            payload["capture_ns"] = event["end_ns"] - event["start_ns"]
+        payload.update({k: event[k] for k in ("generation", "phase_ns", "settle_ns", "overlap_updates", "commit_ns", "export_bytes",
+                                             "next_update_ns", "outcome", "counters") if k in event})
     return dict(payload, trigger="restore" if load else event["trigger"], mb_per_second=speed,
                 memory=recovery if load else {key: event[key] for key in MEMORY if key in event})
 
@@ -439,6 +444,17 @@ def latency_lines(detail):
 
 def render(w):
     lines = verification_lines(w["verification"]) if "verification" in w else []
+    if w.get("evaluation_slices"):
+        lines += ["", "### Committed evaluation slices", "",
+                  "Each worker slice may serve multiple recipients. Times are attributed at commit, "
+                  "including work sent before the window. A continuation has a nonzero input cursor.", "",
+                  "| Queue | Slices | Continued | Carried in | Mean queue ms | Mean worker ms | Max worker ms | Mean reply to commit ms |",
+                  "|---|---:|---:|---:|---:|---:|---:|---:|"]
+        for name, row in sorted(w["evaluation_slices"].items()):
+            scale = row["count"] * 1e6
+            lines.append(f"| {name} | {row['count']} | {row['continued']} | {row['carried_in']} | "
+                         f"{row['queue_ns']/scale:.3f} | {row['worker_ns']/scale:.3f} | "
+                         f"{row['max_worker_ns']/1e6:.3f} | {row['completion_to_commit_ns']/scale:.3f} |")
     cpu = w["coordination"]
     lines += ["", "### Coordinator cost", "",
               "Process CPU includes native I/O, preparation helpers and model work. "
@@ -500,6 +516,21 @@ def render(w):
         lines += ["", "Rates cover bundle serialization or deserialization. Parent sizes use encoded blocks. "
                   "Loop text counts logical UTF-8 bytes. Private memory changes use the first and last samples. "
                   "Shared cache size counts allocated file blocks. A dash indicates missing evidence."]
+    cuts = [row for row in w.get("checkpoints", ()) if "capture_ns" in row]
+    if cuts:
+        lines += ["", "### Checkpoint verification", "",
+                  "Capture and settlement are foreground work. Verification can overlap updates. "
+                  "Its time includes component passes and must not be added to pauses.", "",
+                  "| Generation | Trigger | Outcome | Capture s | Settle s | Overlap updates | Background s | Expansion s |",
+                  "|---|---|---|---:|---:|---:|---:|---:|"]
+        for row in cuts:
+            counters = row.get("counters", {})
+            def seconds(key):
+                return value(counters[key]/1e9) if key in counters else "—"
+            settle = value(row["settle_ns"]/1e9) if "settle_ns" in row else "—"
+            lines.append(f"| {row.get('generation', '—')} | {row['trigger']} | {row['outcome']} | "
+                         f"{row['capture_ns']/1e9:.3f} | {settle} | {row.get('overlap_updates', '—')} | "
+                         f"{seconds('checkpoint_background_ns')} | {seconds('background_publication_expand_ns')} |")
     return lines
 
 

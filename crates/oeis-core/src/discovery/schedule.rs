@@ -44,10 +44,20 @@ pub fn fresh_pending(db: &Connection) -> Result<bool> {
 }
 
 pub fn record_intake(db: &Connection, admitted: u64) -> Result<()> {
-    let (count, _) = active(db)?;
-    db.prepare_cached("INSERT OR REPLACE INTO work_intake SELECT 1,?1-?2,turn+?1 FROM work_clock")?
-        .execute(params![count, admitted])?;
-    Ok(())
+    super::ledger::atomic(db, || {
+        let (count, _) = active(db)?;
+        let prior = count
+            .checked_sub(admitted)
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        db.prepare_cached("INSERT OR REPLACE INTO work_intake SELECT 1,?,turn+? FROM work_clock")?
+            .execute(params![prior, count])?;
+        db.prepare_cached(
+            "INSERT OR REPLACE INTO continuation_checks
+             SELECT 7,1,0,oeis_continuation(7,1,prior,next_turn) FROM work_intake",
+        )?
+        .execute([])?;
+        Ok(())
+    })
 }
 
 pub fn awaiting_service(db: &Connection) -> Result<bool> {

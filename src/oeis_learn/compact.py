@@ -1,6 +1,12 @@
 """Atomic publication and current membership for one policy epoch."""
 
 from contextlib import contextmanager
+from functools import lru_cache
+import re
+import zlib
+
+from . import _native
+from .tested import encode
 
 
 # Publication can also be opened independently of the replay ledger.
@@ -51,6 +57,46 @@ CREATE TABLE learning_use(verdict TEXT PRIMARY KEY REFERENCES recipient_verdicts
 """
 
 
+def pack_object(value):
+    # Cache only the pure codec, never a database id. A rollback or a
+    # different store still checks every referenced object byte for byte.
+    return _small(value) if 256 <= len(value) <= 16384 else _pack(value)
+
+
+def _pack(value):
+    if len(value) >= 256:
+        packed = zlib.compress(value, 1)
+        if len(packed) < len(value):
+            return b"z" + packed
+    return b"r" + value
+
+
+_small = lru_cache(maxsize=64)(_pack)
+
+
+def project_binding(db, binding):
+    executable = binding["executable"]
+    module, = _native.intern_evidence(db, [("wasm", pack_object(bytes(executable["wasm"])))])
+    return encode(dict(binding, executable=dict(executable, wasm=module))).decode()
+
+
+def project_offer(db, proposal, binding):
+    # These three unescaped control bytes cannot occur in JSON. Replacing
+    # exact tokens also handles different or absent original/proposed forms.
+    raw = encode(proposal)
+    if len(raw) > _native.EVIDENCE_BYTES or len(binding) > _native.EVIDENCE_BYTES:
+        raise ValueError("active publication exceeds evidence budget")
+    raw = raw.replace(binding, b"\x00").replace(proposal["id"].encode(), b"\x01")
+    ref = proposal.get("rng_ref")
+    if isinstance(ref, str) and re.fullmatch("[a-f0-9]{64}", ref):
+        raw = raw.replace(ref.encode(), b"\x02")
+    body, = _native.intern_evidence(db, [("offer", pack_object(raw))])
+    history = proposal["rewrite"]
+    rewrite = dict(version=history["version"], trace=history.get("trace"),
+                   original=True if history["original"] is not None else None)
+    return encode(dict(solver=proposal["solver"], rng_ref=ref, body=body, rewrite=rewrite)).decode()
+
+
 def current_schema(db, snapshot, epoch):
     if not db.execute("SELECT 1 FROM sqlite_master WHERE name='discovery_epoch'").fetchone():
         # The native Store executes a batch within the publisher's savepoint.
@@ -59,6 +105,10 @@ def current_schema(db, snapshot, epoch):
         db.execute("INSERT INTO learning_state(singleton,step) VALUES(1,0)")
     if db.execute("SELECT snapshot,epoch FROM discovery_epoch").fetchone() != (snapshot, epoch):
         raise ValueError("incompatible publication snapshot or policy epoch")
+
+
+def proposal_seen(db, identity):
+    return db.execute("SELECT 1 FROM proposals_seen WHERE id=?", (identity,)).fetchone() is not None
 
 
 @contextmanager

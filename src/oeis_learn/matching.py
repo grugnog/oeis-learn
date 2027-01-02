@@ -10,7 +10,7 @@ from pathlib import Path
 from dataclasses import dataclass, field
 from contextlib import contextmanager
 
-from . import _native
+from . import _native, compact
 from .state import fsync_directory
 
 
@@ -157,7 +157,7 @@ def cached_ranges(root, manifest):
 
 
 @contextmanager
-def open_ranges(root, receipt):
+def open_ranges(root, receipt, *, indexed=False):
     """Seal once in the supervisor. Workers map the same pages read-only."""
     digest = receipt["digest"]
     if not re.fullmatch("[a-f0-9]{64}", digest):
@@ -169,9 +169,14 @@ def open_ranges(root, receipt):
                 pass
         path = f"/proc/{os.getpid()}/fd/{fd}"
         _native.seal_ranges(path)
-        if _native.CatalogIndex(path, digest).projection != receipt["projection"]:
+        index = _native.CatalogIndex(path, digest)
+        if index.projection != receipt["projection"]:
             raise ValueError("wrong visible projection")
-        yield path
+        if indexed:
+            yield index
+        else:
+            del index
+            yield path
     finally:
         os.close(fd)
 
@@ -202,6 +207,10 @@ def visible_parents(index, proposals, delta):
     binding = proposals[0]["rewrite"]["selected"]
     for proposal in proposals:
         entry = proposal["prompt"]["entry"]
+        # The old producer scored the parent before queuing admission.
+        # Keep its fit for verification and any additional recipients.
+        if proposal.get("policy") == "converted-fit/v1" and proposal["solver"] in ("admit", "cross_admit"):
+            continue
         score = delta["origins"].get(entry)
         if score is not None:
             yield entry, retained.with_lineage(binding, proposal), score, proposal["origin"], proposal, None
@@ -238,7 +247,7 @@ class FittedBatch:
         self._sealed = False
 
     def register(self, *, run, cursor, entry, origin, model_version, solver, policy,
-                 rng_ref, structure, assignment, executable=None, fit_inputs=None):
+                 rng_ref, structure, assignment, executable=None, fit_inputs=None, terminal_reason=None):
         from . import attribution, evidence, retained, rewrite
         from .tested import encode
 
@@ -252,6 +261,13 @@ class FittedBatch:
             retained.validate_refit(origin, structure)
         proposal = attribution.proposal(run, cursor, prompt, origin, model_version,
                                         policy, rng_ref, solver, structure, assignment, fit_inputs=fit_inputs)
+        if assignment is None and executable is not None:
+            raise ValueError("executable requires an assignment")
+        if terminal_reason is not None:
+            if (assignment is not None or not isinstance(terminal_reason, str)
+                    or terminal_reason in ("needs_solver", "retry", "deferred", "fitted")):
+                raise ValueError("incompatible terminal fit")
+            proposal["terminal_reason"] = terminal_reason
         identity = proposal["id"]
         request = encode([proposal, executable])
         if identity in self._requests:
@@ -308,16 +324,29 @@ def completed_fit_inputs(job, solver_fit_seconds, solver_work_limit):
                 solver_work_limit=solver_work_limit)
 
 
-def _validate_converted_fit(fit):
+def _validate_converted_fit(fit, index):
     """Migration preserves the originating stage and its execution limits."""
     if (fit["solver"] not in ("visible", "admit", "cross_admit") or fit["assignment"] is None
             or fit["rng_ref"] != f'{fit["run"]}/{fit["cursor"]}' or "fit_inputs" in fit
             or fit["solver"] != "visible" and not fit.get("executable")):
         raise ValueError("invalid converted fit")
+    origin = fit["origin"]
+    if saved := origin.get("converted"):
+        subset = saved["subset"]
+        n = len(index.prompt(fit["entry"]))
+        if (saved["stage"] != fit["solver"] or not subset or subset != sorted(set(subset))
+                or any(type(i) is not int or not 0 <= i < n for i in subset)):
+            raise ValueError("invalid converted visible subset")
+    if fit["solver"] == "cross_admit":
+        source = origin.get("source_cursor")
+        if (origin.get("route") != "cross_target" or origin.get("source_entry") == fit["entry"]
+                or type(source) is not int or not 0 < source < fit["cursor"]
+                or not index.prompt(origin["source_entry"])):
+            raise ValueError("invalid converted cross-target fit")
     if fit.get("executable"):
-        rules = json.loads(_native.frozen_package(fit["structure"], fit["assignment"]))["rules"]
-        if rules != fit["executable"]["rules"]:
-            raise ValueError("incompatible converted execution limits")
+        # Authenticate the exact producer package, including its historical
+        # fuel limit. Replacing it with today's default would change execution.
+        _native.validate_assignment(fit["structure"], fit["assignment"], None, json.dumps(fit["executable"]))
 
 
 def _validate_fit_inputs(index, fit, tokens, retry_seed):
@@ -370,7 +399,10 @@ def validate_ready_fits(db, index, snapshot, fits, run, ordinal, seen, version, 
     # A completed fit is the original program. Current rewrite selection
     # still belongs to admission, after restoring any rule revocations.
     batch = FittedBatch(index, snapshot, rules=())
+    required = {"cursor", "assignment", "run", "model_version", "structure", "policy"}
     for fit in fits:
+        if not isinstance(fit, dict) or not required.issubset(fit):
+            raise ValueError("incomplete saved fit")
         cursor, assignment = fit["cursor"], fit["assignment"]
         if (fit["run"] != run or type(cursor) is not int or not 0 < cursor <= ordinal
                 or cursor in seen or fit["model_version"] > version
@@ -380,17 +412,17 @@ def validate_ready_fits(db, index, snapshot, fits, run, ordinal, seen, version, 
         seen.add(cursor)
         tokens = _native.tokens(fit["structure"])
         if fit["policy"] == "converted-fit/v1":
-            _validate_converted_fit(fit)
+            _validate_converted_fit(fit, index)
         elif fit["policy"] == policy:
             _validate_fit_inputs(index, fit, tokens, retry_seed)
         else:
             raise ValueError("unsupported completed fit policy")
         identity = batch.register(**fit)
-        if db.execute("SELECT 1 FROM proposals_seen WHERE id=?", (identity,)).fetchone():
+        if compact.proposal_seen(db, identity):
             raise ValueError("completed fit already admitted")
 
 
-def reopen_group(index, snapshot, payload):
+def reopen_group(index, snapshot, payload, *, origins=None):
     """Reopen a frozen selection. Never invoke the simplifier during recovery."""
     from . import rewrite
 
@@ -398,9 +430,12 @@ def reopen_group(index, snapshot, payload):
     binding = proposals[0]["rewrite"]["selected"]
     if index.projection != snapshot["visible"] or json.loads(policy)[0] != snapshot["snapshot"]:
         raise ValueError("stale visible inputs")
-    entries = sorted({p["prompt"]["entry"] for p in proposals})
+    if origins is None:
+        entries, probe = sorted({p["prompt"]["entry"] for p in proposals}), any(map(rewrite.changed, proposals))
+    else:
+        entries, probe = origins
     work = index.start(binding["structure"], binding["assignment"], json.dumps(binding["executable"]),
-                       entries, policy=policy, probe=any(map(rewrite.changed, proposals)))
+                       entries, policy=policy, probe=probe)
     identity = bytes(_native.evaluation_identity(bytes(work.identity), snapshot["snapshot"], policy))
     if _native.identity_digest(identity) != payload["identity"]:
         raise ValueError("changed execution identity")

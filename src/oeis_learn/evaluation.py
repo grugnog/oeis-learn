@@ -102,8 +102,9 @@ class EvaluationWorker:
     def committed(self, evaluation, entries, allowance):
         if self._reader() is None:
             return {}
-        query = """SELECT s.entry,s.stamp,v.result FROM verified_source s
-                   JOIN recipient_verdicts v ON v.evaluation=s.evaluation AND v.entry=s.entry
+        _, _, verdicts = self.reader.publication_tables()
+        query = f"""SELECT s.entry,s.stamp,v.result FROM verified_source s
+                   JOIN {verdicts} v ON v.evaluation=s.evaluation AND v.entry=s.entry
                    WHERE s.evaluation=? AND s.entry IN (SELECT value FROM json_each(?))
                    AND NOT EXISTS(SELECT 1 FROM membership_events m WHERE m.verdict=v.id AND m.kind='withdrawal')"""
         return {e: (stamp, check) for e, stamp, data in self.reader.execute(query, (evaluation, json.dumps(entries)))
@@ -397,6 +398,7 @@ class EvaluationWorker:
         observations = Counter(extensions, resumed=int(resumed))
         if published is not None:
             observations.update(visible_recipients=matched,
+                                empty_screens=int(not matched and not published["unresolved"] and not review),
                                 exclusions=published["excluded"], unresolved=published["unresolved"])
         for check in checks.values():
             observations["stop_" + check["stop_reason"]] += 1
@@ -411,17 +413,24 @@ class EvaluationWorker:
         return native_workers.frame_advance(lease, payload, staging=staging)
 
 
+def count_evaluations(db, **values):
+    db.executemany("""INSERT INTO evaluation_counts VALUES(?,?)
+        ON CONFLICT(key) DO UPDATE SET n=n+excluded.n""", ((k, n) for k, n in values.items() if n))
+
+
 class _ArchiveSession:
     """Own proposal admission, visible delivery and publication at one boundary."""
 
     rules = tuple(_native.DISCOVERY_REWRITE_RULES)
     compare_rewrites = False
     execution_target = 128 << 20
+    attempt_samples = None
+    slice_observer = None
 
     def _recovering(self):
         # Training can recover only an acknowledged pair of work and learner.
         # Decide under the publisher lock, including on the very first start.
-        restore = bool(self.points._records())
+        restore = self.points.initialized()
         if not restore:
             tails = [self.root / ("current.sqlite" + suffix) for suffix in ("", "-wal", "-shm", "-journal")]
             if any(p.exists() for p in tails):
@@ -446,6 +455,8 @@ class _ArchiveSession:
         index_start = time.monotonic_ns() if detailed else None
         self.root = Path(root)
         self.catalog = Path(catalog)
+        from .evidence_parquet import require_for
+        require_for(self.root)
         ensure_durable_directory(self.root)
         execution_bytes = self.execution_target
         self.saved = None
@@ -454,6 +465,7 @@ class _ArchiveSession:
         self.points = RecoveryPoints(self.root, timing=timing)
         with ExitStack() as stack:
             self.writer = _native.DiscoveryWriter(self.root)
+            self.points.writer = self.writer
             stack.callback(self.writer.close)
             restore = self._recovering()
             directory = self.root / "prompts"
@@ -479,6 +491,8 @@ class _ArchiveSession:
             if restore:
                 record, self.saved, self.rejected = self.points.restore(
                     db, self.configuration, projection=(self.index, self.snapshot))
+                if self.points.evidence is not None:
+                    stack.enter_context(self.points.evidence)
                 self.generation = record["generation"]
             # Startup owns one native writer. Its live policy already applies to
             # both first starts and verified installations of the current image.
@@ -503,7 +517,26 @@ class _ArchiveSession:
         return self
 
     def close(self):
-        self._resources.close()
+        self.points.check_owner()
+        try:
+            self.points.cancel()
+        finally:
+            self.points.closed = True
+            self._resources.close()
+
+    @property
+    def admission_generation(self):
+        pending = self.points.pending
+        return pending.generation if pending else self.generation
+
+    def settle_checkpoint(self, *, wait):
+        row = self.points.settle(wait=wait)
+        if row is not None:
+            self.generation = row["generation"]
+            if hasattr(self, "service"):
+                self.service.committed(self.generation, self._captured_reviews)
+                self._captured_reviews = None
+        return row
 
     def __exit__(self, *args):
         self.close()
@@ -545,7 +578,10 @@ class _ArchiveSession:
 
         count = admitted = 0
         with self._batch("intake", offers):
-            failures = len(unseen(batch.failed, True))
+            from .attribution import failure_category
+
+            failures = unseen(batch.failed, True)
+            reasons = Counter(f"no_assignment.{stage}.{reason}" for stage, reason in map(failure_category, failures))
             for group in batch.start():
                 new = unseen(group.proposals, False)
                 if new:
@@ -559,14 +595,29 @@ class _ArchiveSession:
                     admitted += len(new)
             if count:
                 self.ledger.record_intake(count)
-            self.count(arrivals=admitted, failed_fits=failures, groups=count)
+            self.count(arrivals=admitted, failed_fits=len(failures), groups=count, **reasons)
+        # A nested savepoint can still roll back. Omit optional examples from
+        # that path rather than exposing an attempt that never committed.
+        if self.attempt_samples is not None and failures and not self.db.in_transaction:
+            self.attempt_samples.observe(failures)
         if self.detailed:
             record_sample(self.profile, "fresh", enqueue_ns=time.monotonic_ns() - start)
         return count
 
     def count(self, **values):
-        self.db.executemany("""INSERT INTO evaluation_counts VALUES(?,?)
-            ON CONFLICT(key) DO UPDATE SET n=n+excluded.n""", ((k, n) for k, n in values.items() if n))
+        count_evaluations(self.db, **values)
+
+    def _cancel_visible(self, key, *, unfinished=False):
+        # The caller owns the publication transaction. A bare SQL deletion
+        # must leave a witness until a real veto or cancellation releases it.
+        condition = " AND delta IS NULL" if unfinished else ""
+        row = self.db.execute(f"""DELETE FROM visible_order WHERE work=?{condition}
+                                  RETURNING coalesce(slot,seq),born,delta,seq""", (key,)).fetchone()
+        if row is not None and self.db.execute(
+                "DELETE FROM continuation_checks WHERE kind=5 AND key=? AND part=0", (row[3],)
+        ).rowcount != 1:
+            raise ValueError("missing visible delivery witness")
+        return row
 
     def _restore_originals(self, lease, veto=None, *, retain_audit=False):
         batch = matching.FittedBatch(self.index, self.snapshot, rules=(), policy=self.configuration["policy"])
@@ -584,8 +635,7 @@ class _ArchiveSession:
         seat = None
         skip = {}
         if veto is not None:
-            row = self.db.execute("""DELETE FROM visible_order WHERE work=?
-                                  RETURNING coalesce(slot,seq),born,delta""", (lease.work_id,)).fetchone()
+            row = self._cancel_visible(lease.work_id)
             seat = row[:2] if row else None
             # A later layout can fail after earlier corrections were already
             # consumed. Recompute pending corrections, never repeat consumed ones.
@@ -630,15 +680,22 @@ class _ArchiveSession:
         return scheduled
 
     def defer_intake(self, waiting, seats, *, backlog=False, fitting=0):
-        if self.storage_blocked or self.ledger.draining():
-            return True
+        """Return the first blocking condition in admission order, if any."""
+        if self.storage_blocked:
+            return "storage"
+        if self.ledger.draining():
+            return "drain"
         # During spill or a long verification backlog, refill the fresh
         # lane one page at a time. Its reserved turns can make progress
         # even when every ordinary check seat has a long continuation.
         if backlog or waiting >= seats and self.worker.executions.bytes() > self.execution_target:
-            return (bool(fitting) or self.ledger.fresh_pending()
-                    or backlog and waiting >= seats and self.ledger.awaiting_service())
-        return False
+            if fitting:
+                return "fitting"
+            if self.ledger.fresh_pending():
+                return "fresh"
+            if backlog and waiting >= seats and self.ledger.awaiting_service():
+                return "service"
+        return None
 
     def claim(self, owner="local", *, only_review=None):
         if self.storage_blocked:
@@ -654,7 +711,7 @@ class _ArchiveSession:
             self.ledger.failed(lease, reason)
             if self.ledger.get(lease.work_id).state == "parked":
                 # A failed reader cannot pin later settled visible deliveries.
-                self.db.execute("DELETE FROM visible_order WHERE work=? AND delta IS NULL", (lease.work_id,))
+                self._cancel_visible(lease.work_id, unfinished=True)
 
     def _visible_usage(self):
         # The durable total covers every row. Older replies predate intake
@@ -694,6 +751,9 @@ class _ArchiveSession:
             delta["survivors"] = sorted(set(pending["survivors"]) | set(delta["survivors"]))
         packed = pack(delta)
         self.db.execute("UPDATE visible_order SET delta=? WHERE work=?", (packed, lease.work_id))
+        self.db.execute("""INSERT OR REPLACE INTO continuation_checks
+            SELECT 5,seq,0,oeis_continuation(5,seq,work,request,delta,slot,born)
+            FROM visible_order WHERE work=?""", (lease.work_id,))
         # One bounded head reply can always open the FIFO. No later reply
         # can use this reserve, even after the original work has retired.
         if self._visible_usage()[1] > self.ledger.max_bytes:
@@ -800,7 +860,10 @@ class _ArchiveSession:
                     # Yield and fallback share the outer publication transaction.
                     # A retry can never observe just one side of the split.
                     self._restore_originals(lease, reply["veto"], retain_audit=True)
-                    self.db.execute("DELETE FROM work_gaps WHERE work=?", (lease.work_id,))
+                    removed = self.db.execute("DELETE FROM work_gaps WHERE work=?", (lease.work_id,))
+                    if self.db.execute("DELETE FROM continuation_checks WHERE kind=4 AND key=?",
+                                       (lease.work_id,)).rowcount != removed.rowcount:
+                        raise ValueError("missing detached continuation gap")
                 if target and target.get("stage_only") and "fallback" in reply:
                     proposals = unpack(lease.results[0])["proposals"]
                     original = reply["fallback"] or rewrite_failures.affected_selection(self.db, proposals)
@@ -953,6 +1016,8 @@ class _ArchiveSession:
                     finished = job["sent_ns"] + queue_ns + worker_ns
                     if finished <= committed:
                         record_sample(self.profile, job["lease"].queue, completion_to_commit_ns=committed - finished)
+                        if self.slice_observer is not None:
+                            self.slice_observer(job["lease"], job["sent_ns"], queue_ns, worker_ns, committed)
         if leases:
             if self.sql_profile is not None:
                 self.sql_profile["sql_refill_items"] += len(leases)
@@ -1068,9 +1133,15 @@ class _ArchiveSession:
             data[f"rewrite.{channel}.{metric}"] = n
         return data
 
-    def save(self, bundle, *, summary=None, reuse_learner=False):
-        manifest = dict(configuration=self.configuration, roots=self.publisher.roots())
-        return self.points.save(self.db, manifest, bundle, summary=summary, reuse_learner=reuse_learner)
+    def save(self, bundle, *, summary=None, reuse_learner=False, background=False):
+        self.settle_checkpoint(wait=True)
+        background = background and summary is not None and self.points.can_defer(self.db)
+        with self.points.timing.span("publication_roots"):
+            seals = self.points.seals if self.points.evidence is not None else None
+            roots = self.publisher.roots(seals=seals, capture=background)
+            manifest = dict(configuration=self.configuration, roots=roots)
+        return self.points.save(self.db, manifest, bundle, summary=summary,
+                                reuse_learner=reuse_learner, background=background)
 
     def feedback_ready(self):
         return _native.feedback_ready(self.db)
@@ -1144,10 +1215,7 @@ class CurrentArchive(_ArchiveSession):
                 self.bands[qualification.current_band(matched)] -= 1
             self.full -= matched >= 100
             self.reserved -= held
-        for entry, matched, held in self.db.execute("""
-                SELECT c.entry,max(json_extract(v.result,'$.matched')),max(json_extract(v.result,'$.held_out'))
-                FROM current_support c JOIN recipient_verdicts v ON v.id=c.verdict
-                WHERE c.entry IN (SELECT value FROM json_each(?)) GROUP BY c.entry""",(json.dumps(changed),)):
+        for entry, matched, held in qualification.current_lengths(self.db, changed):
             self.lengths[entry] = matched, held
             self.bands[qualification.current_band(matched)] += 1
             self.full += matched >= 100
@@ -1158,18 +1226,34 @@ class CurrentArchive(_ArchiveSession):
     def donor_parent(self, entry, structure):
         from . import retained
 
-        return retained.live_donor_parent(self.view, self.db, entry, structure)
+        return retained.live_donor_parent(self.view, self.db, entry, structure, self.points.evidence)
 
-    def publish(self, bundle, progress, elapsed, *, reuse_learner=False):
-        records = self.points._records()
-        n = int(records[0].name[:16]) + 1 if records else 1
-        with publication_transaction(self.db):
-            _native.promote_templates(self.db, n)
+    def publish(self, bundle, progress, elapsed, *, reuse_learner=False, background=False):
+        self.settle_checkpoint(wait=True)
+        n = self.points.next_generation()
+        observer = bundle.get("random_proposals") or {}
+        if "template_method" in observer or "template_variety" in observer:
+            # The owner just froze both the snapshot and the summary. Do
+            # not rebuild its potentially large context heap on every save.
+            from .novelty import ESTIMATOR
+            metadata = progress.get("random_proposals", {}).get("variety", {})
+            if (observer.get("template_method") != ESTIMATOR or metadata.get("method") != ESTIMATOR
+                    or metadata.get("period") != observer.get("template_period")
+                    or not isinstance(observer.get("template_variety"), bytes)):
+                raise ValueError("incompatible template reporting snapshot")
+        else:
+            with publication_transaction(self.db):
+                _native.promote_templates(self.db, n)
         summary = dict(progress, save_generation=n, elapsed_seconds=elapsed(),
                        catalog_reference=str(self.catalog.resolve()))
         with publication_transaction(self.db):
             self.db.execute("DELETE FROM training_status")
             self.db.execute("INSERT INTO training_status VALUES(?)", (encode(summary).decode(),))
-        self.generation = self.save(dict(bundle=bundle), summary=summary, reuse_learner=reuse_learner)["generation"]
+        reports = self.service.checkpoint_reports() if background and hasattr(self, "service") else None
+        row = self.save(dict(bundle=bundle), summary=summary, reuse_learner=reuse_learner, background=background)
+        if row is None:
+            self._captured_reviews = reports
+            return
+        self.generation = row["generation"]
         if hasattr(self, "service"):
-            self.service.committed(self.generation)
+            self.service.committed(self.generation, reports)

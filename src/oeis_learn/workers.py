@@ -113,6 +113,8 @@ def worker(pipe, catalog, handler):
                     if stage == "evaluation":
                         import traceback
                         detail = traceback.format_exc()
+                        if code := getattr(exc, "sqlite_errorname", None):
+                            detail += f"SQLite error code {code}"
                     pipe.send(("done", [None], (time.monotonic_ns(), detail)))
     except (EOFError, BrokenPipeError):
         pass
@@ -664,6 +666,13 @@ class RecoveryWorker:
 
     def prompt(self, entry):
         return self.call("recover_prompt", entry)
+
+    def prompt_length(self, entry):
+        return len(json.loads(self.prompt(entry))["terms"])
+
+    def prompt_lengths(self, entries):
+        for entry, raw in self.prompts(entries):
+            yield entry, len(json.loads(raw)["terms"])
 
     def prompts(self, entries):
         for group in batched(entries, 64):

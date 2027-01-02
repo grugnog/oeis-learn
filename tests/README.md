@@ -2,13 +2,15 @@
 
 Follow the [CPU setup](../specs/004-harden-discovery/quickstart.md#install-on-cpu)
 and run the commands from the repository root. If you already have a development
-install, refresh it with `python -m pip install -e '.[test]'` to install pytest-xdist.
+install, refresh it with `python -m pip install -e '.[test,storage]'` to install pytest-xdist.
 
 ## CPU
 
 Run these groups one after another on a single host. The [CPU workflow](../.github/workflows/cpu.yml)
 uses separate runners so the groups can overlap. It builds one wheel for all
 Python jobs and reuses the native compiler fixture built by Cargo.
+The storage extra covers activated saves. The CPU wheel smoke test also
+checks that a new run works without PyArrow.
 
 Run `rustup toolchain install` from the repository root to use the same
 [compiler and WebAssembly target](../rust-toolchain.toml) as CI and the workstation
@@ -26,7 +28,9 @@ The serial group includes a long recovery test with 8,193 suspended jobs.
 It checks fixed work counts and feedback, then compares the recovered
 evidence, membership and learning hashes with an uninterrupted run using
 the same wheel and catalog. The hashes depend on the exact WebAssembly
-guest and SQLite inventory bytes.
+guest and SQLite inventory bytes. Keep the paused-owner watchdog,
+stalled checker and worker loss tests in this group. Their deadlines include
+child startup, which can stall when other tests start worker pools.
 
 Run endurance and performance comparisons on an otherwise idle
 machine. Give each attempt its own state, worker metrics and writable
@@ -71,13 +75,20 @@ The standalone guest check runs outside the checkout without those helpers.
 * `test_search.py` covers proposal selection and scheduling.
 * `test_worker_recovery.py` covers worker cancellation, transport and deadlines.
 * `test_checkpoint_timing.py` covers timed saves and shutdown.
-* `test_recovery.py` covers paired archive integrity, fallback and recovery.
-* `test_migration.py` imports a stopped format-6 publication built by `fixtures/format6.py`.
-* `test_migration_fast.py` compares serial and parallel imports, checks SQL ordering and rollback, and exercises sealed preview recovery.
+* `test_checkpoint_publication.py` and `test_checkpoint_fallback.py` cover interrupted commits and recovery from either surviving image.
+* `test_checkpoint_archives.py`, `test_checkpoint_readers.py` and `test_checkpoint_seals.py` cover range integrity, historical review, scoring and proof reuse.
+* `test_checkpoint_repack.py` and `test_checkpoint_retirement.py` cover offline copies, reader pins, space accounting and cleanup.
+* `test_work_ledger.py` and `test_native_storage.py` check scheduler debt, stored values and SQLite cursor behavior.
+* `test_publication_queries.py`, `test_publication_updates.py` and `test_template_reporting.py` cover ordering, bounded seeks, withdrawal and template commitments.
+* [Shard fixtures](fixtures/shards.py) compare imported records to the stopped producer and exercise private writes.
+* `test_migration.py` checks that a repacked save remains portable after reactivation.
+* `test_migration_fast.py` checks ordering, proof workers and interruption.
+* `test_installed_evidence.py` interrupts shard publication, retries installation and checks independent recovery after relocation.
+* `test_activation_launcher.py` checks read-only inputs, approval arguments and refusal of retired options without Podman.
 * `test_universal_evaluation.py` checks the shared evaluator against independent executions.
 * `test_obligations.py` exercises the production admission boundary and durable pins.
 * `test_evaluation_recovery.py` covers interruption, repeated fuel gaps, explicit repair and the transfer of active work to background checks.
-* `test_training_seal.py` compares current and format-6 hashes with independent encodings.
+* `test_training_seal.py` compares current publication hashes with independent encodings.
 * `test_extended_qualification.py` covers the late mismatch and the isolated long-source replay. Both use generated inputs.
 * `test_profile_runtime.py` covers coordinator instrumentation and continuation.
 * `test_progress_monitor.py` checks ordinary and detailed reports, including historical counters.

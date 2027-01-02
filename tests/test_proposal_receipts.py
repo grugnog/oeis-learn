@@ -1,13 +1,17 @@
 """Current proposal replay uses visible inputs and the actual supporting binding."""
 
+from contextlib import closing
+import hashlib
 import json
 import random
+import zlib
 
 import pytest
 
 from fixtures.drivers import drain_checks, drain_run, next_page, open_groups
-from oeis_learn import _native, attribution, matching
+from oeis_learn import _native, attribution, compact, evidence, matching
 from oeis_learn.run import Run
+from oeis_learn.tested import encode
 from oeis_learn.workers import fit_inputs
 
 
@@ -43,9 +47,9 @@ def test_original_traps_survive_retained_and_donor_refits(catalog, tmp_path, mon
         group, = open_groups(batch)
         assert group.binding["structure"] == SLOT
         run.parents.clear()
-        for entry, fit, score, tags, proposal, encode in matching.visible_parents(
+        for entry, fit, score, tags, proposal, encoder in matching.visible_parents(
                 archive.index, group.proposals, group.advance(100)):
-            run.record_visible(entry, fit, score, tags, proposal["cursor"], encode)
+            run.record_visible(entry, fit, score, tags, proposal["cursor"], encoder)
         monkeypatch.setattr(run.allocation, "transfer", lambda **kwargs: False)
         monkeypatch.setattr(run.rng, "random", lambda: 0.)
         _, parent, tags = run.edit_proposals([first], [0])[0]
@@ -196,7 +200,8 @@ def test_hidden_revision_cannot_select_refit_parent(catalog, tmp_path):
     assert results[0] == results[1]
 
 
-def test_malformed_fit_queue_restores_predecessor(catalog, tmp_path):
+def test_malformed_fit_queue_restores_predecessor(catalog, tmp_path, monkeypatch):
+    from fixtures.drivers import corrupt_publication
     from contextlib import closing
     root = catalog({"A000001": [(i, i) for i in range(40)]})
     path = tmp_path / "state"
@@ -204,7 +209,7 @@ def test_malformed_fit_queue_restores_predecessor(catalog, tmp_path):
         run.save()
         bundle = run.capture()
         bundle["pending_search"]["ready_fits"] = [{}]
-        run.archive.publish(bundle, run.progress(), run.elapsed)
+        corrupt_publication(run, bundle, monkeypatch)
     from oeis_learn.state import saved_status
     assert saved_status(path)["save_generation"] == 1
     with closing(Run(root, path, "cpu", **CURRENT)) as run:
@@ -373,13 +378,190 @@ def test_hidden_failures_and_check_order_leave_visible_edits_and_donors_unchange
             donor = arc.donor_parent("A000002", IDENTITY)
             outputs, parents, rng = [], {}, random.Random(22)
             for proposals, delta in arc.deliveries():
-                for entry, fit, score, tags, proposal, encode in matching.visible_parents(
+                for entry, fit, score, tags, proposal, encoder in matching.visible_parents(
                         arc.index, proposals, delta):
                     outputs.append((entry, score, proposal["cursor"]))
-                    retained.remember(parents, entry, fit, score, tags, encoder=encode)
+                    retained.remember(parents, entry, fit, score, tags, encoder=encoder)
             parent = parents["A000001"].choose(rng)
             assert parent["score"]["match_mask"] == [True, True, False] + [True] * 17
             edit = _native.edits([(parent["structure"], 20, rng.getrandbits(64), False)])
             subset = sorted(rng.sample(range(20), rng.randrange(1, 20)))
             observed.append((outputs, donor, parent, edit, subset, rng.getstate()))
     assert observed[0] == observed[1]
+
+
+def request(cursor, *, assignment="2", run="trial"):
+    key = evidence.receipt_key("proposal/v1", run.encode(), str(cursor).encode())
+    # Distinct original parameter bindings may simplify to one selection.
+    original = dict(structure="(program (return (mul (param.get p0) (int 0))))",
+                    assignment=[assignment])
+    selected = dict(structure=ZERO, assignment=[])
+    return key, encode(dict(run=run, cursor=cursor, id=key, rewrite=dict(original=original, selected=selected)))
+
+
+def submit(db, rows, failed=False):
+    with compact.publication_transaction(db):
+        return _native.admit_proposals(db, rows, failed)
+
+
+def test_failed_receipt_after_move_requires_the_original_bytes_and_outcome(tmp_path):
+    source = tmp_path / "source"
+    failed = request(1, assignment="77")
+    with closing(_native.Store(source)) as db:
+        db.initialize_work()
+        assert submit(db, [failed], failed=True) == [True]
+    moved = tmp_path / "relocated"
+    source.rename(moved)
+    with closing(_native.Store(moved)) as db:
+        db.initialize_work()
+        assert submit(db, [failed], failed=True) == [False]
+        with pytest.raises(ValueError, match="conflicting proposal"):
+            submit(db, [failed], failed=False)
+        original, = db.execute("SELECT failed FROM proposals_seen").fetchone()
+        assert zlib.decompress(original) == failed[1]
+        encoded = zlib.compress(failed[1], 9)
+        assert encoded != original and zlib.decompress(encoded) == failed[1]
+        for changed in (encoded, original[:-1], None):
+            db.execute("UPDATE proposals_seen SET failed=?", (changed,))
+            with pytest.raises(ValueError, match="conflicting proposal"):
+                submit(db, [request(2), failed], failed=True)
+            assert not compact.proposal_seen(db, request(2)[0])
+        db.execute("UPDATE proposals_seen SET failed=?", (original,))
+        assert submit(db, [failed], failed=True) == [False]
+
+
+def test_delivery_round_trip_and_conflicts(tmp_path):
+    path = tmp_path / "work"
+    first, second, third = request(70), request(2, assignment="7"), request(2, run="next")
+    with closing(_native.Store(path)) as db:
+        db.initialize_work()
+        assert submit(db, [first, second, first]) == [True, True, False]
+        assert submit(db, [third], True) == [True]
+    with closing(_native.Store(path)) as db:
+        db.initialize_work()
+        assert submit(db, [first, second]) == [False, False]
+        assert submit(db, [third], True) == [False]
+        for changed, failed in [(request(70, assignment="3"), False), (first, True),
+                                (third, False), ((second[0], first[1]), False), ((first[0].upper(), first[1]), False),
+                                (request(2, assignment="3", run="next"), True)]:
+            with pytest.raises(ValueError, match="conflicting proposal"):
+                submit(db, [request(4), changed], failed)
+        # Even the first insert in each rejected batch rolled back.
+        rows = db.execute("SELECT id,digest,failed FROM proposals_seen ORDER BY rowid").fetchall()
+        expected = []
+        for key, raw in (first, second, third):
+            packed = zlib.compress(raw, 1)
+            expected.append((key, hashlib.sha256(packed).hexdigest(), packed if key == third[0] else None))
+        assert rows == expected
+        for key, *_ in rows:
+            assert compact.proposal_seen(db, key)
+        assert not compact.proposal_seen(db, request(4)[0])
+        db.execute("UPDATE proposals_seen SET failed=x'00' WHERE failed IS NOT NULL")
+        with pytest.raises(ValueError, match="conflicting proposal"):
+            submit(db, [third], True)
+
+
+@pytest.mark.parametrize("change", [
+    "CREATE TABLE storage_trial(singleton,version,receipts,steps); INSERT INTO storage_trial VALUES(1,1,1,0)",
+    "CREATE TABLE storage_trial(singleton,version,receipts,steps); INSERT INTO storage_trial VALUES(1,2,1,0)",
+    "CREATE TABLE storage_trial(singleton,version,receipts,steps)",
+    "CREATE TABLE storage_trial(malformed)",
+    "CREATE TABLE learning_boundary_v1(singleton,snapshot,epoch)",
+    "CREATE TABLE learning_steps(step,consumed,produced,generation,draws,refs)",
+    "ALTER TABLE proposals_seen DROP COLUMN failed",
+    "ALTER TABLE proposals_seen RENAME TO old; CREATE TABLE proposals_seen(ordinal INTEGER PRIMARY KEY,"
+    "id BLOB,digest BLOB,failed BLOB); INSERT INTO proposals_seen SELECT rowid,unhex(id),unhex(digest),failed FROM old",
+])
+def test_damaged_or_retired_layout_refused_before_write_or_restore(tmp_path, change):
+    path = tmp_path / "work"
+    with closing(_native.Store(path)) as db:
+        db.initialize_work()
+        assert submit(db, [request(70)]) == [True]
+        db.executescript(change)
+        with pytest.raises(ValueError, match="layout"):
+            db.initialize_work()
+        with pytest.raises(ValueError, match="layout"):
+            db.verify_ledger()
+    original = path.read_bytes()
+    current = tmp_path / "current.sqlite"
+    with closing(_native.Store(path, readonly=True, immutable=True)) as source:
+        with closing(_native.Store(current, restore=True)) as target:
+            with pytest.raises(ValueError, match="layout"):
+                target.restore_from(source)
+        assert not current.exists()
+        with closing(_native.Store(":memory:")) as target:
+            target.initialize_work()
+            assert submit(target, [request(2)]) == [True]
+            with pytest.raises(ValueError, match="layout"):
+                target.restore_from(source)
+            assert target.execute("SELECT id FROM proposals_seen").fetchall() == [(request(2)[0],)]
+    path.rename(current)
+    with pytest.raises(ValueError, match="layout"):
+        _native.Store(current)
+    assert current.read_bytes() == original
+    assert list(tmp_path.iterdir()) == [current]
+
+
+def test_solver_transfer_and_retry_keep_owned_inputs_through_restart(catalog, tmp_path, monkeypatch):
+    root = catalog({"A000001": [(i, i) for i in range(40)]})
+    state = tmp_path / "trial"
+    with closing(Run(root, state, "cpu", attempt_sample_hours=0, **CURRENT)) as run:
+        archive = run.archive
+        prompt = json.loads(run.reader.prompt("A000001"))
+        sent = []
+        monkeypatch.setattr(run.workers, "submit", lambda stage, job: sent.append((stage, job)))
+        run.submit(prompt, SLOT, source="model")
+        stage, job = sent.pop()
+        run._fit_result(stage, job, dict(outcome="needs_solver"))
+        stage, job = sent.pop()
+        assert stage == "solver" and not run.ready_fits
+        run._fit_result(stage, job, dict(outcome="resource_exhausted"))
+        stage, retry = sent.pop()
+        assert stage == "solver" and retry["subset"] != job["subset"]
+        assert not run.ready_fits and not archive.db.execute("SELECT * FROM proposals_seen").fetchall()
+        run._fit_result(stage, retry, dict(outcome="resource_exhausted", ground=None))
+        ready, = run.ready_fits
+        assert ready["fit_inputs"]["retry"] == retry["fit_retry"]
+        assert ready["terminal_reason"] == "resource_exhausted"
+        assert not archive.attempt_samples.rows()
+        archive.publish(run.capture(), run.progress(), run.elapsed)
+    with closing(Run(root, state, "cpu", attempt_sample_hours=12, **CURRENT)) as run:
+        assert run.ready_fits == [ready] and not run.archive.rejected
+        assert run.allocation.counts["solver_handoffs"] == run.allocation.counts["subset_retries"] == 1
+        archive = run.archive
+        run.accept_results([])
+        assert not run.ready_fits
+        digest, failed = archive.db.execute("SELECT digest,failed FROM proposals_seen").fetchone()
+        assert digest == hashlib.sha256(failed).hexdigest()
+        recorded = json.loads(zlib.decompress(failed))
+        assert recorded["terminal_reason"] == ready["terminal_reason"]
+        assert recorded["fit_inputs"] == ready["fit_inputs"]
+        assert archive.stats()["no_assignment.solver.resource_exhausted"] == 1
+        with pytest.raises(ValueError, match="already admitted"):
+            matching.validate_ready_fits(archive.db, archive.index, archive.snapshot, [ready],
+                                         run.run_id, run.ordinal, set(), run.writer.version,
+                                         run.allocation.identity, retry_seed=run.retry_seed)
+        run.save()
+    with closing(Run(root, state, "cpu", attempt_sample_hours=0, **CURRENT)) as run:
+        assert run.archive.generation == 2 and run.archive.enqueue([ready]) == 0
+        assert run.archive.stats()["failed_fits"] == 1
+        assert run.archive.db.execute("SELECT digest,failed FROM proposals_seen").fetchall() == [(digest, failed)]
+        assert run.progress()["attempt_samples"]["hours"] == 0
+
+
+def test_failed_delivery_checks_ticket_identity_and_preserves_unknown_outcomes(tmp_path):
+    with closing(_native.Store(tmp_path / "work")) as db:
+        db.initialize_work()
+        key, raw = request(42)
+        message = dict(json.loads(raw), assignment=None, solver="fast", terminal_reason="future_reason")
+        del message["rewrite"]
+        for changed in (dict(message, id="0"*64), dict(message, cursor=43), dict(message, run="wrong")):
+            with pytest.raises(ValueError, match="conflicting proposal"):
+                submit(db, [(key, encode(changed))], True)
+        assert submit(db, [(key, encode(message))], True) == [True]
+        payload, = db.execute("SELECT failed FROM proposals_seen").fetchone()
+        assert payload == zlib.compress(encode(message), 1)
+        for changed in (dict(message, terminal_reason="inconsistent"), dict(message, extra=1)):
+            with pytest.raises(ValueError, match="conflicting proposal"):
+                submit(db, [request(27), (key, encode(changed))], True)
+            assert not compact.proposal_seen(db, request(27)[0])

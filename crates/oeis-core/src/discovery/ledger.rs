@@ -45,7 +45,10 @@ pub type Gap = (String, u64, String, Option<Vec<u8>>);
 
 /// SAVEPOINT also works for standalone calls. SQLITE_FULL can roll back
 /// even the outer transaction, so keep the original failure in that case.
-fn atomic<T>(db: &Connection, f: impl FnOnce() -> Result<T>) -> Result<T> {
+pub(super) fn atomic<T, E: From<rusqlite::Error>>(
+    db: &Connection,
+    f: impl FnOnce() -> std::result::Result<T, E>,
+) -> std::result::Result<T, E> {
     db.prepare_cached("SAVEPOINT work_ledger")?.execute([])?;
     let result = f().and_then(|value| {
         db.prepare_cached("RELEASE work_ledger")?.execute([])?;
@@ -135,10 +138,23 @@ fn address(data: &[u8]) -> Result<Vec<u8>> {
 
 impl Ledger<'_> {
     fn tick(&self, claim: bool) -> Result<u64> {
-        Ok(self
+        let (tick, turn): (u64, u64) = self
             .db
-            .prepare_cached("UPDATE work_clock SET tick=tick+1,turn=turn+? RETURNING tick")?
-            .query_row([claim], |r| r.get(0))?)
+            .prepare_cached("UPDATE work_clock SET tick=tick+1,turn=turn+? RETURNING tick,turn")?
+            .query_row([claim], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        // A later claim must not legitimize a damaged previous turn.
+        if self
+            .db
+            .prepare_cached(
+                "UPDATE continuation_checks SET value=oeis_continuation(6,1,?1,?2)
+             WHERE kind=6 AND key=1 AND part=0 AND value=oeis_continuation(6,1,?1-1,?2-?3)",
+            )?
+            .execute(params![tick, turn, claim])?
+            != 1
+        {
+            return Err("damaged continuation clock".into());
+        }
+        Ok(tick)
     }
 
     fn item(&self, id: &str) -> Result<Option<Item>> {
@@ -368,6 +384,27 @@ impl Ledger<'_> {
         Ok(())
     }
 
+    fn seal_state(&self, item: &Item) -> Result<()> {
+        self.db
+            .prepare_cached(
+                "INSERT OR REPLACE INTO continuation_checks VALUES(
+            1,?1,0,oeis_continuation(1,?1,?2,?3,?4,?5,?6,?7,?8,?9,?10))",
+            )?
+            .execute(params![
+                item.manifest.id,
+                item.born,
+                item.waiting,
+                item.owner,
+                item.state,
+                item.reason,
+                item.epoch,
+                item.attempt,
+                item.allowance,
+                item.limit
+            ])?;
+        Ok(())
+    }
+
     fn check_storage(&self) -> Result<()> {
         if schedule::active(self.db)?.1 > self.limits.max_bytes {
             return Err(Error::Pressure(
@@ -412,9 +449,21 @@ impl Ledger<'_> {
             {
                 Self::resize(self.db, &m.id, raw.len() as i64, keys, values)?;
             }
+            if old.is_none() {
+                self.db
+                    .prepare_cached(
+                        "INSERT INTO continuation_checks VALUES(
+                    2,?1,0,oeis_continuation(2,?1,0,0,'{}'))",
+                    )?
+                    .execute([&m.id])?;
+            }
+            self.seal_state(item)?;
         } else if let Some(item) = old {
             self.db
                 .prepare_cached("DELETE FROM work_items WHERE id=?")?
+                .execute([&item.manifest.id])?;
+            self.db
+                .prepare_cached("DELETE FROM continuation_checks WHERE kind IN (1,4) AND key=?")?
                 .execute([&item.manifest.id])?;
         }
         if delta != 0 {
@@ -447,6 +496,7 @@ impl Ledger<'_> {
                 item.limit,
                 item.manifest.id
             ])?;
+        self.seal_state(item)?;
         if previous == "parked" && item.state != "parked" {
             self.check_storage()?;
         }
@@ -733,6 +783,7 @@ impl Ledger<'_> {
                     "INSERT OR REPLACE INTO work_repair SELECT 1,tick,-1,? FROM work_clock",
                 )?
                 .execute([extra_tiers])?;
+            self.seal_repair()?;
             let count = self
                 .db
                 .prepare_cached("SELECT count(*) FROM work_items WHERE state='parked'")?
@@ -741,14 +792,31 @@ impl Ledger<'_> {
         })
     }
 
+    fn seal_repair(&self) -> Result<()> {
+        self.db
+            .prepare_cached(
+                "INSERT OR REPLACE INTO continuation_checks
+             SELECT 8,1,0,oeis_continuation(8,1,through,visited,tiers) FROM work_repair",
+            )?
+            .execute([])?;
+        Ok(())
+    }
+
     /// Parked transitions get a new waiting tick. Retrying a failed attempt
     /// therefore requires a subsequent, explicitly requested pass.
     pub fn refill_repair(&self) -> Result<Option<String>> {
-        if !self
+        let (pending, valid): (bool, bool) = self
             .db
-            .prepare_cached("SELECT EXISTS(SELECT 1 FROM work_repair)")?
-            .query_row([], |r| r.get::<_, bool>(0))?
-        {
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM work_repair),
+                  (SELECT oeis_continuation(8,1,through,visited,tiers) FROM work_repair)
+                  IS (SELECT value FROM continuation_checks WHERE kind=8 AND key=1 AND part=0)",
+            )?
+            .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        if !valid {
+            return Err("damaged continuation repair pass".into());
+        }
+        if !pending {
             return Ok(None);
         }
         atomic(self.db, || {
@@ -766,6 +834,8 @@ impl Ledger<'_> {
                     .optional()?;
                 let Some((id, tick, tiers)) = row else {
                     self.db.execute("DELETE FROM work_repair", [])?;
+                    self.db
+                        .execute("DELETE FROM continuation_checks WHERE kind=8", [])?;
                     return Ok(None);
                 };
                 let activated = match self.activate(&id, tiers) {
@@ -781,6 +851,7 @@ impl Ledger<'_> {
                 self.db
                     .prepare_cached("UPDATE work_repair SET visited=?")?
                     .execute([tick])?;
+                self.seal_repair()?;
                 if activated {
                     return Ok(Some(id));
                 }
@@ -806,24 +877,41 @@ impl Ledger<'_> {
                 let mut add = self
                     .db
                     .prepare_cached("INSERT INTO work_pages VALUES(?,?,?)")?;
+                let mut seal = self.db.prepare_cached(
+                    "INSERT INTO continuation_checks VALUES(
+                    3,?1,?2,oeis_continuation(3,?1,?2,?3))",
+                )?;
                 for (number, data) in pages {
                     add.execute(params![key, number, data])?;
+                    seal.execute(params![key, number, data])?;
                 }
             }
             if !resolved.is_empty() {
                 let mut delete = self
                     .db
                     .prepare_cached("DELETE FROM work_gaps WHERE work=? AND entry=?")?;
+                let mut release = self.db.prepare_cached(
+                    "DELETE FROM continuation_checks WHERE kind=4 AND key=? AND part=?",
+                )?;
                 for entry in resolved {
-                    delete.execute(params![key, entry])?;
+                    if delete.execute(params![key, entry])? == 1
+                        && release.execute(params![key, entry])? != 1
+                    {
+                        return Err("missing continuation gap".into());
+                    }
                 }
             }
             if !gaps.is_empty() {
                 let mut insert = self
                     .db
                     .prepare_cached("INSERT OR REPLACE INTO work_gaps VALUES(?,?,?,?,?)")?;
+                let mut seal = self.db.prepare_cached(
+                    "INSERT OR REPLACE INTO continuation_checks VALUES(
+                    4,?1,?2,oeis_continuation(4,?1,?2,?3,?4,?5))",
+                )?;
                 for (entry, number, reason, cursor) in gaps {
                     insert.execute(params![key, entry, number, reason, cursor])?;
+                    seal.execute(params![key, entry, number, reason, cursor])?;
                 }
             }
             if self
@@ -834,6 +922,12 @@ impl Ledger<'_> {
             {
                 return Err("missing work reservation".into());
             }
+            self.db
+                .prepare_cached(
+                    "INSERT OR REPLACE INTO continuation_checks VALUES(
+                2,?1,0,oeis_continuation(2,?1,?2,?3,?4))",
+                )?
+                .execute(params![key, recipients, unresolved, reasons])?;
             if changed {
                 self.check_storage()?;
             }

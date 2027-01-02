@@ -9,6 +9,9 @@ from . import _native
 
 PARENT_FORMAT = "visible-parents/v1"
 BLOCK_SIZE = 512
+# A producer block can legitimately contain hundreds of parents. Bound
+# the inflated bytes independently of row count and compressed length.
+BLOCK_BYTES = 8 * _native.EVIDENCE_BYTES
 
 
 def compress(data):
@@ -16,29 +19,49 @@ def compress(data):
 
 
 def unpack(blocks):
-    for block in blocks:
+    # zlib compressBound plus base64 framing, before either decoder allocates.
+    bound = BLOCK_BYTES + (BLOCK_BYTES >> 12) + (BLOCK_BYTES >> 14) + (BLOCK_BYTES >> 25) + 13
+    for number, block in enumerate(blocks, 1):
+        if not isinstance(block, (str, bytes)) or len(block) > 4*((bound+2)//3):
+            raise ValueError(f"checkpoint block {number} exceeds encoded budget")
         try:
-            yield from json.loads(zlib.decompress(base64.b64decode(block, validate=True)))
-        except zlib.error as exc:
-            raise ValueError("invalid compressed checkpoint block") from exc
+            raw = _native.expand_reply(base64.b64decode(block, validate=True), BLOCK_BYTES)
+            rows = json.loads(raw)
+        except (ValueError, RecursionError) as exc:
+            raise ValueError(f"invalid checkpoint block {number} or decode budget exceeded") from exc
+        if not isinstance(rows, list) or len(rows) > BLOCK_SIZE:
+            raise ValueError(f"invalid checkpoint block {number} row count")
+        del raw
+        yield from rows
+        del rows
 
 
 class CurrentTraining:
     """Stable entry and structure order for a current membership generation."""
 
-    def __init__(self, db, snapshot, epoch, generation, entries=None, *, index=None):
+    def __init__(self, db, snapshot, epoch, generation, keys=None, *, index=None, prior=None):
         self._db, self._snapshot, self._epoch = db, snapshot, epoch
         self.generation = generation
         self.revision = None
         self.examples = {}
         self.support, self.origins = {}, {}
         self._index = _native.TrainingIndex(db, snapshot, epoch, generation) if index is None else index
-        rows = self._index.refresh(db, generation, entries)
+        rows = self._index.refresh(db, generation, keys)
+        previous = terms = None
         for entry, structure, verdict, origin, revision, prompt, target, weight in rows:
             if self.revision is not None and self.revision != revision:
                 raise ValueError("mixed revisions in current training generation")
             self.revision = revision
-            row = tuple(map(tuple, json.loads(prompt))), tuple(json.loads(target)), weight
+            # Rows are entry-ordered. The native projection emits the
+            # shared recipient prompt once per changed entry.
+            if previous != entry:
+                terms = tuple(map(tuple, json.loads(prompt)))
+                if prior is not None and entry in prior:
+                    old = next(iter(prior[entry].values()))[0]
+                    if old == terms:
+                        terms = old
+                previous = entry
+            row = terms, tuple(json.loads(target)), weight
             self.examples.setdefault(entry, {})[structure] = row
             self.support[entry, structure] = verdict
             self.origins[entry, structure] = origin
@@ -54,17 +77,34 @@ class CurrentTraining:
     def lineage_changes(self):
         return self._index.lineage_changes(self._db)
 
-    def refresh(self, entries, generation):
+    def refresh(self, keys, generation):
         # Read a complete delta before changing references held by the learner.
         from bisect import bisect_left, insort
 
-        changed = CurrentTraining(self._db, self._snapshot, self._epoch, generation, entries, index=self._index)
-        removed = {entry for entry in entries if entry in self.examples and entry not in changed.examples}
-        added = [entry for entry in changed.entry_ids if entry not in self.examples]
-        for entry in entries:
-            for structure in self.examples.pop(entry, {}):
-                del self.support[entry, structure], self.origins[entry, structure]
-        self.examples.update(changed.examples)
+        changed = CurrentTraining(self._db, self._snapshot, self._epoch, generation, keys,
+                                  index=self._index, prior=self.examples)
+        added, removed = [], []
+        for key in keys:
+            if key in changed.support or key not in self.support:
+                continue
+            entry, structure = key
+            del self.support[key], self.origins[key], self.examples[entry][structure]
+            if not self.examples[entry] and entry not in changed.examples:
+                del self.examples[entry]
+                removed.append(entry)
+        for entry, rows in changed.examples.items():
+            choices = self.examples.get(entry)
+            if choices is None:
+                added.append(entry)
+                self.examples[entry] = rows
+            else:
+                # A replacement keeps its position. Only a new structure
+                # inserted before the tail can disturb iteration order.
+                tail = next(reversed(choices), None)
+                reorder = tail is not None and any(k < tail and k not in choices for k in rows)
+                choices.update(rows)
+                if reorder:
+                    self.examples[entry] = dict(sorted(choices.items()))
         self.support.update(changed.support)
         self.origins.update(changed.origins)
         # Most updates only change the supported binding for a known entry.

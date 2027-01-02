@@ -87,8 +87,6 @@ def frozen_program(side):
 
 
 def replay_failures(path):
-    from . import _native
-
     guests, seen, mismatches = {}, set(), []
     reproduced = diagnostics = 0
     with zipfile.ZipFile(path) as archive:
@@ -207,6 +205,33 @@ def full_replay(row, witness=None):
     return observed
 
 
+def _missing_repairs(db, reader):
+    """Seek missing IDs first. An existing repair must never reopen its offer."""
+    from .retained import selection_history
+
+    offers = db.publication_tables()[1]
+    cursor = 0
+    while rows := db.execute("""SELECT r.rowid,r.proposal,r.witness FROM revoked_proposals r
+            WHERE r.rowid>? AND NOT EXISTS(
+                SELECT 1 FROM original_rechecks q WHERE q.proposal=r.proposal)
+            ORDER BY r.rowid LIMIT 64""", (cursor,)).fetchall():
+        for cursor, proposal, witness in rows:
+            result = db.execute(f"""SELECT json_set(p.data,'$.rewrite',
+                json(coalesce((SELECT history FROM selection_history WHERE proposal=p.id),
+                              json_extract(p.data,'$.rewrite'))))
+                FROM {offers} p WHERE p.id=+?""", (proposal,)).fetchone()
+            if not result:
+                raise ValueError("missing revoked proposal")
+            data, = result
+            if reader is not None:
+                # Carry the original, not a pointer into a previous epoch.
+                attempt = json.loads(data)
+                if "evidence_ordinal" in attempt["rewrite"]:
+                    attempt["rewrite"] = selection_history(json.dumps(attempt["rewrite"]), proposal, reader)
+                    data = json.dumps(attempt)
+            db.execute("INSERT INTO original_rechecks VALUES(?,?,?,0)", (proposal, witness, data))
+
+
 def restore_revocations(session):
     """Refresh the enabled switches from the same work image as membership."""
     from . import rewrite
@@ -233,11 +258,9 @@ def restore_revocations(session):
     db.execute("""CREATE INDEX IF NOT EXISTS pending_originals ON original_rechecks(completed)
                   WHERE NOT completed""")
     if db.execute("SELECT 1 FROM sqlite_schema WHERE name='fitted_proposals'").fetchone():
-        db.execute("""INSERT OR IGNORE INTO original_rechecks(proposal,witness,data)
-            SELECT p.id,r.witness,json_set(p.data,'$.rewrite',
-                json(coalesce(s.history,json_extract(p.data,'$.rewrite'))))
-            FROM revoked_proposals r JOIN fitted_proposals p ON p.id=r.proposal
-            LEFT JOIN selection_history s ON s.proposal=p.id""")
+        reader = getattr(getattr(session, "points", None), "evidence", None)
+        with compact.publication_transaction(db):
+            _missing_repairs(db, reader)
     # Removing the last structural rule can select the v4 inventory.
     # Respect earlier revocations in that inventory before activating it.
     session.rules = tuple(session.configuration["rules"])
@@ -265,13 +288,23 @@ def inherit_quarantine(source, target):
         return
     db.executemany("INSERT INTO rewrite_revocations VALUES(?,?,?)",
                    old.execute("SELECT * FROM rewrite_revocations ORDER BY version,rule"))
-    if old.execute("SELECT 1 FROM sqlite_schema WHERE name='original_rechecks'").fetchone():
-        db.executemany("INSERT INTO original_rechecks VALUES(?,?,?,?)",
-                       old.execute("SELECT * FROM original_rechecks ORDER BY rowid"))
-    else:
-        db.executemany("INSERT INTO original_rechecks VALUES(?,?,?,0)", old.execute("""
-            SELECT r.proposal,r.witness,p.data FROM revoked_proposals r
-            JOIN fitted_proposals p ON p.id=r.proposal ORDER BY r.rowid"""))
+    repairs = bool(old.execute("SELECT 1 FROM sqlite_schema WHERE name='original_rechecks'").fetchone())
+    source_table = "original_rechecks" if repairs else "revoked_proposals"
+    cursor = 0
+    # The work-image cursor is materialized at execute(). Keep full repair
+    # inputs out of the page and copy one potentially large original at a time.
+    while rows := old.execute(f"""SELECT rowid,proposal,witness FROM {source_table}
+            WHERE rowid>? ORDER BY rowid LIMIT 64""", (cursor,)).fetchall():
+        for cursor, proposal, witness in rows:
+            if repairs:
+                item = old.execute("SELECT data,completed FROM original_rechecks WHERE rowid=?",
+                                   (cursor,)).fetchone()
+            else:
+                item = old.execute(f"SELECT data,0 FROM {old.publication_tables()[1]} WHERE id=+?",
+                                   (proposal,)).fetchone()
+            if item is None:
+                raise ValueError("missing original repair")
+            db.execute("INSERT INTO original_rechecks VALUES(?,?,?,?)", (proposal, witness, *item))
     for key, in db.execute("SELECT witness FROM rewrite_revocations UNION SELECT witness FROM original_rechecks"):
         row = old.execute("""SELECT l.data,c.proposal,c.entry,c.digest FROM comparison_log l
             JOIN comparison_links c ON c.key=l.key WHERE l.key=?""", (key,)).fetchone()
@@ -301,12 +334,103 @@ def affected_selection(db, proposals):
                for p in proposals for rule in p["rewrite"]["trace"]) if disabled else False
 
 
+def _affected(db, version, trace, witness):
+    # The normalized reader stores one trace per profile. Classify these
+    # small projections once, before referencing any offers or their WASM.
+    depends = """json_extract({history},'$.version')=?2
+        AND EXISTS(SELECT 1 FROM json_each({history},'$.trace') t
+                   WHERE t.value IN (SELECT value FROM json_each(?3)))"""
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name='proposal_profiles'").fetchone():
+        imported = depends.format(history="coalesce(selection,json_extract(data,'$.rewrite'))")
+        live = depends.format(history="coalesce(s.history,json_extract(a.data,'$.rewrite'))")
+        select = f"""SELECT k.id,?1 FROM proposal_keys k
+            WHERE k.owner IS NOT NULL AND k.profile IN (SELECT id FROM proposal_profiles WHERE {imported})
+            UNION ALL SELECT k.id,?1 FROM proposal_keys k
+            JOIN proposal_profiles a ON a.id=k.profile LEFT JOIN review_selections s ON s.proposal=k.id
+            WHERE k.owner IS NULL AND {live}"""
+    else:
+        dependent = depends.format(history="coalesce(s.history,json_extract(p.data,'$.rewrite'))")
+        select = f"""SELECT p.id,?1 FROM fitted_proposals p
+            LEFT JOIN selection_history s ON s.proposal=p.id WHERE {dependent}"""
+    return db.execute("INSERT OR IGNORE INTO revoked_proposals " + select, (witness, version, json.dumps(trace)))
+
+
+def _withdraw_affected(session, previous):
+    """Keep one generation and the same ordered withdrawals across all pages."""
+    from . import _native, publication
+
+    db = session.db
+    db.executescript("""
+        CREATE TEMP TABLE pending_withdrawals(verdict TEXT PRIMARY KEY,entry TEXT) WITHOUT ROWID;
+        CREATE TEMP TABLE prior_bands(entry TEXT PRIMARY KEY,matched INTEGER) WITHOUT ROWID;
+    """)
+    # An independent live fit supports every recipient of its evaluation.
+    # Check it once per affected evaluation. Historical links are narrower.
+    db.execute(f"""INSERT INTO pending_withdrawals
+        WITH affected AS MATERIALIZED (
+            SELECT DISTINCT p.evaluation FROM revoked_proposals r
+            CROSS JOIN fitted_proposals p ON p.id=r.proposal WHERE r.rowid>?),
+        unsupported AS MATERIALIZED (
+            SELECT f.evaluation FROM affected f WHERE NOT EXISTS(
+                SELECT 1 FROM {publication.live_origins(db)} l WHERE l.evaluation=f.evaluation
+                  AND NOT EXISTS(SELECT 1 FROM revoked_proposals r WHERE r.proposal=l.id)))
+        SELECT v.id,v.entry FROM unsupported u
+            CROSS JOIN recipient_verdicts v ON v.evaluation=u.evaluation
+        WHERE json_extract(v.result,'$.eligible')
+            AND NOT EXISTS(SELECT 1 FROM membership_events m WHERE m.verdict=v.id AND m.kind='withdrawal')
+            AND NOT EXISTS(SELECT 1 FROM fitted_proposals p WHERE p.evaluation=v.evaluation
+                AND NOT EXISTS(SELECT 1 FROM revoked_proposals r WHERE r.proposal=p.id)
+                AND {db.proposal_link()})""", (previous,))
+    db.execute("INSERT OR IGNORE INTO prior_bands(entry) SELECT entry FROM pending_withdrawals")
+
+    def entry_pages():
+        after = ""
+        while rows := db.execute("""SELECT entry,matched FROM prior_bands WHERE entry>?
+                ORDER BY entry LIMIT 64""", (after,)).fetchall():
+            yield rows
+            after = rows[-1][0]
+
+    for rows in entry_pages():
+        before = qualification.current_lengths(db, [entry for entry, _ in rows])
+        db.executemany("UPDATE prior_bands SET matched=? WHERE entry=?", ((n, e) for e, n, _ in before))
+    generation = session.publisher.generation + 1
+    count, cursor = 0, ""
+    while rows := db.execute("""SELECT verdict FROM pending_withdrawals WHERE verdict>?
+            ORDER BY verdict LIMIT 64""", (cursor,)).fetchall():
+        for cursor, in rows:
+            if not _native.withdraw_verdict(db, cursor, generation):
+                raise ValueError("changed pending withdrawal")
+            count += 1
+    if count:
+        db.execute("UPDATE discovery_epoch SET generation=?", (generation,))
+        losses = moves = 0
+        for rows in entry_pages():
+            after = {e: n for e, n, _ in qualification.current_lengths(db, [entry for entry, _ in rows])}
+            for entry, matched in rows:
+                if matched is None:
+                    raise ValueError("missing prior qualification")
+                if entry not in after:
+                    losses += 1
+                elif qualification.current_band(matched) != qualification.current_band(after[entry]):
+                    moves += 1
+        db.executemany("""INSERT INTO qualification_changes VALUES(?,?)
+            ON CONFLICT(key) DO UPDATE SET n=n+excluded.n""",
+            ((key, n) for key, n in (("losses", losses), ("reclassifications", moves)) if n))
+    db.executescript("DROP TABLE temp.prior_bands; DROP TABLE temp.pending_withdrawals;")
+    return count
+
+
 def revoke_on_difference(session, row):
     """Quarantine observed rule dependencies, leaving unrelated support intact.
 
     Only a replayed counterexample can disable a rule. An inconclusive window
     still requires original fallback for its own binding.
     """
+    with compact.publication_transaction(session.db):
+        return _revoke(session, row)
+
+
+def _revoke(session, row):
     from .tested import encode
 
     # A failed selection may be replaced by the original before any verdict
@@ -342,24 +466,11 @@ def revoke_on_difference(session, row):
                                  ((version, rule, row["key"]) for rule in trace))
         if not changed.rowcount:
             return 0
-        db.execute("""INSERT OR IGNORE INTO revoked_proposals
-            SELECT p.id,? FROM fitted_proposals p LEFT JOIN selection_history s ON s.proposal=p.id
-            WHERE json_extract(coalesce(s.history,json_extract(p.data,'$.rewrite')),'$.version')=?
-                AND EXISTS(SELECT 1 FROM json_each(
-                            coalesce(s.history,json_extract(p.data,'$.rewrite')),'$.trace') t
-                            WHERE t.value IN (SELECT value FROM json_each(?)))""",
-                   (row["key"], version, json.dumps(trace)))
-        # Another proposal can support exactly the same selected executable
-        # independently. In that case retain its independently verified claim.
-        withdrawn = [verdict for verdict, in db.execute(f"""
-            SELECT c.verdict FROM current_support c JOIN recipient_verdicts v ON v.id=c.verdict
-            WHERE NOT EXISTS(SELECT 1 FROM fitted_proposals p LEFT JOIN revoked_proposals r
-                ON p.id=r.proposal WHERE p.evaluation=v.evaluation AND r.proposal IS NULL
-                AND {db.proposal_link()})""")]
-        if withdrawn:
-            session.publisher.publish(withdraw=withdrawn)
+        previous, = db.execute("SELECT coalesce(max(rowid),0) FROM revoked_proposals").fetchone()
+        added = _affected(db, version, trace, row["key"])
+        withdrawn = _withdraw_affected(session, previous) if added.rowcount else 0
         restore_revocations(session)
-        return len(withdrawn)
+        return withdrawn
 
 
 def comparison_events(evidence):
@@ -376,12 +487,18 @@ def comparison_events(evidence):
 
 def export_failures(state, since, stream):
     """Subtract the saved comparison keys at the requested lower boundary."""
-    from . import _native
-    from .evaluation import unpack
-    from .rewrite import effect_disposition
+    from .checkpoint_pages import pin
     from .state import RecoveryPoints
 
     points = RecoveryPoints(state)
+    with pin(points.root):
+        return _export_pinned(points, since, stream)
+
+
+def _export_pinned(points, since, stream):
+    from . import _native
+    from .evaluation import unpack
+    from .rewrite import effect_disposition
     current, _ = points.record(require_learner=False)
     head = current["generation"]
     if not 0 <= since <= head:
@@ -390,7 +507,7 @@ def export_failures(state, since, stream):
     from .checkpoint_pages import readable
 
     def uri(record):
-        path = images.enter_context(readable(points.root / record["work"]))
+        path = images.enter_context(readable(points.work_path(record), header=record.get("ranges")))
         return path.resolve().as_uri() + "?mode=ro&immutable=1"
 
     guests = {}

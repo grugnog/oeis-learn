@@ -377,22 +377,33 @@ impl CatalogReader {
                     }
                 }
             }
-            let mut count = 0;
-            while count < limit {
-                let pair = source.pinned_pair(count).map_err(diagnostic)?;
-                if checked
-                    .as_ref()
-                    .is_some_and(|v| v.get(count) != Some(&pair.0))
-                {
-                    break;
-                }
-                if let Some(prior) = old.as_mut() {
-                    if prior.pinned_pair(count).map_err(diagnostic)? != pair {
+            // Never use the position-only projection to compare different
+            // originals. In that case both values and indices must agree.
+            let run = checked
+                .as_deref()
+                .filter(|_| source_id == receipt.source_id)
+                .and_then(|claims| source.position_prefix(claims, limit));
+            let count = if let Some(length) = run {
+                length
+            } else {
+                let mut count = 0;
+                while count < limit {
+                    let pair = source.pinned_pair(count).map_err(diagnostic)?;
+                    if checked
+                        .as_ref()
+                        .is_some_and(|v| v.get(count) != Some(&pair.0))
+                    {
                         break;
                     }
+                    if let Some(prior) = old.as_mut() {
+                        if prior.pinned_pair(count).map_err(diagnostic)? != pair {
+                            break;
+                        }
+                    }
+                    count += 1;
                 }
-                count += 1;
-            }
+                count
+            };
             if let Some(prior) = old.as_ref() {
                 prior.verify_current().map_err(diagnostic)?;
             }

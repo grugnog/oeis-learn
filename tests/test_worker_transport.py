@@ -37,6 +37,7 @@ def stalled(reader, stage, jobs):
     return [j["cursor"] for j in jobs]
 
 
+@pytest.mark.serial  # Worker startup and the watchdog must fit within the same join deadline.
 def test_watchdog_runs_through_owner_pause():
     from oeis_learn.timing import CoordinatorTiming
 

@@ -532,6 +532,9 @@ def test_review_selection_respects_pauses_and_check_birth_after_yield(db):
             for only in (None, "active", "paused"):
                 db.execute("BEGIN")
                 db.execute("UPDATE work_clock SET turn=?", (turn,))
+                # Simulate each position in the authenticated rotation.
+                db.execute("""UPDATE continuation_checks SET value=(
+                    SELECT oeis_continuation(6,1,tick,turn) FROM work_clock) WHERE kind=6""")
                 expected = expected_claim(db, review=True, only=only)
                 selected = ledger.claim("owner", review=True, only_review=only)
                 assert (selected.work_id if selected else None) == expected
@@ -581,16 +584,25 @@ def test_backfill_legacy_reservations_counts_each_distinct_object_once(db, legac
     expected = ledger.stats()["active_bytes"]
     for name, in db.execute("SELECT name FROM sqlite_schema WHERE type='trigger'").fetchall():
         db.execute(f'DROP TRIGGER "{name}"')
+    db.execute("PRAGMA user_version=0")
+    db.execute("DROP TABLE continuation_checks")
     db.execute("DROP TABLE work_flow")
+    db.execute("DROP TABLE work_intake")
+    db.execute("DROP TABLE work_repair")
     db.execute("DROP TABLE work_pages")
     db.execute("DROP TABLE work_gaps")
     if legacy == "no_load":
         db.execute("DROP TABLE work_load")
     else:
         db.execute("ALTER TABLE work_load DROP COLUMN extra")
-    db.verify_ledger()
-    with closing(_native.Store(tmp_path / "current.sqlite", restore=True)) as copy:
-        copy.restore_from(db)
+    image = tmp_path / "predecessor"
+    db.backup_to(image)
+    with (closing(_native.Store(tmp_path / "current.sqlite", restore=True)) as copy,
+          closing(_native.Store(image, readonly=True, immutable=True)) as old):
+        with pytest.raises(ValueError, match="verified recovery"):
+            copy.restore_from(db)
+        old.verify_ledger()
+        copy.restore_from(old)
         restored = WorkLedger(copy)
         copy.verify_ledger()
         assert restored.stats()["active_bytes"] == expected

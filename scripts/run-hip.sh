@@ -11,20 +11,30 @@ fi
 rebuild=0
 detach=()
 run_options=()
+sample_hours=${OEIS_ATTEMPT_SAMPLE_HOURS-24}
 while (( $# )); do
     case "$1" in
         --rebuild) rebuild=1 ;;
         --detach) detach=(--detach) ;;
         --drain|--retry-verification) run_options+=("$1") ;;
+        --attempt-sample-hours)
+            [[ ${2:-} =~ ^[0-9]+$ ]] || { echo "Expected nonnegative --attempt-sample-hours H" >&2; exit 2; }
+            sample_hours=$2
+            shift ;;
         --extra-fuel-tiers)
             [[ ${2:-} =~ ^[0-3]$ ]] || { echo "Expected --extra-fuel-tiers 0 through 3" >&2; exit 2; }
             run_options+=("$1" "$2")
             shift ;;
-        *) echo "Usage: $0 [--rebuild] [--detach] [--drain] [--retry-verification] [--extra-fuel-tiers N] | --monitor" >&2
+        *) echo "Usage: $0 [--rebuild] [--detach] [--drain] [--retry-verification] [--extra-fuel-tiers N] [--attempt-sample-hours H] | --monitor" >&2
            exit 2 ;;
     esac
     shift
 done
+if [[ ! $sample_hours =~ ^[0-9]+$ ]]; then
+    echo "OEIS_ATTEMPT_SAMPLE_HOURS must be nonnegative whole hours" >&2
+    exit 2
+fi
+run_options+=(--attempt-sample-hours "$sample_hours")
 
 automatic=1
 if [[ -n ${OEIS_FAST_WORKERS:-}${OEIS_SOLVER_WORKERS:-}${OEIS_CHECK_WORKERS:-} ]]; then
@@ -66,7 +76,7 @@ esac
 state=$(realpath -m -- "${OEIS_RUN:-$HOME/oeis-state}")
 mkdir -p -- "$state"
 if [[ -e $state/archive.sqlite || -L $state/archive.sqlite ]]; then
-    echo "Historical archive. Use migrate --preview on a stopped format-6 save first." >&2
+    echo "Historical archive. Use its producing revision for replay." >&2
     exit 1
 fi
 if [[ -e $state/switch.pending || -L $state/launch.json || -L $state/history ]]; then
@@ -163,10 +173,13 @@ fi
 if [[ -n ${OEIS_SOLVER_FIT_SECONDS:-} ]]; then
     run_options+=(--solver-fit-seconds "$OEIS_SOLVER_FIT_SECONDS")
 fi
+[[ ! -L $state/.scratch ]] || { echo "Indirect training scratch" >&2; exit 1; }
+mkdir -m 700 -p -- "$state/.scratch"
 command=(podman --runtime=crun run "${detach[@]}" --rm --init --name "$container" \
     --userns=keep-id --group-add=keep-groups \
     --device /dev/kfd --device "${OEIS_RENDER_NODE:-/dev/dri/renderD128}" \
     --mount "type=bind,src=$catalog,dst=/catalog,readonly" --mount "type=bind,src=$state,dst=/state" \
+    -e TMPDIR=/state/.scratch -e SQLITE_TMPDIR=/state/.scratch \
     -e "OEIS_CODE_REVISION=$revision" -e "OEIS_IMAGE_DIGEST=sha256:$image" \
     "$image" run --catalog /catalog --state /state --device hip --log-progress \
     "${workers[@]}" --proposal-batch-size "${OEIS_PROPOSAL_BATCH_SIZE:-64}" \

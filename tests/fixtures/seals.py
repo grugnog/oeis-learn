@@ -1,8 +1,6 @@
-"""Independent byte encoders for current publications and stopped format-6 inputs."""
+"""Independent byte encoders for current publications."""
 
 from hashlib import sha256
-from itertools import batched
-import json
 from struct import pack
 
 
@@ -38,21 +36,3 @@ def current_roots(db):
             root.update(sha256(b"".join(map(_row, rows))).digest())
         roots[domain] = root.hexdigest()
     return roots
-
-
-def format6_rows(db):
-    """Reconstruct the original ordered-training/v1 JSON, including its exact field order."""
-    tables = ("guests", "rules", "clean_objects", "clean_programs", "clean_results", "clean_events",
-              "discovery_members", "solution_tags", "evidence_seals", "qualification_manifests")
-    result = {}
-    for table in sorted(tables):
-        prefix = sha256(table.encode()).digest()
-        through, tail = -(1 << 63), b""
-        for batch in batched(db.execute(f"SELECT rowid,* FROM {table} ORDER BY rowid"), 16_384):
-            data = b"".join(map(_row, batch))
-            if len(batch) == 16_384:
-                prefix, through = sha256(prefix + data).digest(), batch[-1][0]
-            else:
-                tail = data
-        result[table] = dict(through=through, prefix=list(prefix), digest=list(sha256(prefix + tail).digest()))
-    return json.dumps(result, separators=(",", ":"))

@@ -32,8 +32,17 @@ pub fn action(
 pub fn delivery(id: &str, canonical: &[u8]) -> Result<(String, Vec<u8>), String> {
     let fields: serde_json::Value =
         serde_json::from_slice(canonical).map_err(|_| "invalid proposal")?;
-    let run = fields["run"].as_str().ok_or("missing proposal run")?;
+    let run = fields["run"]
+        .as_str()
+        .filter(|run| !run.is_empty())
+        .ok_or("missing proposal run")?;
     let cursor = fields["cursor"].as_u64().ok_or("invalid cursor")?;
+    if fields
+        .get("id")
+        .is_some_and(|value| value.as_str() != Some(id))
+    {
+        return Err("conflicting proposal delivery".into());
+    }
     let expected = identity::encode(
         "proposal/v1",
         &[run.as_bytes(), cursor.to_string().as_bytes()],
@@ -51,8 +60,13 @@ pub use bindings::register;
 mod bindings {
     use super::*;
     use crate::discovery::store::{sqlite_error, Store};
-    use pyo3::{exceptions::PyValueError, prelude::*};
-    use rusqlite::{params, OptionalExtension};
+    use crate::discovery::variety::Variety;
+    use pyo3::{exceptions::PyValueError, prelude::*, types::PyBytes};
+    use rusqlite::{
+        params,
+        types::{ToSqlOutput::Borrowed, ValueRef},
+        OptionalExtension,
+    };
 
     #[pyfunction]
     fn admit_proposals(
@@ -68,29 +82,39 @@ mod bindings {
                         "admission requires writer transaction",
                     ));
                 }
+                if inputs.is_empty() {
+                    return Ok(Vec::new());
+                }
                 let mut seen = db
                     .prepare_cached("SELECT digest,failed FROM proposals_seen WHERE id=?")
                     .map_err(sqlite_error)?;
                 let mut add = db
-                    .prepare_cached("INSERT INTO proposals_seen VALUES(?,?,?)")
+                    .prepare_cached("INSERT INTO proposals_seen(id,digest,failed) VALUES(?,?,?)")
                     .map_err(sqlite_error)?;
                 inputs
                     .into_iter()
                     .map(|(id, canonical)| {
-                        let (digest, raw) =
+                        let (digest, data) =
                             delivery(&id, &canonical).map_err(PyValueError::new_err)?;
-                        let prior: Option<(String, Option<Vec<u8>>)> = seen
-                            .query_row([&id], |r| Ok((r.get(0)?, r.get(1)?)))
+                        let saved = if failed {
+                            ValueRef::Blob(&data)
+                        } else {
+                            ValueRef::Null
+                        };
+                        let prior = seen
+                            .query_row([&id], |r| {
+                                Ok(r.get_ref(0)? == ValueRef::Text(digest.as_bytes())
+                                    && r.get_ref(1)? == saved)
+                            })
                             .optional()
                             .map_err(sqlite_error)?;
-                        let saved = failed.then_some(raw);
-                        if let Some(row) = prior {
-                            if row != (digest, saved) {
+                        if let Some(matches) = prior {
+                            if !matches {
                                 return Err(PyValueError::new_err("conflicting proposal delivery"));
                             }
                             Ok(false)
                         } else {
-                            add.execute(params![id, digest, saved])
+                            add.execute(params![id, digest, Borrowed(saved)])
                                 .map_err(sqlite_error)?;
                             Ok(true)
                         }
@@ -99,6 +123,39 @@ mod bindings {
             })
         })
     }
+    // The reporting observer never opens the exact admission tables.
+    #[pyclass]
+    pub struct TemplateVariety(Variety);
+
+    #[pymethods]
+    impl TemplateVariety {
+        #[new]
+        #[pyo3(signature = (period, state=None))]
+        fn new(period: &str, state: Option<&[u8]>) -> PyResult<Self> {
+            let value = match state {
+                Some(bytes) => Variety::decode(period, bytes),
+                None => Variety::new(period),
+            };
+            value.map(Self).map_err(PyValueError::new_err)
+        }
+
+        fn observe(&mut self, key: &str) {
+            self.0.observe(key);
+        }
+
+        fn estimate(&self) -> u128 {
+            self.0.estimate()
+        }
+
+        fn merge(&mut self, state: &[u8]) -> PyResult<()> {
+            self.0.merge(state).map_err(PyValueError::new_err)
+        }
+
+        fn snapshot<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+            PyBytes::new(py, &self.0.encode())
+        }
+    }
+
     #[pyfunction]
     fn record_template(
         py: Python<'_>,
@@ -111,11 +168,20 @@ mod bindings {
             store.with_db(|db| {
                 // Keep committed repeats read-only. The sole writer holds this
                 // connection for the check and the single atomic staging write.
+                let query = if db
+                    .table_exists(Some("main"), "template_keys")
+                    .map_err(sqlite_error)?
+                {
+                    "SELECT 1 FROM template_keys
+                     WHERE period=(SELECT id FROM template_periods WHERE name=?1)
+                       AND key=CASE WHEN length(CAST(?2 AS BLOB))=64 AND length(?2)=64
+                                     AND ?2 NOT GLOB '*[^0-9a-f]*'
+                                    THEN unhex(?2) ELSE ?2 END AND generation<=?3"
+                } else {
+                    "SELECT 1 FROM proposal_templates WHERE period=? AND digest=? AND generation<=?"
+                };
                 let seen = db
-                    .prepare_cached(
-                        "SELECT 1 FROM proposal_templates
-                         WHERE period=? AND digest=? AND generation<=?",
-                    )
+                    .prepare_cached(query)
                     .map_err(sqlite_error)?
                     .exists(params![period, digest, generation])
                     .map_err(sqlite_error)?;
@@ -170,6 +236,7 @@ mod bindings {
         }
     }
     pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        m.add_class::<TemplateVariety>()?;
         m.add_function(wrap_pyfunction!(record_template, m)?)?;
         m.add_function(wrap_pyfunction!(promote_templates, m)?)?;
         m.add_function(wrap_pyfunction!(fit_action, m)?)?;

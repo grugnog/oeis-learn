@@ -169,6 +169,7 @@ pub(crate) use bindings::{register, Gate};
 mod bindings {
     use super::super::{
         history,
+        membership::Key,
         store::{sqlite_error, Store},
     };
     use super::*;
@@ -236,16 +237,25 @@ mod bindings {
         rows: Projection,
     }
 
-    type Example = (String, String, String, String, String, String, String, f64);
+    type Example = (
+        String,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        String,
+        f64,
+    );
     type Selection = (String, String, String, String, String, f64);
-    fn example(r: &Support) -> Example {
+    fn example(r: &Support, first: bool) -> Example {
         (
             r.entry.clone(),
             r.structure.clone(),
             r.verdict.clone(),
             r.proposal.clone(),
             r.revision.clone(),
-            r.prompt.clone(),
+            first.then(|| r.prompt.to_string()),
             r.target.clone(),
             f64::from_bits(r.weight as u64),
         )
@@ -271,13 +281,13 @@ mod bindings {
             }
         }
 
-        #[pyo3(signature=(store,generation,entries=None))]
+        #[pyo3(signature=(store,generation,keys=None))]
         fn refresh(
             &mut self,
             py: Python<'_>,
             store: &Store,
             generation: i64,
-            entries: Option<Vec<String>>,
+            mut keys: Option<Vec<Key>>,
         ) -> PyResult<Vec<Example>> {
             py.detach(|| {
                 store.with_db(|db| {
@@ -289,10 +299,20 @@ mod bindings {
                     {
                         return Err(PyValueError::new_err("stale training snapshot"));
                     }
-                    let delta = Projection::read(db, entries.as_deref())?;
-                    let result = delta.by_entry.values().flatten().map(example).collect();
-                    if let Some(entries) = entries {
-                        self.rows.replace(&entries, delta)?;
+                    if let Some(keys) = &mut keys {
+                        keys.sort_unstable();
+                        keys.dedup();
+                    }
+                    let delta = Projection::read(db, keys.as_deref())?;
+                    let result = delta
+                        .by_entry
+                        .values()
+                        .flat_map(|choices| {
+                            choices.iter().enumerate().map(|(i, r)| example(r, i == 0))
+                        })
+                        .collect();
+                    if let Some(keys) = keys {
+                        self.rows.replace(&keys, delta)?;
                     } else {
                         self.rows = delta;
                     }
@@ -302,7 +322,7 @@ mod bindings {
             })
         }
 
-        fn lineage_changes(&mut self, py: Python<'_>, store: &Store) -> PyResult<Vec<String>> {
+        fn lineage_changes(&mut self, py: Python<'_>, store: &Store) -> PyResult<Vec<Key>> {
             py.detach(|| store.with_db(|db| Ok(self.rows.lineage_changes(db)?)))
         }
 
@@ -352,20 +372,28 @@ mod bindings {
                     {
                         return Err(PyValueError::new_err("stale donor projection"));
                     }
-                    let current = Projection::read(db, Some(std::slice::from_ref(&entry)))?;
+                    let current = Projection::donor(db, &entry, &structure)?;
                     let row = current
                         .by_entry
                         .get(&entry)
                         .and_then(|choices| choices.iter().find(|s| s.structure == structure))
                         .ok_or_else(|| PyValueError::new_err("withdrawn donor support"))?;
-                    db.query_row(
-                        "SELECT e.binding,p.data FROM fitted_proposals p
-                    JOIN fitted_evaluations e ON e.id=p.evaluation
-                    JOIN recipient_verdicts v ON v.evaluation=e.id
-                    WHERE p.id=? AND v.id=?",
-                        (&row.proposal, &row.verdict),
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
+                    let (bindings, offers, _) =
+                        crate::discovery::active::tables(db).map_err(sqlite_error)?;
+                    // Unary plus keeps SQLite STAT4 from replanning these fixed
+                    // primary-key joins for each new bound value. Leave the
+                    // indexed columns bare and preserve the parameter types.
+                    db.prepare_cached(&format!(
+                        "SELECT e.binding,p.data FROM {offers} p
+                         JOIN {bindings} e ON e.id=p.evaluation
+                         JOIN recipient_verdicts v ON v.evaluation=e.id
+                         WHERE p.id=+? AND v.id=+?"
+                    ))
+                    .and_then(|mut stmt| {
+                        stmt.query_row((&row.proposal, &row.verdict), |r| {
+                            Ok((r.get(0)?, r.get(1)?))
+                        })
+                    })
                     .map_err(sqlite_error)
                 })
             })

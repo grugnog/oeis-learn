@@ -119,6 +119,7 @@ def fault_handler(reader, stage, jobs):
     return [job["cursor"]]
 
 
+@pytest.mark.serial
 def test_recovery_accounts_for_timeout_loss_and_handler_fault_without_losing_peers(monkeypatch):
     from oeis_learn.run import Run
 

@@ -126,3 +126,42 @@ def test_execution_pages_separate_artifact_aliases_and_limits(catalog, tmp_path)
         expected = "fuel_exhausted" if item is exhausted else "value"
         assert all(result["outcome"] == expected for result, _ in results)
         assert [called for _, called in results] == [True, False, False, False]
+
+def test_over_budget_live_execution_survives_restart_and_releases_last_owner(catalog, tmp_path):
+    root = catalog({"A000001": [(i, i) for i in range(40)]})
+    from pathlib import Path
+
+    # A prior in-process execution can warm the guest even before page one.
+    subprocess.run([sys.executable, "-c", """
+from pathlib import Path
+import sys
+from test_shared_execution import pressure_replay
+pressure_replay(*map(Path, sys.argv[1:]))
+""", str(root), str(tmp_path)], cwd=Path(__file__).parent, check=True)
+
+
+def pressure_replay(root, tmp_path):
+    path = str(tmp_path / "pages")
+    live = {"initial", "second"}
+
+    def screen(n, source, owner):
+        index, _ = indexed(root, tmp_path / f"visible-{n}")
+        pages = native.ExecutionPages(path, max_bytes=1, resident_bytes=0)
+        work = index.start(source, [], native.frozen_package(source, []), ["A000001"])
+        work.share(pages, owner, lambda keys: [k for k in keys if k in live])
+        result = json.loads(work.advance(100))
+        assert result["complete"]
+        return result, pages.occupancy()
+
+    first, (used, owners, _) = screen(1, IDENTITY, "initial")
+    assert used > 1 and owners == 1 and first["new_calls"] > 0
+    second, (_, owners, _) = screen(2, IDENTITY, "second")
+    assert second["new_calls"] == 0 and first["survivors"] == second["survivors"]
+    live.remove("initial")
+    screen(3, "(program (return (int 1)))", "pressure")
+    again, _ = screen(4, IDENTITY, "second")
+    assert not again["new_calls"]
+    live.clear()
+    screen(5, "(program (return (int 0)))", "more-pressure")
+    cold, _ = screen(6, IDENTITY, "restart")
+    assert cold["new_calls"] == first["new_calls"] and cold["survivors"] == first["survivors"]

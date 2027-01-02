@@ -7,10 +7,11 @@ import sqlite3
 import time
 from uuid import uuid4
 
-from . import _native, checkpoint_pages, matching, rewrite_failures
+from . import _native, matching, rewrite_failures
 from .compact import publication_transaction
 from .evaluation import CurrentArchive, address, group_payload, pack
 from .obligations import WorkPressure
+from .migration_io import locked_directory
 from .state import RecoveryPoints, RecoveryUnavailable
 from .tested import encode
 
@@ -21,14 +22,34 @@ REPAIRS = "original-rechecks"
 EMPTY = (0, 0, 0, 0)
 
 
+class _Mailbox(sqlite3.Connection):
+    """Hold a shared directory lock even before requests.sqlite exists."""
+
+    def close(self):
+        try:
+            super().close()
+        finally:
+            self.locks.close()
+
+
 def controls(root):
-    db = sqlite3.connect(Path(root) / "requests.sqlite", isolation_level=None)
-    db.executescript("""
+    with ExitStack() as locks:
+        locks.enter_context(locked_directory(root, shared=True))
+        path = Path(root) / "requests.sqlite"
+        if path.is_symlink() or path.exists() and (not path.is_file() or path.stat().st_nlink != 1):
+            raise ValueError("indirect review mailbox")
+        db = sqlite3.connect(path, isolation_level=None, factory=_Mailbox)
+        db.locks = locks.pop_all()
+    try:
+        db.executescript("""
         CREATE TABLE IF NOT EXISTS requests(
             id TEXT PRIMARY KEY, catalog TEXT, snapshot TEXT, operation TEXT, scope TEXT, requested TEXT,
             workers INTEGER, budget INTEGER, created REAL, report TEXT);
         CREATE TABLE IF NOT EXISTS request_scope(id TEXT PRIMARY KEY, generation INTEGER, digest TEXT, through TEXT);
     """)
+    except BaseException:
+        db.close()
+        raise
     db.row_factory = sqlite3.Row
     return db
 
@@ -68,15 +89,14 @@ def preview(state, catalog, operation):
     if operation not in OPERATIONS:
         raise ValueError("unknown review operation")
     points = RecoveryPoints(state)
-    saved, warnings = points.record()
     snapshot = matching.read_projection(Path(state) / "prompts")
     root = Path(catalog)
-    if (snapshot["revision"] != _native.CatalogReader(str(root)).revision
-            or snapshot["inventory"] != matching._digest(root / "inventory.sqlite")
-            or snapshot["snapshot"] != saved["inputs"]["configuration"]["snapshot"]):
-        raise ValueError("activate this catalog before reviewing it")
-    with (checkpoint_pages.readable(points.root / saved["work"]) as image,
-          closing(_native.Store(image, readonly=True, immutable=True)) as db):
+    with points._select() as (saved, publisher, warnings, _):
+        if (snapshot["revision"] != _native.CatalogReader(str(root)).revision
+                or snapshot["inventory"] != matching._digest(root / "inventory.sqlite")
+                or snapshot["snapshot"] != saved["inputs"]["configuration"]["snapshot"]):
+            raise ValueError("activate this catalog before reviewing it")
+        db = publisher.db
         available = unavailable = 0
         epoch, = db.execute("SELECT epoch FROM discovery_epoch").fetchone()
         identity = review_identity(saved["inputs"]["configuration"], epoch, operation)
@@ -117,30 +137,26 @@ def _scope_available(session, identity, generation, digest, through):
         return False
     points = session.points
     try:
-        pin, _ = points.record(generation, require_learner=False)
-        if digest != _scope_digest(pin, identity, through):
-            return False
         # A mailbox digest is reproducible by any writer of that database.
         # Bind the entire requested cut to the actual rows of the sealed image.
-        with (checkpoint_pages.readable(points.root / pin["work"]) as image,
-              closing(_native.Store(image, readonly=True, immutable=True)) as source):
-            if tuple(through) != watermark(source):
+        with points._select(generation, require_learner=False) as (pin, publisher, _, _):
+            if digest != _scope_digest(pin, identity, through) or tuple(through) != watermark(publisher.db):
                 return False
-        # Recovery can skip a damaged generation, then reuse its rowids
-        # under a higher generation. Follow content-addressed parents only.
-        current, work = points.head["generation"], points.head["work"]
-        for marker in points._records():
-            if current == generation:
-                return work == pin["work"]
-            if int(marker.name[:16]) != current:
-                continue
-            row = points._marker(marker)
-            if row["work"] != work:
-                return False
-            parent, work = row["parent"]
-            if not generation <= parent < current:
-                return False
-            current = parent
+            # Recovery can skip a damaged generation, then reuse its rowids
+            # under a higher generation. Follow content-addressed parents only.
+            current, work = points.head["generation"], points.head["work"]
+            for marker in points._records():
+                if current == generation:
+                    return work == pin["work"]
+                if int(marker.name[:16]) != current:
+                    continue
+                row = points._marker(marker)
+                if row["work"] != work:
+                    return False
+                parent, work = row["parent"]
+                if not generation <= parent < current:
+                    return False
+                current = parent
     except RecoveryUnavailable:
         raise
     except (ValueError, KeyError, TypeError, FileNotFoundError):
@@ -162,10 +178,9 @@ def command(action, state, *, catalog=None, operation="both", scope="once", iden
         return preview(state, catalog, operation)
     if not Path(state).is_dir():
         raise ValueError("unknown training state")
-    if action == "start":
-        inputs = preview(state, catalog, operation)
     with closing(controls(state)) as db:
         if action == "start":
+            inputs = preview(state, catalog, operation)
             identity = uuid4().hex
             request(db, identity, catalog, inputs["snapshot"], operation, scope,
                     1 if workers is None else workers, 64 << 20 if budget is None else budget, inputs=inputs)
@@ -253,11 +268,10 @@ def checkpoint(session):
 def committed_status(root, row):
     """The control database is a mailbox. Recover reports from the sealed pair."""
     points = RecoveryPoints(root)
-    if not points._records():
+    if not points.has_publication():
         return status(dict(row, report=None))
-    saved, warnings = points.record()
-    with (checkpoint_pages.readable(points.root / saved["work"]) as image,
-          closing(_native.Store(image, readonly=True, immutable=True)) as db):
+    with points._select() as (saved, publisher, warnings, _):
+        db = publisher.db
         result = status(dict(row, report=None))
         if exists(db, "review_jobs"):
             result.update(summary(db, row) or {})
@@ -410,7 +424,7 @@ class Service:
         if scan or pin:
             generation, digest, through = scan or pin
             return generation, digest, tuple(json.loads(through))
-        generation, through = self.session.generation, watermark(self.db)
+        generation, through = self.session.admission_generation, watermark(self.db)
         return generation, address(encode([generation, identity, through])), through
 
     def enroll(self, row, draining=False):
@@ -442,11 +456,16 @@ class Service:
         row = self.inbox.execute("SELECT * FROM requests WHERE id=?", (job,)).fetchone()
         return dict(status(dict(row, report=None)), **(summary(self.db, row) or {}))
 
-    def committed(self, generation):
+    def checkpoint_reports(self):
+        # Bind status to the captured cut before subsequent jobs advance.
+        return [(job, self.report(job)) for job, in self.db.execute("SELECT id FROM review_jobs")]
+
+    def committed(self, generation, reports=None):
         # Status also reads the sealed image directly, so a crash between
         # publishing the commit marker and updating this mailbox is harmless.
-        for job, in self.db.execute("SELECT id FROM review_jobs"):
-            report = self.report(job)
+        if reports is None:
+            reports = self.checkpoint_reports()
+        for job, report in reports:
             text = json.dumps(dict(report, generation=generation))
             self.inbox.execute("UPDATE requests SET report=? WHERE id=?", (text, job))
 
@@ -461,6 +480,7 @@ class Service:
             attempt = json.loads(saved[0])
             history = attempt["rewrite"]
             return dict(binding=history["original"], history=history, attempt=attempt)
+        reader = getattr(getattr(self.session, "points", None), "evidence", None)
         if source.startswith("current/"):
             # Earlier verdict-only leases cannot identify an original.
             # Never substitute whichever proposal happens to be current.
@@ -468,32 +488,35 @@ class Service:
             if len(parts) != 3:
                 return None
             _, verdict, proposal = parts
-            saved = self.db.execute("""SELECT e.binding,p.data,s.history FROM current_support c
+            bindings, offers, _ = self.db.publication_tables()
+            saved = self.db.execute(f"""SELECT e.binding,p.data,
+                (SELECT history FROM selection_history WHERE proposal=?2) FROM current_support c
                 JOIN recipient_verdicts v ON v.id=c.verdict
-                JOIN fitted_evaluations e ON e.id=v.evaluation
-                JOIN fitted_proposals p ON p.evaluation=v.evaluation
-                LEFT JOIN selection_history s ON s.proposal=p.id
-                WHERE c.verdict=? AND p.id=?
+                JOIN {bindings} e ON e.id=v.evaluation
+                JOIN {offers} p ON p.evaluation=v.evaluation
+                WHERE c.verdict=+?1 AND p.id=+?2
                 AND NOT EXISTS(SELECT 1 FROM revoked_proposals r WHERE r.proposal=p.id)""",
                 (verdict, proposal)).fetchone()
             if not saved:
                 return None
             attempt = json.loads(saved[1])
-            history = json.loads(saved[2]) if saved[2] else attempt["rewrite"]
-            return dict(binding=json.loads(saved[0]), history=history, attempt=attempt, verdict=verdict)
-        saved = self.db.execute("""SELECT data,verdict,reason FROM historical_audits
-                                   WHERE id=?""", (source,)).fetchone()
-        if not saved or saved[2] == "revoked_proof":
-            return None
-        from .migration import audit_data
+            from .retained import selection_history
 
-        data = audit_data(self.db, saved[0])
+            binding = json.loads(saved[0])
+            history = selection_history(saved[2], proposal, reader, binding=binding) if saved[2] else attempt["rewrite"]
+            return dict(binding=binding, history=history, attempt=attempt, verdict=verdict)
+        from .historical_audit import for_review
+
+        saved = for_review(self.db, reader, source)
+        if saved is None:
+            return None
+        data, verdict = saved
         if data.get("revoked") or rewrite_failures.blocked(self.db, data.get("history")):
             return None
-        if saved[1]:
-            if not self.db.execute("SELECT 1 FROM current_support WHERE verdict=?", (saved[1],)).fetchone():
+        if verdict:
+            if not self.db.execute("SELECT 1 FROM current_support WHERE verdict=?", (verdict,)).fetchone():
                 return None
-            data["verdict"] = saved[1]
+            data["verdict"] = verdict
         return data
 
     def activate(self, row, item, space):

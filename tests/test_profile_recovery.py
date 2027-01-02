@@ -267,3 +267,46 @@ def test_resume_keeps_slow_zero_yield_and_reports_generation_fallback(profile_cl
     assert window["coordination"]["charged_cpu_ns"] is None
     text = (tmp_path / "checked/review.md").read_text()
     assert "Selected generation 7" in text and "CPU charge unavailable" in text
+
+
+def test_split_profile_is_a_single_cold_cut_without_private_samples(profile_cli, catalog, tmp_path):
+    import profile_capture as capture
+    from fixtures.admission import proposal
+    from fixtures.drivers import drain_checks
+    from oeis_learn.evaluation import CurrentArchive
+    from oeis_learn.state import RecoveryPoints
+
+    root = catalog({"A000001": [(i, i) for i in range(32)]})
+    source, clone = tmp_path/"trial", tmp_path/"clone"
+    with CurrentArchive(root, source) as live:
+        for n in (1, 2):
+            progress = dict(catalog_snapshot=live.snapshot["snapshot"], catalog_revision=live.snapshot["revision"],
+                            run_id="trial", model_version=0, membership_generation=live.publisher.generation,
+                            policy_epoch=1, qualification_policy="current")
+            live.publish({}, progress, lambda: n)
+        live.enqueue([proposal()])
+        drain_checks(live)  # Later unsealed work cannot appear in this cut.
+        assert live.db.execute("SELECT count(*) FROM proposals_seen").fetchone() == (1,)
+    from fixtures.recovery_ranges import archived_ranges
+    first, head = archived_ranges(live.points)
+    samples = source/"attempt-samples"
+    samples.mkdir()
+    (samples/"private").write_text("sample")
+    with capture.locked(source, root, tmp_path/"profile"):
+        identity, files = capture.current_inputs(source)
+        assert identity["generation"] == 2
+        assert set(live.points.work_paths(head)) <= set(files)
+        assert set(live.points.work_paths(first)).isdisjoint(files)
+        assert not any(p.is_relative_to(samples) for p in files)
+        clone.mkdir()
+        profile_cli.prepare(source, files, clone)
+    source.rename(tmp_path/"offline")
+    points = RecoveryPoints(clone)
+    assert len(points._records()) == 1
+    assert points.cleanup_report(apply=True)["status"] == "deferred"
+    assert capture.current_inputs(clone)[0] == identity
+    with CurrentArchive(root, clone) as reopened:
+        assert reopened.db.execute("SELECT count(*) FROM proposals_seen").fetchone() == (0,)
+        reopened.enqueue([proposal()])
+        drain_checks(reopened)
+        assert reopened.db.execute("SELECT count(*) FROM proposals_seen").fetchone() == (1,)

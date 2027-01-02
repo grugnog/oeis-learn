@@ -5,10 +5,15 @@ from types import SimpleNamespace
 
 import pytest
 
+from fixtures.review import add_audit
 from fixtures.drivers import advance_check, drain_checks, open_groups
 from fixtures.receipts import affected_records, membership_events
-from oeis_learn import _native, attribution, matching, migration, publication, review
+from oeis_learn import migration_source
+from oeis_learn import historical_audit, _native, attribution, matching, migration, publication, review, rewrite_failures
+from fixtures.publication import create_history
 from oeis_learn.evaluation import CurrentArchive, unpack
+
+pytestmark = pytest.mark.usefixtures("review_occurrences")
 
 
 INDEX = "(program (return $index))"
@@ -19,12 +24,11 @@ SECOND = "A000002"
 
 def add(session, identity, entry=FIRST, *, structure=INDEX, missing=False, model_version=12):
     if not review.exists(session.db, "historical_audits"):
-        migration.create_history(session.db)
+        create_history(session.db)
     binding = dict(structure=structure, assignment=[], executable=json.loads(_native.frozen_package(structure, [])))
     data = dict(binding=binding, history=None if missing else dict(original=binding),
                 origin=attribution.origin("independent"), model_version=model_version)
-    session.db.execute("INSERT INTO historical_audits VALUES(?,1,?,1,'pending','cap',0,10001,?,NULL)",
-                       (identity, entry, json.dumps(data)))
+    add_audit(session.db, identity, entry, data)
 
 
 def save(session):
@@ -53,18 +57,48 @@ def fill(session, pairs, *, rules=(), entries=(FIRST,)):
     return session.publisher.publish(publication.prepare(group, checks, epoch=session.publisher.epoch))
 
 
+def activate(before, after, version, *, previous=None):
+    """Exercise the installed writer and reader without a learner or operator stage."""
+    from contextlib import ExitStack
+    from tempfile import TemporaryDirectory
+    from pathlib import Path
+    from oeis_learn import (compact, evidence_store, migration_evidence, migration_finish,
+                            migration_source, migration_stage)
+    from oeis_learn.migration_io import Progress
+
+    source = migration_source.Source(before.root, before.db,
+                                     dict(model_version=version, generation=before.generation),
+                                     {}, {}, {}, before.publisher, previous=previous,
+                                     evidence=before.points.evidence)
+    progress = Progress()
+    with compact.publication_transaction(after.db):
+        rewrite_failures.inherit_quarantine(source, after)
+    with TemporaryDirectory(dir=after.root.parent) as temp, ExitStack() as stack:
+        stage = Path(temp)/"stage"
+        context = dict(destination=str(after.root))
+        settings = migration_stage.storage_settings(2, 1)
+        history, inventory, root, stamp = migration_evidence.build(
+            source, after, stage, context, settings, progress, 1, False, lambda _: None, stack)
+        migration_finish.finish(source, after, root, inventory, progress, lambda _: None, stamp)
+    after.points.evidence = after._resources.enter_context(
+        evidence_store.Reader.embedded(after.db, after.root/"shards", inventory, None))
+    after.points.evidence.verify()
+    return history
+
+
 def test_every_original_and_its_provenance_survive_reattestation(catalog, tmp_path):
     root = catalog({FIRST: [(n, n) for n in range(41)]})
     with CurrentArchive(root, tmp_path / "old") as old, CurrentArchive(root, tmp_path / "new", epoch=2) as new:
         fill(old, [(8, ADD), (12, INDEX)], rules=["add-zero"])
-        source = SimpleNamespace(db=old.db, publisher=old.publisher, receipt={"model_version": 71})
-        report = migration._rebuild(source, new, new.worker.verifier.reader)
+        report = activate(old, new, 71)
         assert report["events"] == 2
-        rows = [json.loads(raw) for raw, in new.db.execute("SELECT data FROM historical_audits")]
+        rows = [historical_audit.read(new.db, raw, identity=key, reader=new.points.evidence)
+                for key, raw in new.db.execute("SELECT id,data FROM historical_audits")]
         assert {(a["history"]["original"]["structure"], a["attempt"]["model_version"]) for a in rows} == {
             (ADD, 8), (INDEX, 12)}
         assert len(new.publisher.training().support) == 1
-        assert len(list(migration._active_events(SimpleNamespace(db=new.db, publisher=new.publisher)))) == 2
+        assert len(list(migration._active_events(SimpleNamespace(
+            db=new.db, publisher=new.publisher, evidence=new.points.evidence)))) == 2
         service = review.Service(new)
         new.rules = ()
         review_request(service, workers=2)
@@ -73,7 +107,8 @@ def test_every_original_and_its_provenance_survive_reattestation(catalog, tmp_pa
         service.tick()
         assert service.report("test")["completed"] == 2
         assert len(new.publisher.training().support) == 2
-        proposals = [json.loads(data) for data, in new.db.execute("SELECT data FROM fitted_proposals")]
+        proposals = [proposal for verdict in new.publisher.training().support.values()
+                     for proposal in new.publisher.verdict(verdict)["proposals"]]
         assert {(p["model_version"], p["origin"]["operation"]) for p in proposals} == {
             (8, "independent"), (12, "independent")}
 
@@ -248,14 +283,16 @@ def test_pinned_predecessor_guides_activation_and_resumed_review(catalog, tmp_pa
             retained.remember(run.parents, entry, dict(structure=INDEX, assignment=[]),
                               score, attribution.origin("model"))
             run.counts.update([(entry, 1)])
-    preview = migration.migrate(source, new, dest, previous_catalog=old)
+    preview = migration.migrate(source, new, dest, stage=tmp_path/"stage", previous_catalog=old)
     assert preview["historical"]["compatible_prefix_pairs"] == 60 + 35 + 55
     assert preview["historical"]["extensions"] == 1
     assert preview["pending"]["dropped_parents"] == 1
     assert not preview["pending"]["blockers"]
     with pytest.raises(ValueError, match="predecessor"):
-        migration.migrate(source, new, dest, previous_catalog=new)
-    migration.migrate(source, new, dest, preview["digest"], previous_catalog=old)
+        migration.migrate(source, new, dest, stage=tmp_path/"stage", previous_catalog=new)
+    migration.migrate(source, new, dest, preview["digest"], stage=tmp_path/"stage", previous_catalog=old)
+    earlier, = migration_source.history(dest)["retained"]
+    assert earlier["epoch"] == 1 and not earlier["includes_predecessors"]
     with CurrentArchive(new, dest) as run:
         assert run.saved["bundle"]["best_visible"] == {same: 1}
         assert dict(run.db.execute("SELECT entry,prefix FROM historical_audits")) == {a: 60, b: 35, c: 0, d: 55}
@@ -319,19 +356,12 @@ def test_universal_review_commits_short_and_keeps_parked_remainder(catalog, tmp_
 
 
 def test_quarantine_survives_reattestation_and_activation_without_opt_in(catalog, tmp_path, monkeypatch):
-    from oeis_learn import rewrite_failures
-
-    def rebuild(old, new):
-        source = SimpleNamespace(db=old.db, publisher=old.publisher, receipt={"model_version": 61})
-        rewrite_failures.inherit_quarantine(source, new)
-        return migration._rebuild(source, new, new.worker.verifier.reader)
-
     root = catalog({FIRST: [(n, n) for n in range(49)]})
     earlier = tmp_path / "current"
     target = tmp_path / "activated"
     with CurrentArchive(root, tmp_path / "old") as old, CurrentArchive(root, earlier, epoch=2) as current:
         fill(old, [(8, ADD), (12, INDEX)], rules=current.rules)
-        assert rebuild(old, current)["classification"] == {"reusable": 2}
+        assert activate(old, current, 61)["classification"] == {"reusable": 2}
         independent, = current.publisher.training().support.values()
         normalize = _native.normalize
 
@@ -356,7 +386,7 @@ def test_quarantine_survives_reattestation_and_activation_without_opt_in(catalog
         save(current)
     with CurrentArchive(root, earlier) as current, CurrentArchive(root, target, epoch=3) as activated:
         assert "add-zero" not in current.rules
-        assert rebuild(current, activated)["quarantined"] == 1
+        assert activate(current, activated, 61)["quarantined"] == 1
         assert "add-zero" not in activated.rules
         assert list(review.sources(activated.db, "qualify"))[0][-1] == "unavailable"
         service = review.Service(activated)
@@ -383,11 +413,15 @@ def test_offline_checkpoint_interrupt_resumes_from_reported_commit(catalog, tmp_
     import subprocess
     import sys
 
-    root = catalog({k: [(n, n) for n in range(41)] for k in (FIRST, SECOND)})
+    # The child opens the same sharded history as a normal offline reviewer.
+    # Extending both originals leaves two independent checks outstanding.
+    entries = (FIRST, SECOND)
+    old = catalog({k: [(n, n) for n in range(40)] for k in entries}, name="prior", revision="old")
+    root = catalog({k: [(n, n) for n in range(41)] for k in entries})
     state = tmp_path / "state"
-    with CurrentArchive(root, state) as current:
-        add(current, "one")
-        add(current, "two", SECOND)
+    with CurrentArchive(old, tmp_path / "source") as before, CurrentArchive(root, state, epoch=2) as current:
+        fill(before, [(1, INDEX)], entries=entries)
+        activate(before, current, 1, previous=before.worker.verifier.reader)
         review_request(review.Service(current), operation="qualify")
         save(current)
     # Exit the whole publisher without running any finally blocks. The
@@ -431,7 +465,7 @@ def test_unrelated_publication_preserves_lease_changed_input_requeues(catalog, t
         fill(session, [(51, INDEX)], entries=(SECOND,))
         target = unpack(first.results[0])["review"]
         assert target["universal"] and service.valid(target)
-        session.db.execute("UPDATE historical_audits SET data=json_set(data,'$.model_version',62)")
+        session.db.execute("UPDATE test_occurrences SET data=json_set(data,'$.model_version',62)")
         assert not service.valid(target)
         session.receive(first, reply)
         assert not session.db.execute("SELECT 1 FROM review_history").fetchone()
@@ -479,7 +513,7 @@ def test_larger_input_waits_while_smaller_work_fits(catalog, tmp_path):
         add(session, "one")
         add(session, "two", SECOND)
         large = hashlib.shake_256(b"large").hexdigest(24000)
-        session.db.execute("UPDATE historical_audits SET data=json_set(data,'$.origin.reference',?) WHERE id='one'",
+        session.db.execute("UPDATE test_occurrences SET data=json_set(data,'$.origin.reference',?) WHERE id='one'",
                            (large,))
         service = review.Service(session)
         review_request(service, operation="qualify", budget=12000)
@@ -558,8 +592,7 @@ def test_cross_target_review_compares_attempted_entry_and_recipient(
         fill(old, [(8, ADD)], entries=(SECOND,))
         session = old
         if historical:
-            source = SimpleNamespace(db=old.db, publisher=old.publisher, receipt={"model_version": 22})
-            migration._rebuild(source, new, new.worker.verifier.reader)
+            activate(old, new, 22)
             session = new
             verdict, = session.publisher.training().support.values()
             support = session.publisher.verdict(verdict)["supporting_proposal"]
@@ -606,7 +639,7 @@ def test_cross_target_review_compares_attempted_entry_and_recipient(
 
 @pytest.mark.parametrize("suffix", [[(200001, 200001)], None])
 def test_activated_prefix_does_not_spend_old_extra_fuel_on_new_positions(catalog, tmp_path, suffix):
-    from test_verification_receipts import EXPENSIVE
+    from fixtures.publication import EXPENSIVE
 
     # The base prefix schedule permits 64M at ordinal 40. Only an explicit
     # extra tier may cover index 200000 with 256M, both before and after import.
@@ -626,9 +659,7 @@ def test_activated_prefix_does_not_spend_old_extra_fuel_on_new_positions(catalog
         checks = before.worker.verifier.start(group, escalating=True, allowance=1).advance(60)["checks"]
         assert checks[FIRST]["eligible"] and len(checks[FIRST]["retries"][0]["attempts"]) == 3
         before.publisher.publish(publication.prepare(group, checks))
-        source = SimpleNamespace(db=before.db, publisher=before.publisher, previous=before.worker.verifier.reader,
-                                 receipt={"model_version": 0})
-        report = migration._rebuild(source, after, after.worker.verifier.reader)
+        report = activate(before, after, 0, previous=before.worker.verifier.reader)
         assert report["compatible_prefix_pairs"] == 40
         service = review.Service(after)
         review_request(service, operation="qualify")
@@ -683,10 +714,10 @@ def test_activation_restores_unscheduled_original_repair_once(catalog, tmp_path,
         session.db.executemany("""INSERT INTO original_rechecks(rowid,proposal,witness,data,completed)
             SELECT ?,?,witness,data,1 FROM original_rechecks WHERE NOT completed""",
             ((n, f"prior-{n}") for n in range(1, review.ENROLL_PAGE + 1)))
-    preview = migration.migrate(source, root, destination)
+    preview = migration.migrate(source, root, destination, stage=tmp_path/"stage")
     assert not preview["pending"]["blockers"]
     assert preview["expected"]["pending"] == 1
-    applied = migration.migrate(source, root, destination, preview["digest"])
+    applied = migration.migrate(source, root, destination, preview["digest"], stage=tmp_path/"stage")
     assert applied["reconciled"] == preview["expected"]
     with CurrentArchive(root, destination) as activated:
         assert activated.saved["summary"]["maintenance"]["mode"] == "off"
@@ -775,7 +806,6 @@ def test_attestations_share_originals_across_two_activations(catalog, tmp_path, 
             pytest.fail("attestation prepared a new guest runtime")
 
         for before, after in ((old, current), (current, new)):
-            source = SimpleNamespace(db=before.db, publisher=before.publisher, receipt={"model_version": 22})
             if before is current:
                 def no_reopen(*args, **kwargs):
                     pytest.fail("reopened all origins to read one attested receipt")
@@ -783,12 +813,11 @@ def test_attestations_share_originals_across_two_activations(catalog, tmp_path, 
                 monkeypatch.setattr(before.publisher, "verdict", no_reopen)
             with monkeypatch.context() as guard:
                 guard.setattr(_native.CatalogIndex, "start", no_execution)
-                report = migration._rebuild(source, after, after.worker.verifier.reader)
+                report = activate(before, after, 22)
             assert report["events"] == 2 * len(entries) - 1
             assert after.db.execute("SELECT count(*) FROM fitted_proposals").fetchone() == (3,)
             assert after.db.execute("SELECT count(*) FROM selection_history").fetchone() == (3,)
-            assert after.db.execute("""SELECT count(*) FROM historical_audits
-                WHERE json_extract(data,'$.attempt') IS NOT NULL""").fetchone() == (3,)
+            assert after.db.execute("SELECT count(*) FROM proposal_keys").fetchone() == (3,)
             assert after.db.execute("SELECT repeats FROM discovery_totals").fetchone() == (0,)
             assert not [event for event in membership_events(after.publisher.db) if event["kind"] == "repeat"]
             for entry, verdict in after.db.execute("SELECT entry,verdict FROM current_support"):
@@ -845,8 +874,7 @@ def test_vanished_attempt_prompt_cannot_approve_rewrite(catalog, tmp_path):
     after = catalog({SECOND: [(n, n) for n in range(41)]}, name="after", revision="without-first")
     with CurrentArchive(root, tmp_path / "old") as old, CurrentArchive(after, tmp_path / "new", epoch=2) as new:
         fill(old, [(8, ADD)], entries=(SECOND,))
-        source = SimpleNamespace(db=old.db, publisher=old.publisher, receipt={"model_version": 8})
-        migration._rebuild(source, new, new.worker.verifier.reader)
+        activate(old, new, 8)
         verdict, = new.publisher.training().support.values()
         support = new.publisher.verdict(verdict)["supporting_proposal"]
         assert support["origin"]["attempted_entry"] == FIRST
@@ -1169,7 +1197,7 @@ def test_review_scope_probe_can_retry_after_transient_failure(catalog, tmp_path,
             raise failure("temporary input failure")
 
         with monkeypatch.context() as patch:
-            patch.setattr(session.points, "record", unavailable)
+            patch.setattr(session.points, "_select", unavailable)
             with pytest.raises(failure, match="temporary input failure"):
                 service.tick()
         assert not session.db.execute("SELECT 1 FROM review_scans WHERE id=?", (job,)).fetchone()
@@ -1178,3 +1206,50 @@ def test_review_scope_probe_can_retry_after_transient_failure(catalog, tmp_path,
         drain_checks(session)
         service.tick()
         assert service.report(job)["completed"] == 1
+
+@pytest.mark.parametrize("operation", ["qualify", "both"])
+def test_review_range_with_gaps_sorts_once_per_cut_and_resumes(tmp_path, operation):
+    from contextlib import closing
+
+    path = tmp_path / "audit.sqlite"
+    with closing(_native.Store(path)) as db:
+        publication.Publisher(db, "a"*64, epoch=4)
+        create_history(db)
+        rows = []
+        for i in range(150):
+            key = f"id{149-i:03d}"
+            event = (i*2+1, key, f"A{i%3:06d}", int(i % 5 == 0),
+                     "pending" if i % 4 else "reusable", "cap" if i % 2 else "extension")
+            rows.append(event)
+            db.execute("""INSERT INTO historical_audits(rowid,id,entry,representative,status,reason,matched,data)
+                       VALUES(?,?,?,?,?,?,0,'{"history":{"original":1}}')""", event)
+        review.index_history(db)
+
+    def expected(start, end):
+        from collections import defaultdict
+        groups = defaultdict(list)
+        for n, key, entry, first, status, _ in rows:
+            if start < n <= end and (operation != "qualify" or status != "reusable"):
+                groups[entry].append((-first, key))
+        return [key for _, _, key in sorted((i, entry, key) for entry, group in groups.items()
+                                            for i, (_, key) in enumerate(sorted(group)))]
+
+    for start, end in [(0, 299), (5, 285)]:
+        previous, through = [start, 0, 0, 0], [end, 0, 0, 0]
+        result, cursor = [], None
+        for steps in (1, 10, 100, 100):
+            with closing(_native.Store(path, readonly=True, immutable=True)) as db:
+                db.trace(True)
+                for _ in range(steps):
+                    page, cursor = _native.review_page(db, operation, previous, through, 1, cursor)
+                    result.extend(key for key, *_ in page)
+                    if cursor is None:
+                        break
+                queries = db.trace(False)
+                sorts = sum("partition by entry" in q.lower() for q in queries)
+                assert sorts <= (1 if start else 0)
+                pages, = db.execute("PRAGMA temp.page_count").fetchone()
+                assert pages < 100
+            if cursor is None:
+                break
+        assert cursor is None and result == expected(start, end)

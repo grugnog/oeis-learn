@@ -86,14 +86,18 @@ def score_model(state, generation):
 def _score_model(state, generation):
     torch.set_num_threads(1)
     points = RecoveryPoints(state)
-    record, _ = points.record(generation, require_learner=False)
+    with points._select(generation, require_learner=False) as (record, _, _, _):
+        return _score_pinned(points, record)
+
+
+def _score_pinned(points, record):
     learner, weight_digest, status = points.scoring_model(record)
     if learner is None:
         raise ValueError("generation has no published learner")
     if status.get("catalog_snapshot") != record["inputs"]["configuration"]["snapshot"]:
         raise ValueError("inconsistent model catalog snapshot")
     path = points.scoring_path(record)
-    digest = record["learner"] if path.name == record["learner"] else points.digest(path)
+    digest = record["learner"] if path == points.learner_path(record) else points.digest(path)
     return dict(generation=record["generation"], checkpoint_digest=record["work"],
                 catalog_revision=status["catalog_revision"], run_id=status["run_id"],
                 source_revision=status.get("source_revision"), model_version=learner.writer.version,
@@ -282,7 +286,6 @@ def reassess(reader, entry, prompt, binding, previous, *, previous_prompt, previ
     end claim. The caller preserves the historical verdict and its lineage.
     """
     from . import qualification
-    from .learning import evidence_weight
 
     def decision(reason, status="pending", prefix=0, coverage=None, check=None, checkpoint=None):
         return dict(status=status, reason=reason, prefix=prefix, coverage=coverage, check=check,
@@ -294,7 +297,7 @@ def reassess(reader, entry, prompt, binding, previous, *, previous_prompt, previ
         return decision("missing_history")
     if not prompt or not previous_prompt or tuple(map(tuple, prompt)) != tuple(map(tuple, previous_prompt)):
         return decision("changed_split")
-    if guest != _native.guest_bytes() or history.get("guest_sha256") != identity_digest(guest):
+    if guest != _native.guest_bytes() or history.get("guest_sha256") != _native.GUEST_SHA256:
         return decision("changed_guest")
     if previous_binding != binding:
         return decision("changed_execution")
@@ -313,9 +316,9 @@ def reassess(reader, entry, prompt, binding, previous, *, previous_prompt, previ
             _coverage(previous, entry, prior["revision"], len(prompt),
                       binding["executable"]["rules"]["fuel"])
         else:
-            from . import format6
+            from . import historical_receipt
 
-            format6.validate(previous, entry, previous["revision"], previous_prompt)
+            historical_receipt.validate(previous, entry, previous["revision"], previous_prompt)
     except (KeyError, TypeError, ValueError, OverflowError):
         return decision("incompatible_history")
 
@@ -324,20 +327,14 @@ def reassess(reader, entry, prompt, binding, previous, *, previous_prompt, previ
             reader, entry, prompt, previous, key, old_reader)
     except (OSError, ValueError):
         return decision("source_unavailable", "unavailable")
-    if not coverage["verified_end"]:
-        return decision("main_only", "limited", coverage=coverage)
-    count = coverage["count"]
-    if coverage["source_id"] != previous["source_id"]:
-        reason = "extension" if prefix == previous["matched"] and count > prefix else "changed_source"
-    elif "coverage" in previous and previous["coverage"]["pair_digest"] != coverage["pair_digest"]:
-        return decision("changed_pairs", coverage=coverage)
-    elif previous["stop_reason"] == "cap":
-        reason = "legacy_cap"
-    elif not previous["source_end"] or prefix != count or previous["matched"] != count:
-        reason = "incomplete_coverage"
-    else:
-        reason = None
-    if reason:
+    reason, check = _native.assess_prefix(previous, coverage, prefix, len(prompt))
+    if reason == "main_only":
+        return decision(reason, "limited", coverage=coverage)
+    if reason == "changed_pairs":
+        return decision(reason, coverage=coverage)
+    if reason == "below_minimum":
+        return decision(reason, "limited", prefix, coverage)
+    if check is None:
         # An operator grant authorizes the old receipt, never new work.
         # Resume a base lease only through attempts it could authorize
         # itself. A complete re-attestation keeps all its retry history.
@@ -356,14 +353,4 @@ def reassess(reader, entry, prompt, binding, previous, *, previous_prompt, previ
                         return decision("source_unavailable", "unavailable")
                     break
         return decision(reason, prefix=prefix, coverage=coverage, checkpoint=checkpoint)
-    h = count - len(prompt)
-    if count < 20 or h < 1:
-        return decision("below_minimum", "limited", prefix, coverage)
-    check = dict(source_id=coverage["source_id"], matched=count, held_out=h, executed=count,
-                 first_failure=None, first_unresolved=None, source_end=True, stop_reason="source_end",
-                 eligible=True, weight=evidence_weight(h), coverage=coverage,
-                 retries=previous.get("retries", []))
-    for field in ("allowance", "sparse"):
-        if field in previous:
-            check[field] = previous[field]
     return decision("verified_end", "reusable", prefix, coverage, check)

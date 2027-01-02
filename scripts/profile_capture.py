@@ -4,7 +4,6 @@ import fcntl
 import hashlib
 import json
 import os
-import re
 from pathlib import Path
 import shutil
 import signal
@@ -172,7 +171,7 @@ def space(directory, required=0):
 def locked(state, catalog, out):
     roots = (state, catalog, out)
     if (state / "archive.sqlite").exists() or not (state / "recovery").is_dir():
-        raise ValueError("Expected a stopped publication. Use migrate --preview on a format-6 save first")
+        raise ValueError("Expected a stopped current publication")
     guard = state / "publisher.lock"
     if (not catalog.is_dir() or any(p.is_symlink() or p.resolve() != p.absolute() for p in roots)
             or any(x.is_relative_to(y) for i, x in enumerate(roots) for j, y in enumerate(roots) if i != j)
@@ -196,7 +195,14 @@ def locked(state, catalog, out):
                 raise ValueError("Profile already running") from exc
             if any(p.is_symlink() for p in out.rglob("*")):
                 raise ValueError("Redirected output")
-            yield
+            # The host can hold the same inventory lock as the learner
+            # without importing its native extension or torch.
+            inventory = os.open(state / "recovery", os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                fcntl.flock(inventory, fcntl.LOCK_SH)
+                yield
+            finally:
+                os.close(inventory)
         finally:
             os.close(fd)
 
@@ -338,8 +344,6 @@ def supervise(cmd, env, attempt, start, reserve, note):
                     elapsed = now-attempt.record["stages"][stage]/1e9
                     note(f"{kind} | {stage} {elapsed:.0f}s, total {now-start:.0f}s, "
                          f"last report {age}, free {free/2**30:.1f} GiB")
-                    if kind != "calibration" and stamp.exists() and time.time()-stamp.stat().st_mtime > 1900:
-                        raise TimeoutError(f"{kind} no live report for over 30 minutes")
                     last = now
                 stage_file = folder / kind / "stage"
                 if stage_file.exists():
@@ -600,7 +604,7 @@ def _review_pins(points, head):
     points.head = head
     session = SimpleNamespace(points=points, generation=head["generation"])
     pins = set()
-    with (checkpoint_pages.readable(points.root / head["work"]) as image,
+    with (checkpoint_pages.readable(points.work_path(head), header=head.get("ranges")) as image,
           closing(archive_reader.immutable_image(image)) as db):
         epoch, = db.execute("SELECT epoch FROM discovery_epoch").fetchone()
         jobs, scans = review.exists(db, "review_jobs"), review.exists(db, "review_scans")
@@ -619,7 +623,6 @@ def _review_pins(points, head):
 
 def committed_files(state, *, warnings=None):
     """Copy the selected pair and the work and ancestry needed by pending reviews."""
-    from oeis_learn import checkpoint_pages
     from oeis_learn.state import RecoveryPoints
 
     directory, prompts = state / "recovery", state / "prompts"
@@ -636,15 +639,15 @@ def committed_files(state, *, warnings=None):
     for marker in points._records():
         markers.setdefault(int(marker.name[:16]), []).append(marker)
     pins = _review_pins(points, record)
-    files = [directory / record["learner"]]
+    files = [points.learner_path(record)]
     row = record
     while True:
         generation = row["generation"]
         marker, = markers[generation]
         files.append(marker)
         if row is record or generation in pins:
-            work = directory / row["work"]
-            files.extend([work] if work.is_file() else checkpoint_pages.segments(work))
+            files.extend(points.work_paths(row))
+            files.extend(points.evidence_paths(row))
             pins.discard(generation)
         if not pins:
             break
@@ -652,35 +655,16 @@ def committed_files(state, *, warnings=None):
         row = points._parent(row, markers.get(parent[0], ())) if parent else None
         if row is None:
             raise ValueError("Changed review ancestry")
-    configuration = record["inputs"]["configuration"]
-    for folder, key in ((prompts, configuration["visible"]["projection"]),
-                        (prompts, configuration["visible"]["digest"])):
-        if not re.fullmatch("[0-9a-f]{64}", key):
-            raise ValueError("Invalid current segment address")
-        path = folder / key
-        if path.is_symlink() or not path.is_file() or file_digest(path) != key:
-            raise ValueError("Missing or corrupt current segment")
-        files.append(path)
-    projection, ranges = prompts / "projection.json", prompts / "ranges.json"
-    if any(p.is_symlink() or not p.is_file() for p in (projection, ranges)):
-        raise ValueError("Missing or redirected projection")
-    manifest = json.loads(projection.read_bytes())
-    snapshot = manifest.pop("snapshot")
-    raw = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
-    if (snapshot != configuration["snapshot"]
-            or hashlib.sha256(b"visible-projection/v1\0" + raw).hexdigest() != snapshot
-            or manifest["visible"] != configuration["visible"]["projection"]
-            or json.loads(ranges.read_bytes()) != configuration["visible"]):
-        raise ValueError("Incomplete or incompatible visible projection")
-    return record, list(dict.fromkeys([*files, projection, ranges]))
+    return record, list(dict.fromkeys([*files, *points.prompt_paths(record)]))
 
 
 def current_identity(state, record, *, verification=None):
     """Work and learner digests are both bound by the verified commit marker."""
     from oeis_learn import checkpoint_pages, archive_reader
 
-    work = state / "recovery" / record["work"]
-    with checkpoint_pages.readable(work) as path, closing(archive_reader.immutable_image(path)) as db:
+    work = state / "recovery" / (record["work"] + (".replica" if record.get("work_replica") else ""))
+    with (checkpoint_pages.readable(work, header=record.get("ranges")) as path,
+          closing(archive_reader.immutable_image(path)) as db):
         work_bytes = path.stat().st_size
         snapshot, epoch, generation = db.execute(
             "SELECT snapshot,epoch,generation FROM discovery_epoch").fetchone()
@@ -701,3 +685,41 @@ def current_identity(state, record, *, verification=None):
                 work_bytes=work_bytes, learner_digest=record["learner"], **{k: summary[k] for k in (
                     "catalog_snapshot", "catalog_revision", "policy_epoch", "qualification_policy",
                     "membership_generation", "run_id", "model_version")})
+
+
+@contextmanager
+def _recovery_pins(state):
+    """Hold the stopped writer and recovery locks through physical accounting."""
+    if state is None or not (Path(state)/"publisher.lock").is_file():
+        yield None
+        return
+    from oeis_learn import archive_reader, checkpoint_cleanup, checkpoint_pages, recovery_inventory
+    from oeis_learn.checkpoint_files import verified_files
+    from oeis_learn.state import RecoveryPoints
+
+    root = Path(state)
+    with archive_reader.stopped(root):
+        points = RecoveryPoints(root)
+        with checkpoint_pages.pin(points.root), verified_files():
+            try:
+                cut = recovery_inventory.walk(points, recovery_inventory.Purpose.INSPECTION)
+                checkpoint_cleanup.retirement_candidates(points, cut)
+            except points._damaged:
+                pins = None
+            else:
+                pins = cut.paths
+            yield pins
+
+
+def storage_snapshot(roots, work, *, phase, build, policy, run, catalog, layout, mix):
+    """Full independent cut outside timed training. Do not walk cold storage per tick."""
+    if __package__:
+        from .profile_report import storage_cut
+    else:
+        from profile_report import storage_cut
+    started = time.monotonic_ns()
+    with _recovery_pins(roots.get("state")) as pins:
+        cut = storage_cut(roots, work, pins=pins)
+    return dict(run=run, build=build, phase=phase, policy=policy, catalog=catalog, layout=layout,
+                mix=mix, start_ns=started,
+                end_ns=time.monotonic_ns(), **cut)

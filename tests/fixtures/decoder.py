@@ -829,7 +829,7 @@ def check_run_faults(catalog, work, device, *, entry, program, variant=DEFAULT_V
     with closing(open_replay_run(catalog, unsafe, device, "device", variant)) as run:
         stopped = step(run, "unsafe")
     current = saved_status(unsafe)
-    with (unsafe / "recovery" / record["learner"]).open("rb") as stream:
+    with RecoveryPoints(unsafe).learner_path(record).open("rb") as stream:
         bundle_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
     stopped.update(save_generation=current["save_generation"], checkpoint_digest=current["checkpoint_digest"],
                    bundle_sha256=bundle_sha256)

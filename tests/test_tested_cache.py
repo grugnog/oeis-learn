@@ -193,3 +193,21 @@ def test_sql_timing_follows_profile_level(tmp_path, monkeypatch):
             0, cache.observed["write_ns"] - cache.observed["recipient.write_cpu_ns"]
         )
         assert "write_offcpu_ns" in cache.observed
+
+def test_lowering_durable_budget_reclaims_only_cache_and_counts_recomputation(tmp_path, monkeypatch):
+    monkeypatch.setenv("OEIS_PHASE_TIMING", "summary")
+    path = tmp_path / "disposable.sqlite"
+    with closing(Store(path, entries=0)) as writer:
+        for n in range(80):
+            writer.put("survivors", [n], {"complete": True, "hits": ["A000001"]})
+    with closing(Store(path, entries=0, durable_bytes=256)) as reader:
+        size, = reader.db.execute("SELECT bytes FROM cache_size").fetchone()
+        count, actual = reader.db.execute("""SELECT count(*), coalesce(sum(
+              length(fingerprint)+length(identity)+length(value)),0) FROM completed""").fetchone()
+        assert actual == size <= 256
+        assert reader.observed["durable_evictions"] == 80 - count
+        for n in range(80):
+            if reader.get("survivors", [n]) is None:
+                continue
+            assert reader.get("survivors", [n]) == {"complete": True, "hits": ["A000001"]}
+        assert reader.stats["survivors.misses"] == 80 - count

@@ -43,7 +43,7 @@ RUN printf '%s\n' "$OEIS_CODE_REVISION" > src/oeis_learn/_build_revision.txt \
 FROM scratch AS wheels
 COPY --from=native /dist/ /
 
-FROM rocm/pytorch:rocm10.2.0_ubuntu24.04_py3.12_pytorch_release_2.15.0@sha256:fe66c7b7b2d746d028471685eab44b399c8a31b89a66bf5ca6c6473cd5432fb1
+FROM rocm/pytorch:rocm10.2.0_ubuntu24.04_py3.12_pytorch_release_2.15.0@sha256:fe66c7b7b2d746d028471685eab44b399c8a31b89a66bf5ca6c6473cd5432fb1 AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends git git-lfs \
     && rm -rf /var/lib/apt/lists/* \
     && python3 -m pip install --no-cache-dir z3-solver==5.4.1.0
@@ -53,3 +53,7 @@ RUN --mount=type=bind,from=wheels,target=/wheels \
 ARG OEIS_CODE_REVISION
 LABEL org.opencontainers.image.revision="${OEIS_CODE_REVISION}"
 ENTRYPOINT ["oeis-learn"]
+
+# Catalog activation and recovery use the same Parquet backend.
+RUN python3 -m pip install --no-cache-dir --only-binary=:all: --no-deps pyarrow==27.0.0 \
+    && python3 -c 'import pyarrow.parquet'

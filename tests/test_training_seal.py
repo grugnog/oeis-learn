@@ -1,34 +1,12 @@
 """Logical digests bind storage types, complete ordered blocks and the pinned transaction."""
 
 from contextlib import closing
-import json
-import sqlite3
 
 import pytest
 
-from fixtures.format6 import SCHEMA
 from fixtures.publication import SHORT, evaluated
-from fixtures.seals import current_roots, format6_rows
+from fixtures.seals import current_roots
 from oeis_learn import _native, publication
-
-
-def test_stopped_format6_seal_preserves_partial_and_complete_blocks():
-    with closing(sqlite3.connect(":memory:")) as db:
-        db.executescript(SCHEMA)
-        # Include row IDs outside the dense positive range and the same bytes as TEXT and BLOB.
-        db.execute("INSERT INTO guests VALUES(?,?)", (b"snow", "☃"))
-        db.execute("INSERT INTO rules VALUES(?,?,?)", ("snow", -(1 << 63), -0.25))
-        previous = 0
-        for size in (16_383, 16_384, 16_385, 32_769):
-            db.executemany("INSERT INTO clean_objects VALUES(?,?,?)",
-                           ((3*i+1, b"\x00\xff", None) for i in range(previous, size)))
-            actual = _native.training_seal(db)
-            assert actual == format6_rows(db)
-            through = json.loads(actual)["clean_objects"]["through"]
-            complete = size // 16_384 * 16_384
-            assert through == (3*(complete-1)+1 if complete else -(1 << 63))
-            assert db.in_transaction
-            previous = size
 
 
 def test_current_seals_match_typed_rows_and_independent_winners(catalog, tmp_path):

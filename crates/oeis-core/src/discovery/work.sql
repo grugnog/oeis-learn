@@ -1,4 +1,7 @@
 -- The publisher is the only writer. All charges follow their owning transaction.
+CREATE TABLE IF NOT EXISTS continuation_checks(
+    kind INTEGER, key ANY, part ANY, value BLOB NOT NULL CHECK(length(value)=32),
+    PRIMARY KEY(kind,key,part)) WITHOUT ROWID, STRICT;
 CREATE TABLE IF NOT EXISTS work_clock(
     singleton INTEGER PRIMARY KEY CHECK(singleton=1), tick INTEGER NOT NULL,
     turn INTEGER NOT NULL, used INTEGER NOT NULL CHECK(used>=0)) STRICT;
@@ -91,6 +94,7 @@ CREATE TABLE IF NOT EXISTS work_repair(
     visited INTEGER NOT NULL, tiers INTEGER NOT NULL) STRICT;
 
 CREATE TABLE IF NOT EXISTS replay_inputs(id INTEGER PRIMARY KEY CHECK(id=1), config BLOB);
+-- Admission publishes the receipt and its evaluation_counts deltas together.
 CREATE TABLE IF NOT EXISTS proposals_seen(id TEXT PRIMARY KEY, digest TEXT, failed BLOB);
 CREATE TABLE IF NOT EXISTS evaluation_counts(key TEXT PRIMARY KEY, n INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS comparison_log(key TEXT PRIMARY KEY,data BLOB);
@@ -111,11 +115,25 @@ CREATE INDEX IF NOT EXISTS delivery_age ON visible_order(born);
 CREATE TABLE IF NOT EXISTS visible_load(id INTEGER PRIMARY KEY CHECK(id=1), n INTEGER, bytes INTEGER);
 INSERT OR IGNORE INTO visible_load VALUES(1,0,0);
 CREATE TRIGGER IF NOT EXISTS reserve_delivery AFTER INSERT ON visible_order BEGIN
+  INSERT INTO continuation_checks VALUES(5,new.seq,0,
+    oeis_continuation(5,new.seq,new.work,new.request,new.delta,new.slot,new.born));
   UPDATE visible_load SET n=n+1,bytes=bytes+length(new.request)+coalesce(length(new.delta),0);
 END;
 CREATE TRIGGER IF NOT EXISTS update_delivery AFTER UPDATE OF delta ON visible_order BEGIN
+  -- Earlier unreserved deliveries may complete a NULL delta by direct update.
+  UPDATE continuation_checks SET value=oeis_continuation(5,new.seq,new.work,new.request,new.delta,new.slot,new.born)
+    WHERE kind=5 AND key=new.seq AND part=0 AND old.delta IS NULL AND old.work IS NULL;
   UPDATE visible_load SET bytes=bytes+coalesce(length(new.delta),0)-coalesce(length(old.delta),0);
 END;
 CREATE TRIGGER IF NOT EXISTS release_delivery AFTER DELETE ON visible_order BEGIN
+  -- Only a consumer or an explicit reservation cancellation may retire
+  -- the check. A missing row must leave evidence of the lost delivery.
   UPDATE visible_load SET n=n-1,bytes=bytes-length(old.request)-coalesce(length(old.delta),0);
+END;
+
+
+CREATE TRIGGER IF NOT EXISTS forget_continuation AFTER DELETE ON work_items BEGIN
+    -- The owner explicitly retires the work identity and outstanding
+    -- gaps after settlement. Only the subordinate pages and load cascade.
+    DELETE FROM continuation_checks WHERE kind IN (2,3) AND key=old.id;
 END;
