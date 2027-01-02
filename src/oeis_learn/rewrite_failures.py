@@ -13,7 +13,7 @@ from contextlib import ExitStack, closing
 from pathlib import Path
 
 from . import compact, qualification
-from .rewrite_metrics import FAILURES, failure_reason
+from .rewrite_metrics import FAILURES, IMPACTS, failure_reason
 
 FORMAT = "oeis-rewrite-failures/v1"
 
@@ -198,7 +198,7 @@ def full_replay(row, witness=None):
     if not evidence.get("complete", True) and witness == evidence.get("first_difference"):
         expected = "rejected"
     if any(item["first"] == witness for kind, item in evidence.get("effects", {}).items()
-           if kind in ("invalid_change", "numeric_disagreement")):
+           if kind in IMPACTS["semantic"]):
         expected = "rejected"
     if observed["disposition"] != expected or observed["first_difference"] != [left, right]:
         raise ValueError("could not reproduce archived comparison")
@@ -447,7 +447,7 @@ def _revoke(session, row):
     # A resource loss still rejects this selection. A later wrong integer
     # takes precedence even if the first difference was an exhausted call.
     effects = row["evidence"].get("effects", {})
-    for kind in ("numeric_disagreement", "invalid_change"):
+    for kind in IMPACTS["semantic"]:
         if kind in effects:
             witness = effects[kind]["first"]
             observed = full_replay(row, witness)
@@ -461,6 +461,18 @@ def _revoke(session, row):
     trace = sorted(set(row["replay"]["trace"]))
     if not trace or not set(trace) <= set(row["rules"]):
         raise ValueError("invalid rejection trace")
+    from . import rewrite
+    if version == rewrite.TRIAL_VERSION:
+        # Do not let a malformed trial witness disable an unrelated version
+        # or attribute its finding to a different binding.
+        from . import _native, evidence
+        replay = row["replay"]
+        original = replay["original"]
+        frozen = evidence.frozen_binding(original, _native.guest_bytes())
+        if (rewrite.rule_version(row["rules"]) != version or replay.get("preconditions") != dict(
+                assignment=original["assignment"], rules=original["executable"]["rules"],
+                original=_native.identity_digest(frozen))):
+            raise ValueError("incompatible rejection preconditions")
     with compact.publication_transaction(db):
         changed = db.executemany("INSERT OR IGNORE INTO rewrite_revocations VALUES(?,?,?)",
                                  ((version, rule, row["key"]) for rule in trace))

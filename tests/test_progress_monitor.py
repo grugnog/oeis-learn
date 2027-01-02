@@ -446,3 +446,81 @@ def test_detailed_worker_display_reads_current_and_historical_reports():
     old = render({"worker_handoffs": dict(report, cap=4)})
     assert old == [lines[0] + "   ·   cross cap 4", *lines[1:]]
     assert not render({})
+
+
+def test_live_service_moves_and_waiters_use_comparable_observations():
+    from oeis_learn.discovery_windows import verification_window
+
+    old = original_sample(1)
+    new = original_sample(61)
+    for row, increase in ((old, 0), (new, 2)):
+        row["worker_scaling"] = dict(policy="continuing/v1", split=[2, 5 - increase, 2 + increase],
+                                     budget=9, ceiling=16, windows=[dict(reason="transfer")],
+                                     events={"transfer": increase})
+        row["verification"].update(screen_owners=1+increase, screen_attachments=7+increase, origin_jobs=1,
+                                    check_claims=2+increase, oldest_claims=2, charged_ns=increase*10**9,
+                                    claims=15+increase, claim_session=1, empty_claims=increase,
+                                    empty_claim_ns=increase*10**6,
+                                    pending_screen_waiters=3-increase, pending_recipients=5,
+                                    assigned_recipients=2, leased_peers=1, recipient_wait_ticks=17)
+        row["training_metrics"] = dict(optimizer_steps=3+increase, rotation_opportunities=1+increase)
+    new["learning_exposure"] = {"opening": dict(offered=3, sampled=2, used=2, recurrent=1)}
+    frame = runpy.run_path(str(SCRIPTS / "monitor-progress.py"))["frame"]
+    result = "\n".join(frame(old, old, new, 0, False))
+    for text in ("2/3/4", "2 transfers", "Screen owners +2", "attachments +2", "extra origin jobs +0",
+                 "Visible waiters 1", "charged 2.00 worker-s", "recipient 17 ticks", "Learning updates 2",
+                 "backlog opportunities 2", "Learning opening", "1 recurrent", "2 empty polls in 0.002s"):
+        assert text in result
+    assert verification_window(old, new)["pending_screen_waiters"] == -2
+    new["verification"]["claim_session"] = 2
+    assert "empty_claims" not in verification_window(old, new)
+    earlier = original_sample(1)
+    legacy = "\n".join(frame(earlier, earlier, new, 0, False))
+    assert "Screen owners +" not in legacy and "charged " not in legacy
+
+
+def test_actions_follow_live_pressure_and_do_not_infer_blockers_from_old_totals():
+    from oeis_learn.discovery_windows import next_actions
+
+    row = original_sample(80)
+    row["verification"].update(fuel_exhausted=20, pressure_events=70, worker_failure=8, stale=12)
+    assert not list(next_actions(row))
+    row["verification"].update(pending_unavailable=2, pending_stale=1, pending_fuel_exhausted=5,
+                               pending_memory_exhausted=2, pending_worker_failure=4, pending_interrupted=1,
+                               pending_storage_pressure=1, pending_screen_waiters=5)
+    row.update(waiting_fits=4, intake_wait="solver", reviews=[{"state": "paused"}])
+    notes = list(next_actions(row))
+    assert len(notes) == 7
+    assert any("pinned source" in s and "--retry-verification" in s for s in notes)
+    for action in ("--extra-fuel-tiers", "Check failures", "Free disk", "owning screen",
+                   "solver", "Resume the review"):
+        assert any(action in s for s in notes)
+    row["next_actions"] = notes
+    screen = runpy.run_path(str(SCRIPTS / "monitor-progress.py"))["frame"]
+    narrow = screen(row, row, row, 0, False, width=46)
+    assert all(len(s) <= 46 for s in narrow)
+    assert "--retry-verification" in " ".join(narrow)
+
+
+def test_five_band_minute_reports_keep_grants_and_spend_separate_across_recovery(monkeypatch):
+    script = runpy.run_path(str(SCRIPTS / "monitor-progress.py"))
+    reports = []
+    for elapsed, session, spend in ((0, 1, 1), (59, 1, 80), (60, 1, 81), (100, 2, 300), (160, 2, 350)):
+        sample = original_sample(elapsed)
+        sample["verification"].update(fuel=spend, tier_64000000=spend // 10, first_historical=2,
+                                      pending_executions=7, ready_executions=1, improvement=5, repeat=20)
+        sample["worker_occupancy"] = dict(session_start_ns=session, pools={})
+        sample.update(model_version=11, save_generation=session, fast_workers=2, solver_workers=2, check_workers=1)
+        reports.append(sample)
+    monitor = script["monitor"]
+    monkeypatch.setitem(monitor.__globals__, "read_stream", lambda *_: map(json.dumps, reports))
+    out = io.StringIO()
+    monitor(None, out)
+    first, minute, restart, end = out.getvalue().split("OEIS discovery")[1:]
+    assert "Fuel spent" not in first and "Fuel spent" not in restart
+    assert "Fuel spent 80 this window" in minute and "8 at 64,000,000" in minute
+    assert "Fuel spent 50 this window" in end and "350 total" in end
+    for key in ("20–99 terms", "100–999 terms", "1,000–9,999 terms", "10,000–99,999 terms",
+                "100,000+ terms", "First current IDs", "First historical IDs", "Improvements",
+                "Repeat links", "G2", "model 11", "Active executions 7", "Fixed workers 2/2/1"):
+        assert key in end

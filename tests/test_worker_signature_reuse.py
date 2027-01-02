@@ -57,6 +57,9 @@ def test_worker_reuses_pass_after_restart_without_duplicate_training(catalog, tm
     state = tmp_path / "state"
     for number in range(2):
         with Run(root, state, "cpu", solver_workers=1, check_workers=1) as run:
+            # Force a second worker visit to exercise the persisted worker
+            # cache. The ordinary shared screen satisfies this before dispatch.
+            run.archive.share_screens = False
             run.submit(json.loads(run.reader.prompt(ENTRY)), "(program (return $index))")
             drain_run(run, learn=False)
             assert len(run.archive.examples[ENTRY]) == 1

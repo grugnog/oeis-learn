@@ -420,7 +420,63 @@ fn compare_all_original_pairs_beyond_qualification_and_the_old_cap() {
     mismatch.executable.rules.fuel += 1;
     let original = build(candidate, vec![]);
     assert!(FullWindow::new(&mut rt, source, &original, &mismatch, "same", vec![]).is_err());
+    // A paired higher allowance is an independent diagnostic. It cannot
+    // complete the smaller window or replace its first observation.
+    let mut budgeted = |fuel| {
+        let source = catalog
+            .published_source(&prompt.entry, &prompt.terms)
+            .unwrap();
+        let mut a = build(branch, vec!["0".into(), "-7".into()]);
+        let mut b = build(candidate, vec![]);
+        for side in [&mut a, &mut b] {
+            side.executable.rules.fuel = fuel;
+        }
+        FullWindow::new(&mut rt, source, &a, &b, "paired", vec![]).unwrap()
+    };
+    let mut low = budgeted(1);
+    let off = low.advance(3).unwrap();
+    assert_eq!(
+        (off.complete, off.disposition.as_str()),
+        (false, "inconclusive")
+    );
+    assert_eq!(off.effects["dual_fuel"].count, 3);
+    let cursor = low.checkpoint().unwrap();
+    let mut high = budgeted(16_000_000);
+    assert!(high.restore(&cursor).is_err());
+    let early = high.advance(3).unwrap();
+    assert_eq!(early.first_difference.as_ref().unwrap().ordinal, 1);
+    assert!(!early.complete);
+    let completed = high.advance(10005).unwrap();
+    assert_eq!(
+        (completed.published, completed.disposition.as_str()),
+        (10005, "rejected")
+    );
+    assert_eq!(completed.effects["numeric_disagreement"].count, 1);
+    assert_eq!(low.checkpoint().unwrap(), cursor);
+    let exhausted = low.advance(10005).unwrap();
+    assert_eq!(exhausted.effects["dual_fuel"].count, 10005);
+    assert_eq!(exhausted.disposition, "inconclusive");
     fs::write(root.join("original"), b"0 1\n").unwrap();
     assert!(work.advance(100).is_err());
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn pair_effects_separate_hidden_results_from_invalid_changes_and_lost_returns() {
+    use oeis_core::comparison::{impact, Impact::*};
+    for (a, b, kind) in [
+        ("fuel_exhausted", "value", Recovered),
+        ("value", "memory_exhausted", Lost),
+        ("fuel_exhausted", "memory_exhausted", DualExhaustion),
+        ("invalid_operation", "memory_exhausted", Hidden),
+        ("fuel_exhausted", "invalid_operation", Hidden),
+        ("invalid_operation", "value", Semantic),
+        ("worker_failure", "value", Interrupted),
+    ] {
+        assert_eq!(impact(&outcome("0", a), &outcome("0", b)), kind);
+    }
+    assert_eq!(
+        impact(&outcome("0", "value"), &outcome("0", "value")),
+        Equal
+    );
 }

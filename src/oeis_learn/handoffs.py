@@ -33,6 +33,7 @@ class Handoffs:
         self.window_latencies = defaultdict(lambda: deque(maxlen=4096))
         self.ready = {}
         self.busy = {}
+        self.sizes = None
         self.eligible_since = {}
 
     def latency(self, stage, name, ns):
@@ -97,8 +98,13 @@ class Handoffs:
         else:
             self.counts["queue_stamps_dropped"] += 1
 
-    def transition(self, pool):
-        now = monotonic_ns()
+    def transition(self, pool, *, now=None):
+        now = monotonic_ns() if now is None else now
+        vacant = getattr(pool, "_vacant", ())
+        sizes = Counter(s.lane for i, s in enumerate(pool.slots) if i not in vacant)
+        for lane, seats in (sizes if self.sizes is None else self.sizes).items():
+            self.counts[f"{lane}.capacity_ns"] += seats * (now - self.last)
+        self.sizes = sizes
         for stage, slots in self.ready.items():
             self.counts[f"{stage}.eligible_slot_ns"] += slots * (now - self.last)
         for stage, slots in self.busy.items():
@@ -191,7 +197,6 @@ class Handoffs:
             return
         self.baseline[f"{stage}.service_ns"] += sign * remaining
         lane = LANES[stage]
-        position = list(POOLS).index(lane)
         for row in reversed(self.windows):
             if row["pool"] != lane:
                 continue
@@ -199,7 +204,7 @@ class Handoffs:
             overlap = min(remaining, duration)
             service = round(row["busy_worker_s"] * 1e9) + sign * overlap
             row["busy_worker_s"] = service / 1e9
-            capacity = row["split"][position] * duration
+            capacity = round(row["capacity_worker_s"] * 1e9)
             row["busy"] = service / capacity if capacity else None
             remaining -= overlap
             if not remaining:
@@ -225,6 +230,7 @@ class Handoffs:
             def total(key):
                 return sum(counts[f"{stage}.{key}"] for stage in stages)
             busy = total("service_ns") / 1e9
+            capacity = counts[f"{lane}.capacity_ns"] / 1e9
             queued = sum(depths.get(stage, 0) for stage in stages)
             assigned = sum(len(s.active) for s in pool.slots if s.lane == lane)
             oldest = min((t for (s, _), t in self.enqueued.items() if s in stages), default=None)
@@ -232,7 +238,8 @@ class Handoffs:
             pools[lane] = dict(seconds=seconds, queue_end=queued, pending=assigned + queued,
                 recoverable_pending=assigned + queued,
                 arrivals=total("arrived"), completed=total("completed"), deferrals=counts[f"{lane}.deferrals"],
-                busy_worker_s=busy, busy=busy / (sizes[lane] * seconds) if sizes[lane] and seconds else None,
+                capacity_worker_s=capacity, busy_worker_s=busy, busy=busy / capacity if capacity else None,
+                p95_collection_ms=percentile(samples[lane, "collection_ns"], .95),
                 assigned_worker_s=total("busy_slot_ns") / 1e9, handler_delay_s=total("collection_ns") / 1e9,
                 oldest_wait_ms=(self.last - oldest) / 1e6 if oldest is not None else None,
                 p95_queue_ms=percentile(samples[lane, "queue_ns"], .95),

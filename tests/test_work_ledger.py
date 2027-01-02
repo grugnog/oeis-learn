@@ -37,6 +37,8 @@ def test_older_ledger_rebuilds_only_on_private_copy(catalog, tmp_path, layout):
     # Reproduce the successive ledger layouts while retaining every signed
     # manifest, object, scheduling position and durable byte count.
     with closing(sqlite3.connect(image)) as db, db:
+        from fixtures.recovery_ranges import before_recipient_turns
+        before_recipient_turns(db)
         db.executescript("""
             PRAGMA user_version=0;
             DROP TRIGGER forget_continuation;
@@ -185,6 +187,8 @@ def test_five_check_predecessor_keeps_existing_seals_and_upgrades_only_once(tmp_
         ledger.record_intake(1)
         db.execute("INSERT INTO visible_order(work,request,delta) VALUES('work',x'0102',x'0304')")
         # The previous release had five check kinds and a cascading release.
+        from fixtures.recovery_ranges import before_recipient_turns
+        before_recipient_turns(db)
         db.executescript("""
             PRAGMA user_version=0;
             DELETE FROM continuation_checks WHERE kind>5;
@@ -304,3 +308,267 @@ def test_scheduler_and_outstanding_identities_survive_refused_save(catalog, tmp_
     with CurrentArchive(root, path) as session:
         assert not list(session.deliveries()) and session.claim() is None
         assert session.stats()["new_verdicts"] == 1
+
+
+def test_interruption_preserves_the_waiting_head_and_class_clock():
+    with closing(_native.Store(":memory:")) as db:
+        ledger = WorkLedger(db)
+        for i in range(3):
+            ledger.submit(str(i), b"v", [(0, 100)], queue="check")
+        for failure in (ledger.interrupt, lambda _: ledger.recover()):
+            head = ledger.claim("old")
+            assert head.work_id == "0"
+            before = ledger._clock()
+            failure(head)
+            assert ledger._clock()[1] == before[1]
+        assert ledger.claim("new").work_id == "0"
+
+
+def test_oldest_recipient_reaches_unopened_pages_and_survives_recovery(catalog, tmp_path):
+    from fixtures.admission import proposal
+    from fixtures.drivers import advance_check, drain_checks, FittedReplay
+
+    entries = [f"A{i:06}" for i in range(1, 67)]
+    data = {e: [(i, i) for i in range(512 if n < 64 else 24)] for n, e in enumerate(entries)}
+    root = catalog(data)
+    state = tmp_path / "pages"
+    with FittedReplay(root, state, slice_limit=24) as arc:
+        arc.enqueue([proposal()])
+        while not arc.db.execute("SELECT 1 FROM work_items WHERE queue='check'").fetchone():
+            assert advance_check(arc)
+        assert advance_check(arc)
+        assert not arc.publisher.training().entry_ids
+        selected = arc.claim()
+        assert selected.queue == "check"
+        arc.save({})
+    with FittedReplay(root, state, restore=True, slice_limit=24) as arc:
+        # The second page is older than the 64 served continuations.
+        for _ in range(2):
+            assert advance_check(arc)
+            if arc.publisher.training().entry_ids:
+                break
+        assert arc.publisher.training().entry_ids == entries[64:]
+        assert arc.ledger.pending() == 1
+        drain_checks(arc)
+        assert arc.publisher.training().entry_ids == entries
+        arc.db.verify_ledger()
+
+
+def test_v1_upgrade_checks_source_and_requires_private_explicit_install(tmp_path):
+    from fixtures.recovery_ranges import before_recipient_turns
+
+    path = tmp_path / "v1"
+    with closing(_native.Store(":memory:")) as db:
+        ledger = WorkLedger(db)
+        ledger.submit("unverified", b"binding", [(0, 60)], queue="check")
+        ledger.claim("old")
+        before_recipient_turns(db)
+        db.execute("PRAGMA user_version=0x4f450001")
+        db.execute("DELETE FROM continuation_checks WHERE kind>=9")
+        digest = hashlib.sha256()
+        for row in db.execute("""SELECT type,name,tbl_name,sql FROM sqlite_schema
+                WHERE tbl_name IN ('work_items','work_gaps','work_load','work_pages','work_objects',
+                    'work_clock','work_flow','work_intake','work_repair','visible_order',
+                    'visible_load','continuation_checks') ORDER BY type,name"""):
+            digest.update(len(row).to_bytes(8, "little"))
+            for value in row:
+                if value is None:
+                    digest.update(b"n")
+                else:
+                    blob = value.encode()
+                    digest.update(b"s" + len(blob).to_bytes(8, "little") + blob)
+        db.execute("INSERT INTO continuation_checks VALUES(9,1,0,?)", (digest.digest(),))
+        db.backup_to(path)
+    original = path.read_bytes()
+    tail = tmp_path / "current.sqlite"
+    with (closing(_native.Store(path, readonly=True, immutable=True)) as before,
+          closing(_native.Store(tail, restore=True)) as after):
+        before.verify_ledger()
+        with pytest.raises(ValueError, match="explicit consolidation"):
+            after.restore_from(before)
+        tail.write_bytes(b"unrelated")
+        with pytest.raises(ValueError, match="unused private"):
+            after.restore_from(before, consolidate=True)
+        assert tail.read_bytes() == b"unrelated"
+        tail.unlink()
+        after.restore_from(before, consolidate=True)
+        after.verify_ledger()
+        assert after.execute("PRAGMA user_version").fetchone() == (0x4f450002,)
+        assert list(after.execute("SELECT * FROM work_clock")) == list(before.execute("SELECT * FROM work_clock"))
+        assert WorkLedger(after).recover() == 1
+        after.verify_ledger()
+    assert original == path.read_bytes()
+
+
+def _recipient_work(db):
+    from oeis_learn.compact import current_schema
+
+    ledger = WorkLedger(db)
+    current_schema(db, "fixture", 1)
+    ledger._limits.service_start(db)
+
+    def submit(key, entries):
+        ledger.submit(key, b"binding", [(0, 1000)], queue="check")
+        pages = [(i, [entry]) for i, entry in enumerate(entries)]
+        ledger.update_load(key, [(i, b"page") for i, _ in pages], [], [], len(entries), 0, "{}")
+        ledger._limits.service_open(db, key, key, False, pages, [])
+    return ledger, submit
+
+
+def test_successful_claim_rotation_across_programs_mixed_classes_and_hot_siblings():
+    with closing(_native.Store(":memory:")) as db:
+        ledger, submit = _recipient_work(db)
+        classes = ["fresh", "group", "check", "rare", "maintenance"]
+        for queue in classes:
+            if queue != "check":
+                ledger.submit(queue, b"binding", [(0, 1000)], queue=queue)
+        ledger.submit("audit", b"binding", [(0, 1000)], queue="rare")
+        ledger._limits.service_open(db, "audit", "audit", True, [], [])
+        db.executescript("""CREATE TABLE review_runnable(id TEXT,work TEXT PRIMARY KEY);
+                            INSERT INTO review_runnable VALUES('enabled','maintenance');""")
+        # Every sixth oldest choice is independent of the priority index.
+        # The first 9 recipients of this one evaluation precede the flood.
+        entries = [f"A{i:06d}" for i in range(1, 10)]
+        submit("a", entries)
+        served, rare = set(), []
+        for turn in range(6 * (len(entries) + 5)):
+            submit(f"new{turn:04}", ["A000027"])
+            lease = ledger.claim("turn", review=True)
+            if turn % 6 < 5:
+                assert lease.queue == classes[turn % 6]
+            if turn % 6 == 3:
+                rare.append(lease.work_id)
+            if lease.queue == "check":
+                entry, = db.execute("SELECT entry FROM service_assignment WHERE work=?", (lease.work_id,)).fetchone()
+                served.add(entry)
+                ledger._limits.service_commit(db, lease, 101, [entry], [], [(entry, 1, 1000, b"partial")])
+            ledger.yield_work(lease, cursor=lease.cursor + 1)
+        assert rare == ["rare", "audit"] * 7 and served.issuperset(entries)
+        db.verify_ledger()
+
+
+def test_small_budget_keeps_open_pages_moving_without_stealing_other_owners_turns():
+    with closing(_native.Store(":memory:")) as db:
+        ledger, submit = _recipient_work(db)
+        ledger.max_bytes = 64 << 10
+        submit("a", ["A000001", "A000002"])
+        submit("b", ["A000003"])
+        # A's first page has a live cursor. Its unopened page cannot
+        # lend its earlier age to that cursor ahead of B.
+        for key, entry in (("a", "A000001"), ("b", "A000003"), ("a", "A000001")):
+            lease = ledger.claim("turn")
+            assert lease.work_id == key
+            assert db.execute("SELECT entry FROM service_assignment").fetchall() == [(entry,)]
+            depth = lease.cursor + 1
+            ledger._limits.service_commit(db, lease, 101, [entry], [], [(entry, depth, 1000, b"partial")])
+            ledger.yield_work(lease, cursor=depth)
+        ledger.max_bytes = 1 << 20
+        # Releasing pressure makes the deferred page immediately eligible
+        # at its original age.
+        lease = ledger.claim("turn")
+        assert lease.work_id == "a"
+        assert db.execute("SELECT entry FROM service_assignment").fetchall() == [("A000002",)]
+        db.verify_ledger()
+
+
+def test_joint_interval_uses_one_charge_and_exact_fenced_recipient_set():
+    with closing(_native.Store(":memory:")) as db:
+        ledger, _ = _recipient_work(db)
+        ledger.submit("joint", b"binding", [(0, 100)], queue="check")
+        ledger.update_load("joint", [(0, b"membership")], [], [], 3, 0, "{}")
+        entries = ["a", "b", "c"]
+        ledger._limits.service_open(db, "joint", "candidate", False, [(0, entries)], [])
+        lease = ledger.claim("one")
+        pending = [(e, int(e != "c"), 100, b"position") for e in entries]
+        ledger.interrupt(lease)
+        replacement = ledger.claim("two")
+        with pytest.raises(_native.StaleLease):
+            ledger._limits.service_commit(db, lease, 7, entries, [], pending)
+        ledger._limits.service_commit(db, replacement, 7, ["b", "a", "a"], [], pending)
+        ledger.yield_work(replacement, cursor=1)
+        assert list(db.execute("SELECT entry,charged_ns FROM service_effort ORDER BY entry")) == [("a", 4), ("b", 3)]
+        assert db.execute("SELECT charged_ns FROM service_clock").fetchone() == (7,)
+        db.verify_ledger()
+        # Prioritize the equal-depth beneficiary with less effort, then
+        # give the next reclaimed oldest turn to the untouched recipient.
+        selected = "SELECT entry FROM service_assignment WHERE decision IS NOT NULL"
+        lease = ledger.claim("three")
+        assert db.execute(selected).fetchone() == ("b",)
+        ledger.interrupt(lease)
+        lease = ledger.claim("four")
+        assert db.execute(selected).fetchone() == ("c",)
+        for change in (
+            "UPDATE service_assignment SET decision='{}'",
+            "UPDATE service_effort SET turns=100",
+            "UPDATE service_recipient SET depth=42",
+            "UPDATE service_clock SET oldest=0",
+            "DELETE FROM service_work",
+        ):
+            db.execute("SAVEPOINT damage")
+            db.execute(change)
+            with pytest.raises(ValueError, match="continuation"):
+                db.verify_ledger()
+            db.execute("ROLLBACK TO damage")
+            db.execute("RELEASE damage")
+        ledger.finish(lease)
+        db.verify_ledger()
+
+
+def test_ordered_prior_index_skips_own_aliases_and_repairs_without_rebuilding_work():
+    with closing(_native.Store(":memory:")) as db:
+        ledger, submit = _recipient_work(db)
+        submit("candidate", ["A"])
+        db.execute("INSERT INTO recipient_sources VALUES('A','prompt','src')")
+        for key, binding, depth in (("candidate", "mine", 90), ("alias", "mine", 89),
+                                    ("long", "other", 77), ("short", "different", 20)):
+            db.execute("INSERT INTO fitted_evaluations VALUES(?, 'rev', ?, '[]', ?, 't')",
+                       (key, json.dumps(["snapshot", "ordinary", [], "split"]),
+                        json.dumps(dict(structure=binding, assignment=[]))))
+            db.execute("INSERT INTO fitted_proposals VALUES(?,?,'{}')", (key, key))
+            result = dict(source_id="src", matched=depth, coverage=dict(count=120, verified_end=True))
+            db.execute("INSERT INTO recipient_verdicts VALUES(?,?,'A',?,?,'')",
+                       (key, key, key, json.dumps(result)))
+
+        def select():
+            lease = ledger.claim("reader")
+            decision, = db.execute("SELECT decision FROM service_assignment").fetchone()
+            ledger.interrupt(lease)
+            return json.loads(decision)["priority"]["prior"]
+
+        assert select() == {"Known": dict(matched=77, extent=120, contributor="long")}
+        assert db.execute("SELECT leader,alternate FROM service_leaders").fetchone() == ("candidate", "long")
+        db.execute("INSERT INTO membership_events VALUES('long','withdrawal','long',1)")
+        assert select()["Known"]["contributor"] == "short"
+        db.execute("UPDATE recipient_sources SET source='changed'")
+        assert select() == "Unknown"
+        db.execute("UPDATE recipient_sources SET source='src'")
+        assert select()["Known"]["matched"] == 20
+        plan = list(db.execute("""EXPLAIN QUERY PLAN SELECT id FROM recipient_verdicts
+            WHERE entry='A' ORDER BY json_extract(result,'$.matched') DESC,evaluation LIMIT 1"""))
+        assert any("service_best" in row[-1] for row in plan)
+        assert not any("TEMP B-TREE" in row[-1] for row in plan)
+        db.verify_ledger()
+
+
+def test_tied_claims_spread_ownership_but_do_not_idle_when_one_sequence_can_run():
+    with closing(_native.Store(":memory:")) as db:
+        ledger, submit = _recipient_work(db)
+        for work in ("one", "two", "three"):
+            submit(work, ["A000027"])
+        for worker in range(3):
+            lease = ledger.claim(str(worker))
+            selected, = db.execute("SELECT decision FROM service_assignment WHERE work=?", (lease.work_id,)).fetchone()
+            assert json.loads(selected)["owners"] == worker
+        assert ledger.claim("no room") is None and ledger._clock()[1] == 3
+        assert ledger.recover() == 3
+        assert db.execute("SELECT count(*) FROM service_assignment").fetchone() == (0,)
+        # Advance the three unfilled class slots without losing the original
+        # age. Then offer an unclaimed peer next to a third hot execution.
+        for _ in range(3):
+            ledger.interrupt(ledger.claim("lost"))
+        submit("peer", ["A001477"])
+        assert ledger.claim("first").work_id == "one"
+        assert ledger.claim("second").work_id == "two"
+        assert ledger.claim("third").work_id == "peer"
+        assert ledger.claim("borrow").work_id == "three"
+        db.verify_ledger()

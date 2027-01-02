@@ -651,6 +651,40 @@ impl ExecutionOwner {
         result
     }
 
+    /// Query a sealed page under its exact binding claim. A lookup-only
+    /// miss never creates a call, including on damaged or evicted pages.
+    pub(super) fn page_answer(
+        &self,
+        ledger: &mut Ledger,
+        index: &str,
+        base: u64,
+        limit: u64,
+        lower: bool,
+    ) -> Option<(u64, Execution)> {
+        let pages = ledger.pages.as_mut()?;
+        if ledger.page_error.is_none() {
+            ledger.page_error = pages.load(index).err();
+        }
+        if ledger.page_error.is_some() {
+            return None;
+        }
+        let key = (index.to_owned(), limit);
+        if let Some(answer) = pages.answers.get(&key) {
+            return Some((limit, answer.clone()));
+        }
+        if lower && limit > base {
+            return pages
+                .answers
+                .range((index.to_owned(), base)..key)
+                .find(|((_, f), a)| {
+                    super::budget::valid_limit(base, *f)
+                        && matches!(a.outcome.as_str(), "value" | "invalid_operation")
+                })
+                .map(|((_, f), a)| (*f, a.clone()));
+        }
+        None
+    }
+
     pub(super) fn invoke(
         &self,
         ledger: &mut Ledger,
@@ -706,6 +740,15 @@ impl ExecutionOwner {
     pub(crate) fn compare(&self, index: &str, accounting: &Self) -> Execution {
         let (answer, used, called) = self.auxiliary(index);
         let mut ledger = accounting.ledger.lock().unwrap();
+        if called {
+            ledger.trace_call(
+                self.identity(),
+                &answer,
+                self.base_fuel(),
+                used,
+                Some("comparison"),
+            );
+        }
         ledger.stats.comparison_calls += u64::from(called);
         ledger.stats.comparison_fuel = ledger.stats.comparison_fuel.saturating_add(used);
         answer
@@ -713,7 +756,16 @@ impl ExecutionOwner {
 
     #[cfg(feature = "pyo3")]
     pub(crate) fn predict(&self, index: &str) -> (Execution, bool) {
-        let (answer, _, called) = self.auxiliary(index);
+        let (answer, used, called) = self.auxiliary(index);
+        if called {
+            self.ledger.lock().unwrap().trace_call(
+                self.identity(),
+                &answer,
+                self.base_fuel(),
+                used,
+                Some("extension"),
+            );
+        }
         (answer, called)
     }
 }

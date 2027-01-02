@@ -299,3 +299,27 @@ def test_owner_fanout_cost_is_linear_across_groups(installed):
             db.set_progress_handler(None, 0)
             assert not last or steps < 5*last
             previous = size
+
+
+def test_stopped_installed_pairs_account_for_each_request(installed, tmp_path):
+    from oeis_learn import consolidate
+    from oeis_learn.run import Run
+    from fixtures.drivers import next_page, drain_run
+
+    original, clone = tmp_path/"source", tmp_path/"private"
+    shutil.copytree(installed.path, original)
+    with Run(installed.target, original, "cpu") as run:
+        run.submit(next_page(run)[0], "(program (return $index))")
+        drain_run(run)
+        run.save()
+        version = run.writer.version
+    before = consolidate.study(original, installed.target)
+    prepared = consolidate.study(original, installed.target, clone, before["digest"])
+    assert prepared["operation"] == "prepared"
+    from qualification_replay import verify_routes
+    verify_routes(original, clone, prepared)
+    with Run(installed.target, clone, "cpu") as live:
+        assert live.writer.version == version
+        assert live.archive.generation == prepared["generations"][0]["generation"]
+        drain_run(live)
+    assert consolidate.study(original, installed.target)["digest"] == before["digest"]

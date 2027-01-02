@@ -52,21 +52,29 @@ def _dispatch(argv):
         command.add_argument("--state", required=True)
         if name in ("run", "replay"):
             command.add_argument("--catalog", required=True)
+        if name == "status":
+            command.description = ("Read the last completed save. New summaries include verification, "
+                                   "worker capacity and next actions for blocked work.")
         if name == "run":
+            command.description = ("Submit new fits directly by default. Pending comparisons keep their "
+                                   "recorded policy. Inspect progress with scripts/monitor-progress.py.")
             command.add_argument("--maintenance", choices=("off", "follow"),
                                  help="new runs default to off, resume keeps the saved policy")
             command.add_argument("--retry-verification", action="store_true",
-                                 help="retry suspended work once after repairing pinned inputs")
+                                 help="retry opening suspensions once after repairing sources or storage")
             command.add_argument("--extra-fuel-tiers", type=int, choices=range(4), default=0,
-                                 help="retry suspended work with this many extra fourfold tiers")
+                                 help="retry opening suspensions once with N additional fourfold fuel tiers")
             command.add_argument("--drain", action="store_true",
                                  help="settle outstanding work without submitting new pages, save and exit")
             command.add_argument("--review-workers", type=positive_integer)
             command.add_argument("--review-bytes", type=positive_integer)
             command.add_argument("--archive-transfer", action="store_true", default=None,
                                  help="enable verified donor edits on a new run, preserved on resume")
-            command.add_argument("--compare-rewrites", action="store_true",
-                                 help="extend paired testing to full origin files on visible misses")
+            checks = command.add_mutually_exclusive_group()
+            checks.add_argument("--guard-rewrites", action="store_true",
+                                help="compare visible executions and run full comparisons on matches")
+            checks.add_argument("--compare-rewrites", action="store_true",
+                                help="also compare full origin files on visible misses")
             command.add_argument("--device", choices=("cpu", "hip"), required=True)
             command.add_argument("--writer-backend", choices=("reference", "device"), default="reference",
                                  help="select the reference writer or request the HIP writer")
@@ -91,7 +99,8 @@ def _dispatch(argv):
                 help="maximum verified examples per optimizer step, grouped from draws of up to eight (default: %(default)s)",
             )
             command.add_argument("--auto-workers", action=argparse.BooleanOptionalAction,
-                                 help="size the pools at startup (default unless a count is given)")
+                                 help="size pools at startup with up to 16 solvers and 16 checkers. "
+                                      "Any explicit worker count fixes all pool sizes")
             command.add_argument(
                 "--fast-workers", type=positive_integer, metavar="N",
                 help=f"number of CPU processes for fast constant fitting (fixed default: {DEFAULT_FAST_WORKERS})",
@@ -190,7 +199,19 @@ def _dispatch(argv):
     build.add_argument("--config", required=True, help="oeis-corpus/v1 JSON configuration")
     from . import review
     review.register(commands, positive_integer)
+    convert = commands.add_parser("consolidate", help="inspect or prepare a private same-catalog recovery copy")
+    convert.add_argument("--state", required=True)
+    convert.add_argument("--catalog", required=True)
+    choice = convert.add_mutually_exclusive_group(required=True)
+    choice.add_argument("--inspect", action="store_true")
+    choice.add_argument("--destination", metavar="NEW")
+    convert.add_argument("--expect", metavar="DIGEST")
     args = parser.parse_args(argv)
+    if args.command == "consolidate":
+        from . import consolidate
+        if bool(args.destination) != bool(args.expect):
+            parser.error("use --destination and --expect together")
+        return consolidate.command(args)
     if args.command == "history":
         import json
         from .migration_source import history

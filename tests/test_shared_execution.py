@@ -165,3 +165,36 @@ def pressure_replay(root, tmp_path):
     screen(5, "(program (return (int 0)))", "more-pressure")
     cold, _ = screen(6, IDENTITY, "restart")
     assert cold["new_calls"] == first["new_calls"] and cold["survivors"] == first["survivors"]
+
+
+def test_mixed_group_boundaries_preserve_order_and_independent_results(catalog, tmp_path):
+    from fixtures.admission import proposal
+    from fixtures.qualification_cases import entries
+    from oeis_learn.evaluation import CurrentArchive
+    from qualification_replay import replay, effects
+
+    root = catalog(entries())
+    rows = [proposal(i+1, f"(program (return {expr}))", entry=entry)
+            for i, (entry, expr) in enumerate([
+                ("A000001", "$index"), ("A000003", "$index"),
+                ("A000007", "(int 1)"), ("A000001", "(int 1)"),
+                ("A000003", "$index"), ("A000007", "(int 1)")])]
+    results = []
+    for i, (shared, width) in enumerate(((False, 1), (True, 1), (True, 2), (True, 3))):
+        with CurrentArchive(root, tmp_path / f"state{i}") as session:
+            session.guard_rewrites = False
+            session.share_screens = shared
+            observed = []
+            for result in replay(session, [rows[k:k+width] for k in range(0, len(rows), width)]):
+                observed += [(p["cursor"], delta["origins"].get(p["prompt"]["entry"]), delta["survivors"])
+                             for proposals, delta in result for p in proposals]
+            assert session.ledger.pending() == 0
+            assert not session.feedback_ready()
+            assert sorted(p[0] for p in observed) == list(range(1, len(rows)+1))
+            assert list(session.db.execute("SELECT count(*) FROM screen_waiters")) == [(0,)]
+            results.append((sorted(observed), effects(session)))
+            if shared:
+                assert session.stats()["screen_owners"] == 2
+            session.enqueue(rows)
+            assert not list(session.deliveries())
+    assert results == [results[0]] * len(results)

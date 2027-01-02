@@ -621,7 +621,7 @@ def test_current_run_real_fits_optimizer_order_and_pending_recovery(catalog, tmp
     root = catalog({"A000001": [(i, i + (i == 1)) for i in range(40)],
                     "A000002": [(i, i) for i in range(25)], "A000003": [(i, i) for i in range(50)]})
     state = tmp_path / "train"
-    opts = dict(fast_workers=1, solver_workers=1, check_workers=2, archive_transfer=True)
+    opts = dict(fast_workers=1, solver_workers=1, check_workers=2, archive_transfer=True, guard_rewrites=True)
     with Run(root, state, "cpu", seed=123, **opts) as run:
         prompt = json.loads(run.reader.page("", 1))[0]["prompt"]
         for op in attribution.OPERATIONS:

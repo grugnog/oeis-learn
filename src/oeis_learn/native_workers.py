@@ -166,7 +166,12 @@ class Endpoint:
                 identity,
                 time.monotonic_ns() - start if self.probe else 0,
             )
-            batch.append((raw, len(group), wall_ns, fit_ns))
+            deadline = wall_ns
+            if stage == "evaluation" and "lease" in group[0]:
+                deadline = _native.evaluation_watchdog_ns(wall_ns, group[0]["lease"].allowance)
+                if deadline is None:
+                    raise ValueError("invalid evaluation watchdog envelope")
+            batch.append((raw, len(group), deadline, fit_ns))
         # Rejected requests never cross the transport boundary. A disconnect
         # can instead leave an uncertain send, requiring process retirement.
         try:
@@ -315,6 +320,14 @@ class Endpoint:
                     )
                 msg = (*msg[:3], meta)
             self.buffer.append(msg)
+
+    def idle_for_move(self):
+        # Keep trailing notifications on the ordinary collection path.
+        # An outstanding token stays owned until its last batch member.
+        if self.id is None or self.invalid or self.expired:
+            return False
+        self.ingest(self.io.collect(self.id))
+        return not self.buffer and not self.requests and self.started is None and self.is_alive()
 
     def get_nowait(self):
         if not self.buffer and self.id is not None:

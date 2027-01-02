@@ -46,6 +46,10 @@ struct Check {
     weight: Box<RawValue>,
     retries: Vec<Retry>,
     #[serde(default)]
+    grants: Vec<runtime::GrantRun>,
+    #[serde(default)]
+    inherited: Option<usize>,
+    #[serde(default)]
     sparse: Vec<Value>,
     #[serde(default)]
     allowance: u64,
@@ -82,7 +86,7 @@ impl Check {
         prompt: &[(String, String)],
         revision: &str,
         fuel: u64,
-        tiers: bool,
+        mode: &Value,
     ) -> Result<(), String> {
         let c = &self.coverage;
         let (n, k, h, v) = (
@@ -163,7 +167,9 @@ impl Check {
             let index = decimal(p, "index")?;
             decimal(p, "expected")?;
             if p.as_object().is_none_or(|m| {
-                m.len() != 6 || !m.contains_key("error") || !m.contains_key("actual")
+                m.len() != 6 + usize::from(m.contains_key("issue"))
+                    || !m.contains_key("error")
+                    || !m.contains_key("actual")
             }) || !(1..c.count).contains(&ordinal)
                 || probes.insert(ordinal, index).is_some()
                 || p["matched"].as_bool() != Some(p["expected"] == p["actual"])
@@ -200,6 +206,8 @@ impl Check {
         {
             return Err(INVALID.into());
         }
+        let raised = *mode == score::checks::PREFIX_FUEL_V2;
+        let tiers = raised || *mode == score::checks::PREFIX_FUEL;
         let mut previous = 0;
         let retry = "inconsistent execution retry range";
         if self.allowance > 3 {
@@ -238,8 +246,115 @@ impl Check {
             }
             previous = r.end;
         }
+        self.validate_grants(fuel, mode, previous)
+    }
+
+    fn validate_grants(&self, fuel: u64, mode: &Value, previous: u64) -> Result<(), String> {
+        let raised = *mode == score::checks::PREFIX_FUEL_V2;
+        let tiers = raised || *mode == score::checks::PREFIX_FUEL;
+        let n = self.executed;
+        let c = &self.coverage;
+        let invalid = "incomplete or incompatible verification grants";
+        let mut previous_issue = 0;
+        let mut bound = c.count;
+        for sample in &self.sparse {
+            let ordinal = sample["ordinal"].as_u64().ok_or(invalid)?;
+            if ordinal >= bound {
+                return Err(invalid.into());
+            }
+            if sample["matched"] == false
+                && (sample["error"].is_null() || sample["error"] == "invalid_operation")
+            {
+                bound = ordinal;
+            }
+            if let Some(raw) = sample.get("issue") {
+                let issue: runtime::ProbeIssue =
+                    serde_json::from_value(raw.clone()).map_err(|_| "invalid sparse grant")?;
+                if issue.prefix < previous_issue {
+                    return Err(invalid.into());
+                }
+                previous_issue = issue.prefix;
+                if !tiers
+                    || !raised && issue.grant.policy == runtime::GrantPolicy::V2
+                    || self.grants.is_empty()
+                    || !sample["error"].is_null()
+                        && sample["error"] != "invalid_operation"
+                        && issue.fuel != issue.grant.limit
+                {
+                    return Err(invalid.into());
+                }
+                issue.validate(
+                    fuel,
+                    c.verified_end.then_some(c.count as usize),
+                    self.allowance as usize,
+                    ordinal as usize,
+                    self.matched as usize,
+                )?;
+            } else if !self.grants.is_empty()
+                && self.inherited.is_none()
+                && self.grants[0].stepped.is_none()
+            {
+                return Err(invalid.into());
+            }
+        }
+        if self.grants.is_empty() {
+            if raised || self.inherited.is_some() {
+                return Err(invalid.into());
+            }
+            return Ok(());
+        }
+        let mut start = self.inherited.unwrap_or(0);
+        if !tiers || previous > start as u64 || self.inherited == Some(0) {
+            return Err(invalid.into());
+        }
+        let mut activated = false;
+        for run in &self.grants {
+            let terminal = run.end as u64 == n && self.stop_reason == "invalid_operation";
+            if run.start != start
+                || run.stepped.is_some() && start != self.inherited.unwrap_or(0)
+                || run.end <= start
+                || run.end as u64 > n
+                || terminal && run.end - run.start != 1
+            {
+                return Err(invalid.into());
+            }
+            run.validate(
+                fuel,
+                c.verified_end.then_some(c.count as usize),
+                self.allowance as usize,
+                Some(if terminal {
+                    "invalid_operation"
+                } else {
+                    "value"
+                }),
+            )?;
+            for grant in &run.grants {
+                if grant.policy == runtime::GrantPolicy::V2 {
+                    activated = true;
+                } else if activated {
+                    return Err(invalid.into());
+                }
+            }
+            start = run.end;
+        }
+        if start as u64 != n || activated != raised {
+            return Err(invalid.into());
+        }
         Ok(())
     }
+}
+
+/// Recheck this portion independently when decoding a cached or historical
+/// check. The complete page verifier also authenticates its outer seals.
+#[pyo3::pyfunction]
+pub(super) fn verify_grants(data: &str, fuel: u64, mode: &str) -> pyo3::PyResult<()> {
+    use pyo3::exceptions::PyValueError;
+    let check: Check = serde_json::from_str(data)
+        .map_err(|_| PyValueError::new_err("invalid verification grant receipt"))?;
+    let previous = check.retries.last().map_or(0, |r| r.end);
+    check
+        .validate_grants(fuel, &Value::String(mode.into()), previous)
+        .map_err(PyValueError::new_err)
 }
 
 pub(super) struct Proof {
@@ -264,7 +379,6 @@ pub(super) fn prepare(
     inputs: Vec<Input>,
 ) -> Result<Vec<Proof>, String> {
     let original: Value = serde_json::from_str(policy).map_err(|_| INVALID)?;
-    let tiers = original[1] == score::checks::PREFIX_FUEL;
     let fuel_text = fuel.to_string();
     let mut rows = Vec::<Proof>::with_capacity(inputs.len());
     for (entry, prompt, data, observation) in inputs {
@@ -274,7 +388,7 @@ pub(super) fn prepare(
         let terms: Vec<(String, String)> = serde_json::from_str(&prompt).map_err(|_| INVALID)?;
         let visible = identity::prompt(&entry, catalog::VISIBLE_SPLIT, &terms)?;
         let check: Check = serde_json::from_str(&data).map_err(|_| INVALID)?;
-        check.validate(&entry, &terms, revision, fuel, tiers)?;
+        check.validate(&entry, &terms, revision, fuel, &original[1])?;
         let mut ordered: BTreeMap<String, &RawValue> =
             serde_json::from_str(&data).map_err(|_| INVALID)?;
         ordered.remove("coverage_seal");

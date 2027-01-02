@@ -695,7 +695,7 @@ def test_activation_restores_unscheduled_original_repair_once(catalog, tmp_path,
             result["structure"] = "(program (return (int 0)))"
         return json.dumps(result)
 
-    with Run(root, source, "cpu", seed=10, maintenance="off",
+    with Run(root, source, "cpu", seed=10, maintenance="off", guard_rewrites=True,
              fast_workers=1, solver_workers=1, check_workers=1) as run:
         session = run.archive
         fill(session, [(8, ADD)], rules=session.rules)

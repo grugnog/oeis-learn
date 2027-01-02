@@ -45,7 +45,7 @@ def proposal(run, cursor, prompt, origin, model_version, policy, rng_ref, solver
     """A retry at one run position has one ID even if the result is redelivered."""
     from . import _native
 
-    validate(origin)
+    validate(origin, child=fit_inputs["structure"] if fit_inputs is not None else structure)
     extra = {}
     if fit_inputs is not None:
         # Replaying a fit needs the actual input positions and operator, even
@@ -95,7 +95,7 @@ def validate_history(history):
             raise ValueError("invalid visible milestone")
 
 
-def validate(tags):
+def validate(tags, *, child=None):
     op, route = tags["operation"], tags["route"]
     if op not in OPERATIONS or route not in ("original", CROSS, "unknown"):
         raise ValueError("invalid proposal operation or route")
@@ -109,8 +109,37 @@ def validate(tags):
     history = tags["earlier"]
     if history is not None:
         validate_history(history)
-    if "edits" in tags:
-        raise ValueError("experimental edit receipts require the producing revision")
+    if "edits" in tags or "second_attempt" in tags:
+        validate_edits(tags, child)
+
+
+def validate_edits(tags, child):
+    """Validate a recorded attempt without consuming either proposal stream."""
+    from . import _native
+
+    attempt = tags.get("second_attempt", {})
+    operator = tags.get("operator", {})
+    edits = tags.get("edits")
+    kinds = {"expression_mutation": ("expression",), "stateful_mutation": ("insert", "refine")}
+    if (not tags["parent"] or not isinstance(operator, dict) or not isinstance(attempt, dict)
+            or operator.get("kind") not in kinds.get(tags["operation"], ())
+            or not isinstance(operator.get("structure"), str)
+            or any(type(x.get("seed")) is not int or not 0 <= x["seed"] < 2**64
+                   for x in (attempt, operator))
+            or attempt.get("fallback") is not (edits is None)):
+        raise ValueError("invalid second edit receipt")
+    if edits is None:
+        return
+    if (not isinstance(edits, list) or len(edits) != 2
+            or any(not isinstance(x, dict) or type(x.get("seed")) is not int
+                   or not isinstance(x.get("structure"), str) for x in edits)
+            or edits[0].get("kind") != operator["kind"] or edits[0]["seed"] != operator["seed"]
+            or edits[1].get("kind") != "expression" or edits[1]["seed"] != attempt["seed"]):
+        raise ValueError("inconsistent edit ancestry")
+    parent, first, second = (_native.tokens(step["structure"]) for step in (operator, *edits))
+    if (second in (parent, first) or len(json.loads(second)) > 128
+            or child is not None and second != _native.tokens(child)):
+        raise ValueError("invalid second edit child")
 
 
 class Attribution:

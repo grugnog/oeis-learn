@@ -69,12 +69,22 @@ def _rebuild_selection(proof):
 
 
 def _replay_check(verifier, group, entry, check):
-    probes = [(entry, s["ordinal"]) for s in check.get("sparse", ())]
-    escalating = json.loads(group.policy)[1] == _native.PREFIX_FUEL
+    sparse = check.get("sparse", ())
+    probes = [] if "grants" in check else [(entry, s["ordinal"]) for s in sparse]
+    issued = [(s.get("issue", {}).get("prefix", 0), s) for s in reversed(sparse)] if "grants" in check else []
+    prefix = 0
+    escalating = json.loads(group.policy)[1] in (_native.PREFIX_FUEL, _native.PREFIX_FUEL_V2)
     cursor = verifier.start(group, escalating=escalating, exclusive=True,
-                            allowance=check.get("allowance", 0), probes=probes)
+                            allowance=check.get("allowance", 0), probes=probes,
+                            direct="grants" in check, replay=check.get("grants"))
     while True:
-        delta = cursor.advance(256)
+        while issued and issued[-1][0] == prefix:
+            cursor.pending.replay_probe(entry, json.dumps(issued.pop()[1]))
+        count = min(256, issued[-1][0] - prefix) if issued else 256
+        if count <= 0:
+            raise ValueError("out-of-order probe in replay")
+        delta = cursor.advance(count)
+        prefix = delta["pending"].get(entry)
         if entry in delta["checks"]:
             return delta["checks"][entry]
         if not delta["pending"] or not (delta["positions"] or delta["new_calls"]):

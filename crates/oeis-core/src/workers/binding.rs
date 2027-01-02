@@ -1,6 +1,5 @@
 use super::{
-    scheduler,
-    supervisor,
+    scheduler, supervisor,
     transport::{Advance, Receipt},
 };
 use crate::discovery::{
@@ -30,6 +29,9 @@ impl Scheduler {
     }
     fn assign(&mut self, i: usize, id: u64, stage: String, keys: Vec<u64>) -> PyResult<()> {
         self.0.assign(i, id, stage, keys).ok_or_else(stale)
+    }
+    fn reassign(&mut self, i: usize, id: u64, source: &str, destination: &str) -> bool {
+        self.0.reassign(i, id, source, destination)
     }
     fn unsent(&mut self, i: usize, id: u64) -> PyResult<()> {
         self.0.unsent(i, id).ok_or_else(stale)
@@ -385,6 +387,7 @@ impl AdvanceReceiver {
 }
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(supervisor::evaluation_watchdog_ns, m)?)?;
     m.add_function(wrap_pyfunction!(advance_frames, m)?)?;
     m.add_class::<AdvanceReceiver>()?;
     m.add_class::<Scheduler>()?;

@@ -494,5 +494,6 @@ impl VerifiedPage {
 }
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(withdraw_verdict, m)?)?;
+    m.add_function(wrap_pyfunction!(evidence::verify_grants, m)?)?;
     m.add_function(wrap_pyfunction!(verify_page, m)?)
 }

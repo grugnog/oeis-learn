@@ -93,6 +93,13 @@ def claim(source, target, digest):
     return True
 
 
+def claim_copy(source, dest, relative, digest):
+    """Rebind authenticated recovery companions to a new, independent inode."""
+    if relative.parts[0] == "recovery" and not dest.name.endswith(".commit"):
+        sealed = dest.suffix == ".json" and _sealed(source)
+        claim(dest, dest, "pack/v1 " + digest if sealed else digest)
+
+
 def _receipt(path):
     try:
         return os.getxattr(path, OWNER, follow_symlinks=False)

@@ -282,3 +282,48 @@ def test_frozen_pair_early_late_and_recovery():
     exhausted = compare(costly, "(program (return (add $index (int 0))))", [0, 1], fuel=1)
     assert exhausted["stop_reason"] == "dual_exhaustion"
     assert exhausted["disposition"] == "inconclusive" and exhausted["executed"] == 1
+
+def test_training_capacity_tracks_live_executions_without_a_scan(tmp_path):
+    from contextlib import closing
+    from oeis_learn import _native
+    from oeis_learn.obligations import WorkLedger
+
+    with closing(_native.Store(tmp_path / "admit.sqlite")) as db:
+        ledger = WorkLedger(db)
+        for i in range(25):
+            ledger.submit(str(i), b"v", [(0, 1)], execution_key=bytes([i % 3]))
+        assert ledger.ready_training() == 3
+        leased = [ledger.claim(str(n)) for n in range(3)]
+        assert not ledger.ready_training()
+        assert db.execute("SELECT ready FROM screen_capacity").fetchone() == (0,)
+        assert ledger.fresh_pending()
+        ledger.interrupt(leased[0])
+        ledger.finish(leased[1])
+        assert ledger.ready_training() == 2
+        assert db.execute("SELECT ready FROM screen_capacity").fetchone() == (2,)
+
+def test_pressured_head_reuses_preparation_and_wakes_on_release(catalog, tmp_path, monkeypatch):
+    from fixtures.drivers import FittedReplay, advance_check
+    from fixtures.admission import proposal
+    from oeis_learn import matching
+
+    root = catalog({"A000001": [(n, n) for n in range(45)]})
+    with FittedReplay(root, tmp_path / "stalled", max_pending=1) as live:
+        live.enqueue([proposal(1)])
+        work = [proposal(2, "(program (return (int 1)))")]
+        calls = []
+        old = matching.FittedBatch.register
+        def register(self, **fields):
+            calls.append(fields["cursor"])
+            return old(self, **fields)
+        monkeypatch.setattr(matching.FittedBatch, "register", register)
+        for _ in range(20):
+            assert live.admit_ready(work) == 0
+        assert calls == [2]
+        while advance_check(live):
+            pass
+        assert live.admit_ready(work) == 0
+        list(live.deliveries())
+        assert live.admit_ready(work) == 1
+        assert calls == [2]
+        assert live.stats()["pressure_events"] <= 2

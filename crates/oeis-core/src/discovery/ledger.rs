@@ -2,7 +2,7 @@
 //! and can be rolled back with evidence, review effects, and successor claims.
 //! One manifest pins each distinct address once. Duplicate references still
 //! appear in their original order when reconstructing the worker payload.
-use super::schedule;
+use super::schedule::{self, service};
 use crate::{
     identity,
     workers::{
@@ -459,6 +459,7 @@ impl Ledger<'_> {
             }
             self.seal_state(item)?;
         } else if let Some(item) = old {
+            service::forget(self.db, &item.manifest.id)?;
             self.db
                 .prepare_cached("DELETE FROM work_items WHERE id=?")?
                 .execute([&item.manifest.id])?;
@@ -521,7 +522,17 @@ impl Ledger<'_> {
             item.attempt = attempt;
             item.allowance = allowance;
             item.owner = owner;
-            item.waiting = now;
+            // Dispatch and loss do not earn service. Keep the previous
+            // FIFO key until the worker actually returns its next turn.
+            if !matches!(event, "claim" | "interrupted") {
+                item.waiting = now;
+            }
+            if matches!(
+                event,
+                "interrupted" | "yielded" | "paused" | "exhausted" | "missing_source"
+            ) {
+                service::release(self.db, &item.manifest.id)?;
+            }
             if event != "claim" {
                 item.limit = self.limits.slice_limit;
             }
@@ -651,16 +662,33 @@ impl Ledger<'_> {
             return Err("expected bounded worker identity".into());
         }
         atomic(self.db, || {
-            let turn = self
+            let (turn, charge): (u64, u64) = self
                 .db
-                .prepare_cached("SELECT turn FROM work_clock")?
-                .query_row([], |r| r.get(0))?;
-            let Some(id) = schedule::next_ready(self.db, turn, review, only_review)? else {
+                .prepare_cached("SELECT turn,charge FROM work_clock CROSS JOIN work_flow")?
+                .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            // A full page can hold 64 cursor records. Use the same sizing
+            // rate as at dispatch, solely for ordering under pressure.
+            let tight = self.limits.max_bytes.saturating_sub(charge) < 64 * 1024;
+            let Some(choice) = schedule::next_ready(self.db, turn, review, only_review, tight)?
+            else {
                 return Ok(None);
             };
-            let mut item = self.item(&id)?.ok_or("missing ready obligation")?;
+            let mut item = self.item(&choice.work)?.ok_or("missing ready obligation")?;
             self.transition(&mut item, "claim", Some(owner))?;
             self.change_state(&item, "ready")?;
+            if let Some(entry) = choice.recipient {
+                let width = (self.limits.max_bytes / 1024)
+                    .clamp(1, 64)
+                    .min((item.limit.saturating_mul(64) / self.limits.slice_limit).max(1));
+                service::assign(
+                    self.db,
+                    &choice.work,
+                    &entry,
+                    item.epoch,
+                    choice.oldest,
+                    width as usize,
+                )?;
+            }
             // The successful claim's epoch is the tick returned by transition.
             Ok(Some(self.with_age(&item, item.epoch)?))
         })
@@ -705,6 +733,50 @@ impl Ledger<'_> {
         })
     }
 
+    // Only the stopped, authenticated transition invokes this. Both
+    // suppliers have published their own occurrence and visible result.
+    // A cursor with different evidence never subsumes an earlier cursor.
+    #[cfg(feature = "pyo3")]
+    fn coalesce_check(&self, target: &str, source: &str) -> Result<bool> {
+        if self.db.is_autocommit() || target == source {
+            return Err("missing private consolidation transaction".into());
+        }
+        let Some(keep) = self.item(target)? else {
+            return Ok(false);
+        };
+        let Some(fold) = self.item(source)? else {
+            return Ok(false);
+        };
+        if [&keep, &fold]
+            .iter()
+            .any(|v| v.state != "ready" || v.manifest.queue != "check")
+            || keep.manifest.refs[0] != fold.manifest.refs[0]
+            || keep.allowance != fold.allowance
+            || keep.waiting > fold.waiting
+        {
+            return Ok(false);
+        }
+        let equivalent = self
+            .db
+            .prepare_cached(
+                "SELECT 1 FROM service_work a JOIN service_work b USING(evaluation)
+             WHERE a.work=?1 AND b.work=?2 AND a.audit=0 AND b.audit=0
+               AND NOT EXISTS(SELECT 1 FROM work_gaps WHERE work IN (?1,?2))
+               AND NOT EXISTS(SELECT 1 FROM screen_roots WHERE owner=?2)
+               AND EXISTS(SELECT 1 FROM service_recipient WHERE work=?2)
+               AND NOT EXISTS(SELECT 1 FROM visible_order WHERE work=?2 AND delta IS NULL)
+               AND NOT EXISTS(SELECT 1 FROM service_recipient r
+                 LEFT JOIN service_recipient k ON k.work=?1 AND k.entry=r.entry
+                 WHERE r.work=?2 AND (k.entry IS NULL OR k.born>r.born OR
+                   (r.cursor IS NOT NULL AND k.cursor IS NOT r.cursor)))",
+            )?
+            .exists(params![target, source])?;
+        if equivalent {
+            self.store(Some(&fold), None, &Objects::new())?;
+        }
+        Ok(equivalent)
+    }
+
     pub fn discard_ready(&self, id: &str) -> Result<bool> {
         atomic(self.db, || {
             if let Some(item) = self.item(id)? {
@@ -725,6 +797,8 @@ impl Ledger<'_> {
             if let Some(reason) = failure {
                 if reason == "execution_full" || limit == 1 && item.attempt > 1 {
                     item.state = "parked".into();
+                    // Exclude a newly parked attempt from the same repair pass.
+                    item.waiting = item.epoch;
                 }
                 if reason != "execution_full" {
                     item.limit = (limit / 2).max(1);
@@ -1058,6 +1132,54 @@ mod binding {
         fn active(&self, py: Python<'_>, store: &Store) -> PyResult<(u64, u64, bool)> {
             self.run(py, store, |l| l.active())
         }
+        fn service_start(&self, py: Python<'_>, store: &Store) -> PyResult<bool> {
+            self.run(py, store, |l| Ok(service::start(l.db)?))
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn service_open(
+            &self,
+            py: Python<'_>,
+            store: &Store,
+            work: &str,
+            evaluation: &str,
+            audit: bool,
+            pages: Vec<(u64, Vec<String>)>,
+            cursors: Vec<service::Cursor>,
+        ) -> PyResult<()> {
+            self.run(py, store, |l| {
+                atomic(l.db, || {
+                    service::open(l.db, work, evaluation, audit, pages, cursors)?;
+                    Ok(())
+                })
+            })
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn service_commit(
+            &self,
+            py: Python<'_>,
+            store: &Store,
+            lease: Lease,
+            elapsed: u64,
+            beneficiaries: Vec<String>,
+            settled: Vec<String>,
+            pending: Vec<service::Cursor>,
+        ) -> PyResult<()> {
+            self.run(py, store, |l| {
+                atomic(l.db, || {
+                    l.owned(&lease)?;
+                    service::commit(
+                        l.db,
+                        &lease.work_id,
+                        lease.epoch,
+                        elapsed,
+                        beneficiaries,
+                        settled,
+                        pending,
+                    )?;
+                    Ok(())
+                })
+            })
+        }
         fn ready_training(&self, py: Python<'_>, store: &Store) -> PyResult<u64> {
             self.run(py, store, |l| Ok(schedule::ready_training(l.db)?))
         }
@@ -1160,6 +1282,15 @@ mod binding {
         ) -> PyResult<()> {
             self.run(py, store, |l| l.interrupt(&lease, failure))
         }
+        fn coalesce_check(
+            &self,
+            py: Python<'_>,
+            store: &Store,
+            target: &str,
+            source: &str,
+        ) -> PyResult<bool> {
+            self.run(py, store, |l| l.coalesce_check(target, source))
+        }
         fn discard_ready(&self, py: Python<'_>, store: &Store, id: &str) -> PyResult<bool> {
             self.run(py, store, |l| l.discard_ready(id))
         }
@@ -1198,6 +1329,7 @@ mod binding {
     pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
         m.add("StaleLease", m.py().get_type::<StaleLease>())?;
         m.add("WorkPressure", m.py().get_type::<WorkPressure>())?;
+        m.add_function(wrap_pyfunction!(schedule::service_priority, m)?)?;
         m.add_class::<WorkLimits>()
     }
 }

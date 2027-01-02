@@ -4,7 +4,7 @@ use crate::{
     binding::{err as error, with_runtime},
     catalog::{Catalog, Terms},
     lowering::Lowered,
-    runtime::{Execution, ExecutionOwner, PageStore},
+    runtime::{Execution, ExecutionOwner, GrantPolicy, PageStore, Priority},
     score, GUEST,
 };
 use pyo3::prelude::*;
@@ -49,8 +49,9 @@ impl ExecutionPages {
 }
 
 #[pyfunction]
-pub(crate) fn build_ranges(py: Python<'_>, input: &str, output: &str) -> PyResult<()> {
-    py.detach(|| ranges::build(Path::new(input), Path::new(output)))
+#[pyo3(signature = (input, output, trial="current"))]
+pub(crate) fn build_ranges(py: Python<'_>, input: &str, output: &str, trial: &str) -> PyResult<()> {
+    py.detach(|| ranges::build(Path::new(input), Path::new(output), trial))
         .map_err(error)
 }
 
@@ -171,6 +172,7 @@ impl CatalogIndex {
                 answers: BTreeMap::new(),
                 visible_calls: 0,
                 allowance: 0,
+                legacy_origin: false,
             })
         })
     }
@@ -188,6 +190,7 @@ pub(crate) struct Evaluation {
     answers: BTreeMap<String, Execution>,
     visible_calls: u64,
     allowance: usize,
+    legacy_origin: bool,
 }
 
 impl Evaluation {
@@ -255,10 +258,13 @@ impl Evaluation {
         self.owner.share(store, work, lookup).map_err(error)
     }
 
-    fn allowance(&mut self, level: usize) -> PyResult<()> {
+    #[pyo3(signature=(level, *, legacy_origin=false))]
+    fn allowance(&mut self, level: usize, legacy_origin: bool) -> PyResult<()> {
         if level > 3 || level < self.allowance {
             return Err(error("incompatible execution allowance"));
         }
+        // The immutable work request selects the original scoring contract.
+        self.legacy_origin = legacy_origin;
         if level != self.allowance {
             self.answers.clear();
             self.reused = None;
@@ -331,6 +337,14 @@ impl Evaluation {
         Ok(())
     }
 
+    fn trace_attempts(&self, limit: usize) -> PyResult<()> {
+        self.owner.trace_attempts(limit).map_err(error)
+    }
+
+    fn take_attempt_trace(&self) -> PyResult<String> {
+        self.owner.take_attempt_trace().map_err(error)
+    }
+
     fn stats(&self) -> PyResult<String> {
         serde_json::to_string(&self.owner.stats()).map_err(error)
     }
@@ -372,7 +386,15 @@ impl Evaluation {
         })
     }
 
-    #[pyo3(signature=(root,revision,entries,*,checkpoint=None,escalating=false,release_completed=false,allowance=0))]
+    fn split_cursors(&self, saved: &str) -> PyResult<Vec<score::checks::ServiceCursor>> {
+        score::checks::split_cursors(self.owner.identity(), saved).map_err(error)
+    }
+
+    fn merge_cursors(&self, cursors: Vec<String>) -> PyResult<String> {
+        score::checks::merge_cursors(self.owner.identity(), cursors).map_err(error)
+    }
+
+    #[pyo3(signature=(root,revision,entries,*,checkpoint=None,escalating=false,release_completed=false,allowance=0,grant_policy=None,priority=None,replay=None))]
     fn check(
         &self,
         py: Python<'_>,
@@ -383,6 +405,9 @@ impl Evaluation {
         escalating: bool,
         release_completed: bool,
         allowance: usize,
+        grant_policy: Option<&str>,
+        priority: Option<BTreeMap<String, Priority>>,
+        replay: Option<&str>,
     ) -> PyResult<Verification> {
         py.detach(|| {
             let mut requests = BTreeMap::new();
@@ -419,18 +444,35 @@ impl Evaluation {
             checks.escalating = escalating;
             checks.allowance = allowance;
             checks.release_completed = release_completed;
+            if let Some(policy) = grant_policy {
+                let policy = match policy {
+                    score::checks::PREFIX_FUEL => GrantPolicy::V1,
+                    score::checks::PREFIX_FUEL_V2 => GrantPolicy::V2,
+                    _ => return Err(error("unknown verification grant policy")),
+                };
+                let plan = replay
+                    .map(serde_json::from_str)
+                    .transpose()
+                    .map_err(error)?;
+                checks
+                    .direct(policy, priority.unwrap_or_default(), plan)
+                    .map_err(error)?;
+            } else if priority.is_some() || replay.is_some() || checks.has_grants() {
+                return Err(error("missing verification grant policy"));
+            }
             Ok(Verification(checks))
         })
     }
 
-    fn advance(&mut self, py: Python<'_>, budget: usize) -> PyResult<String> {
+    #[pyo3(signature = (budget, origins_only=false))]
+    fn advance(&mut self, py: Python<'_>, budget: usize, origins_only: bool) -> PyResult<String> {
         if budget == 0 {
             return Err(error("zero work slice"));
         }
         let owner = self.owner.clone();
         py.detach(|| {
             owner.with_pages(None, || {
-                self.step(budget)
+                self.step(budget, origins_only)
                     .map(|v| v.to_string())
                     .map_err(|e| e.to_string())
             })
@@ -440,7 +482,7 @@ impl Evaluation {
 }
 
 impl Evaluation {
-    fn step(&mut self, budget: usize) -> super::Result<Value> {
+    fn step(&mut self, budget: usize, origins_only: bool) -> super::Result<Value> {
         let index = &self.index;
         self.answers.retain(|_, a| a.outcome != "worker_failure");
         let mut slice = Slice {
@@ -457,7 +499,15 @@ impl Evaluation {
                 let Some(a) = slice.get(i) else {
                     break;
                 };
-                answers.push(a.clone());
+                // A raised visible-gap retry can resolve membership. It cannot
+                // replace the independently observed base-budget origin score.
+                answers.push(
+                    if self.allowance == 0 || self.legacy_origin || a.outcome == "worker_failure" {
+                        a.clone()
+                    } else {
+                        self.owner.known(i).ok_or("missing base origin answer")?
+                    },
+                );
             }
             if answers.len() == terms.len() {
                 let mut score = json!(score::visible(&answers, terms));
@@ -465,7 +515,11 @@ impl Evaluation {
                 origins.insert(entry, score);
             }
         }
-        let matches = if let Some(ref cached) = self.reused {
+        let matches = if origins_only {
+            // A separate sealed partition supplies recipients. A prompt
+            // can still require positions never demanded by the screen.
+            Arc::new(ranges::Matches::default())
+        } else if let Some(ref cached) = self.reused {
             cached.clone()
         } else {
             let result = index.search(|i| {
@@ -559,16 +613,40 @@ impl Verification {
         self.0.checkpoint().map_err(error)
     }
 
+    fn replay_probe(&mut self, py: Python<'_>, entry: &str, raw: &str) -> PyResult<()> {
+        let owner = self.0.owner.clone();
+        py.detach(|| owner.with_pages(None, || self.0.replay_probe(entry, raw)))
+            .map_err(error)
+    }
+
+    fn probe_compatible(&mut self, py: Python<'_>, entry: &str, ordinal: usize) -> PyResult<bool> {
+        let owner = self.0.owner.clone();
+        py.detach(|| owner.with_pages(None, || self.0.probe_compatible(entry, ordinal)))
+            .map_err(error)
+    }
+
     fn probe(&mut self, entry: &str, ordinal: usize) -> PyResult<()> {
         self.0.probe(entry, ordinal).map_err(error)
     }
 
-    fn advance(&mut self, py: Python<'_>, budget: usize) -> PyResult<String> {
-        if budget == 0 {
+    fn prefer(&mut self, entry: &str) -> PyResult<()> {
+        self.0.prefer(entry).map_err(error)
+    }
+
+    #[pyo3(signature=(budget, *, target_ns=None))]
+    fn advance(
+        &mut self,
+        py: Python<'_>,
+        budget: usize,
+        target_ns: Option<u64>,
+    ) -> PyResult<String> {
+        self.0.target = target_ns.map(std::time::Duration::from_nanos);
+        if budget == 0 || target_ns == Some(0) {
             return Err(error("zero verification slice"));
         }
         let owner = self.0.owner.clone();
         py.detach(|| {
+            owner.trace_checking();
             owner.with_pages(None, || {
                 serde_json::to_string(&self.0.advance(budget)).map_err(|e| e.to_string())
             })

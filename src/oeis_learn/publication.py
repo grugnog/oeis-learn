@@ -14,9 +14,9 @@ def prepare(group, checks, *, epoch=1):
     """Detach the verifier delta. Unsettled obligations stay with the worker."""
     if not checks.keys() <= set(group.recipients or ()):
         raise ValueError("publication outside the visible survivors")
-    if group.work is None and all(p["solver"] == "reattest" for p in group.proposals):
-        # Migration only authenticates retained evidence. It needs the
-        # frozen binding identity, never an executing guest per recipient.
+    if group.work is None and (not checks or all(p["solver"] == "reattest" for p in group.proposals)):
+        # Linking an occurrence or authenticating retained evidence needs
+        # the frozen identity without starting another executing guest.
         bound = evidence.frozen_binding(group.binding, _native.guest_bytes())
     else:
         bound = group.work.identity
@@ -125,11 +125,28 @@ class ActivationLimit(ValueError):
 
 def _ordered_check(check):
     """A changed ceiling or extra probe can accompany an identical ordered result."""
-    return encode({k: v for k, v in check.items() if k not in ("coverage_seal", "sparse", "allowance")})
+    # Limits and historical attempts have already been validated against
+    # this evaluation and source. They cannot change the mathematical result.
+    metadata = {"coverage_seal", "sparse", "allowance", "retries", "grants", "inherited"}
+    return encode({k: v for k, v in check.items() if k not in metadata})
 
 
 def _consistent(probes, current):
-    return all(probes.setdefault(s["ordinal"], s) == s for s in current.get("sparse", ()))
+    for sample in current.get("sparse", ()):
+        prior = probes.setdefault(sample["ordinal"], sample)
+        if (prior["index"], prior["expected"]) != (sample["index"], sample["expected"]):
+            return False
+        if (prior["actual"], prior["error"]) == (sample["actual"], sample["error"]):
+            continue
+        # A paid low-limit probe may exhaust, then resolve with a larger
+        # grant. Exact-limit conflicts and conflicting answers still withdraw.
+        cheaper, larger = sorted((prior, sample), key=lambda s: s.get("issue", {}).get("fuel", 0))
+        low = cheaper.get("issue", {}).get("fuel")
+        high = larger.get("issue", {}).get("fuel")
+        if low is None or high is None or low >= high or cheaper["error"] != "fuel_exhausted":
+            return False
+        probes[sample["ordinal"]] = larger
+    return True
 
 
 def _compatible_checks(previous, current):
@@ -297,7 +314,7 @@ class Publisher:
         proof = self.verdict(verdict, supporting_only=True)
         saved = [proof["check"], *proof["supplements"]]
         if all(_compatible_checks(check, result) for check in saved):
-            if result.get("sparse") and not any(check.get("sparse") == result["sparse"] for check in saved):
+            if (result.get("sparse") or result.get("grants")) and result not in saved:
                 db.execute("""CREATE TABLE IF NOT EXISTS verdict_supplements(
                     verdict TEXT NOT NULL REFERENCES recipient_verdicts,
                     digest TEXT NOT NULL, result TEXT NOT NULL, PRIMARY KEY(verdict,digest))""")
@@ -374,7 +391,8 @@ class Publisher:
             extra = json.loads(raw)
             actual = evidence.verdict_receipt(evaluation, rules, entry, prompt, extra, policy=policy,
                                               revision=revision, fuel=binding["executable"]["rules"]["fuel"])
-            if (actual != (identity, seal) or not extra.get("sparse") or _ordered_check(extra) != ordered
+            if (actual != (identity, seal) or not (extra.get("sparse") or extra.get("grants"))
+                    or _ordered_check(extra) != ordered
                     or not _consistent(probes, extra)):
                 raise ValueError("damaged supplementary coverage")
             supplements.append(extra)

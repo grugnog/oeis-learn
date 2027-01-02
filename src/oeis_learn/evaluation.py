@@ -12,6 +12,7 @@ from pathlib import Path
 import zlib
 
 from . import _native, matching, native_workers, qualification, rewrite, rewrite_failures, rewrite_metrics
+from . import service
 from .compact import publication_transaction
 from .discovery_windows import SERVICE_CLASSES
 from .obligations import WorkPressure
@@ -110,17 +111,17 @@ class EvaluationWorker:
         return {e: (stamp, check) for e, stamp, data in self.reader.execute(query, (evaluation, json.dumps(entries)))
                 if (check := json.loads(data)).get("allowance", 0) == allowance}
 
-    def advance(self, lease, *, staging=None):
+    def advance(self, lease, *, staging=None, trace_limit=0):
         # A rejected frame must not donate its counters to another lease.
         self.executions.take_counters()
         try:
-            return self._advance(lease, staging=staging)
+            return self._advance(lease, staging=staging, trace_limit=trace_limit)
         except BufferError as exc:
             if str(exc) != "execution page storage pressure":
                 raise
             return native_workers.frame_advance(lease, pack(dict(pressure=True)), staging=staging)
 
-    def _advance(self, lease, *, staging=None):
+    def _advance(self, lease, *, staging=None, trace_limit=0):
         from .publication import prepare
 
         request, *progress = lease.results
@@ -128,19 +129,27 @@ class EvaluationWorker:
         if address(request).encode() != lease.versions:
             raise ValueError("wrong frozen inputs")
         group = matching.reopen_group(self.index, self.snapshot, payload)
+        if trace_limit:
+            group.work.trace_attempts(trace_limit)
         group.work.share(self.executions, lease.work_id, self.live)
         allowance = lease.allowance.bit_length() - 1
         review = payload.get("review")
         state = unpack(progress[0]) if progress else {}
         if state:
             group.work.restore(base64.b64decode(state["owner"], validate=True))
-        group.work.allowance(allowance)
+        raised = json.loads(group.policy)[1] == _native.PREFIX_FUEL_V2
+        direct = raised or payload.get("direct_fuel", False)
+        if allowance and not direct:
+            group.work.allowance(allowance, legacy_origin=True)
+        else:
+            group.work.allowance(allowance)
         delta = state.get("visible")
         correction = None
         stamps = {}
         probe_budget = lease.limit
         checking_only = "visible" in state and not state.get("parked")
         pages, gaps, resolved = [], [], []
+        opening = serviced = None
         work_id = lease.work_id
         checks = {}
         checkpoint = None
@@ -192,7 +201,7 @@ class EvaluationWorker:
                 state["visible"] = published = state.pop("comparing")
                 state.pop("pair")
         elif delta is None:
-            delta = group.advance(lease.limit)
+            delta = group.advance(lease.limit, origins_only=bool(payload.get("origins_only")))
             answers = delta.pop("answers")
             probe_budget -= delta["new_calls"]
             # A distant layout gap cannot suppress a settled prompt.
@@ -200,7 +209,8 @@ class EvaluationWorker:
                         if r["outcome"] in ("value", "invalid_operation")}
             if not review and not payload.get("fallback"):
                 settled = {e: score for e, score in delta["origins"].items()
-                           if all(i in by_index for i, _ in self.index.prompt(e))}
+                           if all(i in by_index for i, _ in self.index.prompt(e))
+                           and all(o in ("value", "invalid_operation") for o in score["outcomes"])}
                 delta["behaviors"] = sorted({address(encode([(i, by_index[i]) for i, _ in self.index.prompt(e)]))
                                               for e in settled})
             stalled = not delta["complete"] and (not delta["new_calls"] or delta.get("worker_failure"))
@@ -216,7 +226,10 @@ class EvaluationWorker:
                     skip = set(payload.get("skip_hits", ()))
                     correction = dict(delta, origins={e: s for e, s in settled.items() if e not in prior},
                                       survivors=[e for e in fresh if e not in skip])
-                changed = any(map(rewrite.changed, group.proposals))
+                    if allowance and direct and correction["survivors"]:
+                        # A repair grant may settle verification, not generate new edit scores.
+                        correction["base_survivors"] = []
+                changed = not payload.get("direct") and any(map(rewrite.changed, group.proposals))
                 # Every changed candidate reaching qualification gets a full
                 # paired check. Pure training misses need no b-file scan.
                 full = bool(payload.get("compare") or delta["survivors"])
@@ -306,6 +319,9 @@ class EvaluationWorker:
             for proposal in group.proposals:
                 if rewrite.changed(proposal):
                     final.setdefault(proposal["id"], dict(scopes={}, disposition="unchecked"))
+        def trace():
+            return {"attempt_trace": json.loads(group.work.take_attempt_trace())} if trace_limit else {}
+
         def work_counts():
             stats = json.loads(group.work.stats())
             calls, fuel = stats.get("comparison_calls", 0), stats.get("comparison_fuel", 0)
@@ -316,19 +332,23 @@ class EvaluationWorker:
 
         if state.get("audit") and published is not None:
             return native_workers.frame_advance(lease, pack(dict(
-                audit_done=True, comparisons=comparisons, decisions=final,
+                audit_done=True, comparisons=comparisons, decisions=final, **trace(),
                 counts=dict(audits_finished=1, **work_counts()))), staging=staging)
         veto = dict(delivered=state.get("delivered", ()), first=delta["window"][0]) if visible_veto else None
         if fallback or (review and review.get("stage_only") and published is not None):
             # Hidden comparison can veto publication, never an origin correction.
             return native_workers.frame_advance(lease, pack(dict(
                 fallback=fallback, comparisons=comparisons, decisions=final,
-                veto=veto, correction=correction, counts=work_counts())), staging=staging)
+                veto=veto, correction=correction, counts=work_counts(), **trace())), staging=staging)
         stage = "rare" if state.get("audit") else "group"
         if "visible" in state:
             if published is not None:
                 state["visible"] = dict(unresolved=published["unresolved"])
                 state["remaining"] = state.get("remaining", 0) + matched
+                if matched and not review and "after" not in state:
+                    opening = [published["window"][0], matched]
+                    state["service"] = matched
+                    state["next"] = [state["pages"], 0]
                 if not published["unresolved"]:
                     state.pop("guarded", None)
                     state.pop("delivered", None)
@@ -336,7 +356,11 @@ class EvaluationWorker:
                 number, offset = state.get("next", (0, 0))
                 active = state.pop("active", None)
                 resume = state.get("checkpoint")
-                if active:
+                assigned = (service.assignment(self._reader(), lease, group.work, state)
+                            if lease.queue == "check" and not review else None)
+                if assigned:
+                    active, number, resume = assigned
+                elif active:
                     number = state["page"]
                 elif state.get("repair"):
                     entry, number, saved = self._reader().execute(
@@ -363,9 +387,20 @@ class EvaluationWorker:
                 state["started"] = True
                 probes = [(e, n) for e, n in payload.get("probes", ()) if e in active] if not resume else []
                 committed = self.committed(payload["identity"], active, allowance) if not resume and not probes else None
+                priority = _native.service_priority(self._reader(), payload["identity"], active) if raised else None
                 checking = self.verifier.start(group, checkpoint=resume, escalating=True, exclusive=True,
-                                               allowance=allowance, probes=probes, committed=committed)
-                result = checking.advance(lease.limit)
+                                               allowance=allowance, probes=probes, committed=committed,
+                                               direct=direct, priority=priority)
+                if assigned and active[0] not in checking.reused:
+                    checking.pending.prefer(active[0])
+                target_ns = qualification.TURN_NS
+                limit = min(lease.limit, state.pop("turn_limit", lease.limit))
+                started = time.monotonic_ns()
+                result = checking.advance(limit, target_ns=target_ns)
+                elapsed = time.monotonic_ns() - started
+                if result["pending"]:
+                    state["turn_limit"] = qualification.turn_limit(
+                        result["positions"], elapsed, limit, lease.limit, target_ns)
                 checks = result["checks"]
                 stamps = result["stamps"]
                 extensions = qualification.observe_extensions(self.store, group, checks)
@@ -375,7 +410,13 @@ class EvaluationWorker:
                 pending = result["pending"]
                 if set(checks) | set(pending) != set(active) or set(checks) & set(pending):
                     raise ValueError("missing recipient in continuation")
-                if pending:
+                if assigned:
+                    cursors = group.work.split_cursors(checking.previous) if pending else []
+                    if {row[0]: row[1] for row in cursors} != pending:
+                        raise ValueError("mismatched scheduled continuations")
+                    serviced = [elapsed, sorted(set(result["beneficiaries"]) | checks.keys()), sorted(checks), cursors]
+                    state["service"] -= len(checks)
+                elif pending:
                     checkpoint = checking.previous
                     state.update(active=sorted(pending), page=number)
                 for entry, check in checks.items():
@@ -384,8 +425,9 @@ class EvaluationWorker:
                     else:
                         resolved.append(entry)
                 state["remaining"] -= len(resolved)
-            more = state.get("repair") or pending or state.get("next", (0,))[0] < state["pages"]
-            stage = "check" if more else "finished"
+            more = (state.get("repair") or pending or state.get("service")
+                    or state.get("next", (0,))[0] < state["pages"])
+            stage = ("rare" if "after" in state else "check") if more else "finished"
         status = "ready"
         if stage == "finished":
             status = "parked" if unresolved or state.get("remaining") else "finished"
@@ -406,6 +448,7 @@ class EvaluationWorker:
         observations["programs"] = int(status == "finished")
         payload = pack(dict(publication=batch, stamps=stamps, comparisons=comparisons, decisions=final,
                             correction=correction, status=status, stage=stage, pages=pages, detach=detach, veto=veto,
+                            opening=opening, serviced=serviced, **trace(),
                             gaps=gaps, resolved=resolved if "after" in state else [],
                             progress=state if status != "finished" else None,
                             counts=dict(positions=positions, pairs=pairs, reused=reused, checked=len(checks),
@@ -423,6 +466,10 @@ class _ArchiveSession:
 
     rules = tuple(_native.DISCOVERY_REWRITE_RULES)
     compare_rewrites = False
+    guard_rewrites = True
+    grant_policy = None
+    share_screens = True
+    attempt_trace_limit = 0
     execution_target = 128 << 20
     attempt_samples = None
     slice_observer = None
@@ -452,6 +499,9 @@ class _ArchiveSession:
                                         for kind in ("intake", "claim", "reply")
                                         for key in ("batches", "items", "ns", "commit_ns")})
         self.detailed = detailed
+        self._service_details = {}
+        self._claim_session = time.monotonic_ns()
+        self._empty_claims = self._empty_claim_ns = 0
         index_start = time.monotonic_ns() if detailed else None
         self.root = Path(root)
         self.catalog = Path(catalog)
@@ -507,6 +557,7 @@ class _ArchiveSession:
                     epoch = db.execute("SELECT epoch FROM discovery_epoch").fetchone()[0] if existing else 1
                 self.publisher = Publisher(db, self.snapshot, epoch=epoch, count=self.count)
                 rewrite_failures.restore_revocations(self)
+                service.initialize(db, self.ledger, self.index, self.snapshot)
             # RecoveryPoints verified this exact image before installing it.
             self.ledger.recover()
             self.storage_blocked = self._volume_full()
@@ -563,15 +614,68 @@ class _ArchiveSession:
             profile[f"sql_{kind}_ns"] += end - start
             profile[f"sql_{kind}_commit_ns"] += end - release
 
-    def enqueue(self, proposals, *, probes=()):
-        """Idempotent by the producing run and cursor. A retry cannot change a fit."""
-        start = time.monotonic_ns() if self.detailed else None
+    _blocked_head = None
+
+    def _pressure_cut(self):
+        totals = self.db.execute("""SELECT active,charge,removed,parked,n,bytes
+            FROM work_flow CROSS JOIN visible_load""").fetchone()
+        return totals, self.ledger.max_pending, self.ledger.max_bytes
+
+    def admit_ready(self, fits, *, draining=False):
+        """Reuse one prepared fit under pressure. Only the raw debt is durable."""
+        from .tested import encode
+        prior = self._blocked_head
+        if prior:
+            key, prepared, cut = prior
+            identity = (encode(fits[0]), self.rules, self.grant_policy, self.publisher.epoch,
+                        self.compare_rewrites, self.guard_rewrites)
+            if key == identity:
+                if cut == self._pressure_cut():
+                    return 0
+                n = 1
+            else:
+                prior = self._blocked_head = None
+        if not prior:
+            n = len(fits)
+        while n:
+            if not prior:
+                prepared = self._prepare(fits[:n])
+            try:
+                self._admit(*prepared)
+            except WorkPressure:
+                self.count(pressure_events=1)
+                if n > 1:
+                    n //= 2
+                    continue
+                if not self.ledger.stats()["runnable"] and not self.feedback_ready():
+                    if not draining:
+                        raise
+                # All capacity changes go through this writer. Capture the
+                # cut after rollback, so neither a concurrent worker reply
+                # nor a rolled back reservation can lose the next wakeup.
+                key = (encode(fits[0]), self.rules, self.grant_policy, self.publisher.epoch,
+                       self.compare_rewrites, self.guard_rewrites)
+                self._blocked_head = key, prepared, self._pressure_cut()
+                return 0
+            else:
+                self._blocked_head = None
+                return n
+        return 0
+
+    def _prepare(self, proposals):
         batch = matching.FittedBatch(self.index, self.snapshot, rules=self.rules,
-                                    policy=self.configuration["policy"])
+                                     policy=self.grant_policy or self.configuration["policy"])
         offers = 0
         for offers, proposal in enumerate(proposals, 1):
             batch.register(**proposal)
+        return tuple(batch.start()), batch.failed, offers
 
+    def enqueue(self, proposals, *, probes=()):
+        """Idempotent by the producing run and cursor. A retry cannot change a fit."""
+        return self._admit(*self._prepare(proposals), probes=probes)
+
+    def _admit(self, groups, failed, offers, *, probes=()):
+        start = time.monotonic_ns() if self.detailed else None
         def unseen(rows, failed):
             fresh = _native.admit_proposals(self.db, [(p["id"], encode(p)) for p in rows], failed)
             return [p for p, accepted in zip(rows, fresh, strict=True) if accepted]
@@ -580,18 +684,17 @@ class _ArchiveSession:
         with self._batch("intake", offers):
             from .attribution import failure_category
 
-            failures = unseen(batch.failed, True)
+            failures = unseen(failed, True)
             reasons = Counter(f"no_assignment.{stage}.{reason}" for stage, reason in map(failure_category, failures))
-            for group in batch.start():
+            for group in groups:
                 new = unseen(group.proposals, False)
                 if new:
-                    request = pack(dict(group_payload(group, new), epoch=self.publisher.epoch,
-                                        probes=list(probes), compare=self.compare_rewrites))
-                    key = address(request)
-                    self.ledger.submit(key, key.encode(), [(0, self.snapshot["coverage"]["available"])],
-                                       results=(request,), execution_key=group.identity)
-                    self._reserve_visible(key, request)
-                    count += 1
+                    payload = dict(group_payload(group, new), epoch=self.publisher.epoch,
+                                   probes=list(probes), compare=self.compare_rewrites, direct_fuel=True)
+                    if not self.guard_rewrites and not self.compare_rewrites:
+                        payload["direct"] = True
+                    from . import screens
+                    count += screens.admit(self, group, payload)
                     admitted += len(new)
             if count:
                 self.ledger.record_intake(count)
@@ -620,8 +723,8 @@ class _ArchiveSession:
         return row
 
     def _restore_originals(self, lease, veto=None, *, retain_audit=False):
-        batch = matching.FittedBatch(self.index, self.snapshot, rules=(), policy=self.configuration["policy"])
         payload = unpack(lease.results[0])
+        batch = matching.FittedBatch(self.index, self.snapshot, rules=(), policy=json.loads(payload["policy"])[1])
         for proposal in payload["proposals"]:
             linked = self.db.execute("SELECT 1 FROM fitted_proposals WHERE id=?", (proposal["id"],)).fetchone()
             run = "fallback/" + proposal["id"] if linked else proposal["run"]
@@ -651,6 +754,7 @@ class _ArchiveSession:
         for group in batch.start():
             restored = dict(group_payload(group, group.proposals), epoch=self.publisher.epoch,
                             fallback=veto is None, probes=payload.get("probes", ()), **skip)
+            restored["direct_fuel"] = payload.get("direct_fuel", False)
             target = payload.get("review")
             if target:
                 restored["review"] = dict(target, checkpoint=None, universal=True,
@@ -700,18 +804,25 @@ class _ArchiveSession:
     def claim(self, owner="local", *, only_review=None):
         if self.storage_blocked:
             return None
+        started = time.monotonic_ns()
         if not only_review:
             self.ledger.refill_repair()
         if hasattr(self, "service"):
             self.service.before_claim(only_review)
-        return self.ledger.claim(owner, review=hasattr(self, "service"), only_review=only_review)
+        lease = self.ledger.claim(owner, review=hasattr(self, "service"), only_review=only_review)
+        if lease is None:
+            # A failed poll spends coordinator time, never a service turn.
+            # Keep it out of the durable write path and exclude offline time.
+            self._empty_claims += 1
+            self._empty_claim_ns += time.monotonic_ns() - started
+        return lease
 
     def _failed(self, lease, reason):
         with publication_transaction(self.db):
             self.ledger.failed(lease, reason)
             if self.ledger.get(lease.work_id).state == "parked":
-                # A failed reader cannot pin later settled visible deliveries.
-                self._cancel_visible(lease.work_id, unfinished=True)
+                from . import screens
+                screens.suspended(self, lease.work_id)
 
     def _visible_usage(self):
         # The durable total covers every row. Older replies predate intake
@@ -740,6 +851,9 @@ class _ArchiveSession:
         inserted = self.db.executemany("INSERT OR IGNORE INTO visible_behaviors VALUES(?)",
                                        ((bytes.fromhex(d),) for d in delta.pop("behaviors", ())))
         self.count(behaviors=inserted.rowcount)
+        from . import screens
+        if screens.origin(self, lease.work_id, delta):
+            return
         row = self.db.execute("SELECT seq,delta FROM visible_order WHERE work=?", (lease.work_id,)).fetchone()
         if row is None:
             self._reserve_visible(lease.work_id, lease.results[0], repair=True)
@@ -748,19 +862,26 @@ class _ArchiveSession:
             for entry, score in pending["origins"].items():
                 if delta["origins"].setdefault(entry, score) != score:
                     raise ValueError("conflicting pending visible correction")
+            if "base_survivors" in delta or "base_survivors" in pending:
+                delta["base_survivors"] = sorted(set(pending.get("base_survivors", pending["survivors"]))
+                                                 | set(delta.get("base_survivors", delta["survivors"])))
             delta["survivors"] = sorted(set(pending["survivors"]) | set(delta["survivors"]))
+        self._store_visible(lease.work_id, delta)
+        screens.settle(self, lease.work_id, delta)
+
+    def _store_visible(self, work, delta):
         packed = pack(delta)
-        self.db.execute("UPDATE visible_order SET delta=? WHERE work=?", (packed, lease.work_id))
+        self.db.execute("UPDATE visible_order SET delta=? WHERE work=?", (packed, work))
         self.db.execute("""INSERT OR REPLACE INTO continuation_checks
             SELECT 5,seq,0,oeis_continuation(5,seq,work,request,delta,slot,born)
-            FROM visible_order WHERE work=?""", (lease.work_id,))
+            FROM visible_order WHERE work=?""", (work,))
         # One bounded head reply can always open the FIFO. No later reply
         # can use this reserve, even after the original work has retired.
         if self._visible_usage()[1] > self.ledger.max_bytes:
             head = self.db.execute("""SELECT work FROM visible_order
                                     WHERE (work IS NOT NULL OR born IS NOT NULL)=1
                                     ORDER BY coalesce(slot,seq),seq LIMIT 1""").fetchone()
-            if head != (lease.work_id,) or len(packed) > self.ledger.max_bytes:
+            if head != (work,) or len(packed) > self.ledger.max_bytes:
                 raise WorkPressure("visible delivery budget exhausted")
 
     def _load(self, lease, reply):
@@ -797,6 +918,19 @@ class _ArchiveSession:
                 arrived = time.monotonic_ns()
                 owner = time.thread_time_ns()
             reply = native_workers.unpack_reply(payload, lease)
+            if self.detailed and self.slice_observer is not None:
+                serviced = reply.get("serviced")
+                decision = self.db.execute(
+                    """SELECT s.decision,w.born FROM service_assignment s JOIN work_items w ON w.id=s.work
+                       WHERE s.work=? AND s.epoch=? AND s.decision IS NOT NULL""",
+                    (lease.work_id, lease.epoch)).fetchone() if serviced else None
+                self._service_details[lease.work_id] = dict(
+                    # Waiting is a work tick. Claim turns exclude non-dispatch ticks.
+                    scheduling=dict(json.loads(decision[0]), tick=decision[1]+lease.age) if decision else None,
+                    active=serviced[1] if serviced else [], fuel=reply.get("counts", {}).get("fuel"),
+                    attempt_trace=reply.get("attempt_trace"),
+                    attempt=lease.attempt, ordinal=lease.cursor, born_ticks_ago=lease.age,
+                    allowance=lease.allowance, limit=lease.limit, disposition=reply.get("status"))
             if self.detailed:
                 prepared = time.monotonic_ns()
                 prepared_cpu = time.thread_time_ns() - owner
@@ -878,6 +1012,8 @@ class _ArchiveSession:
                     self._restore_originals(lease, reply.get("veto"))
                     self._profile_solver(lease, dict(reply, status="ready"))
                     return checksum
+                if reply.get("serviced"):
+                    service.commit(self.ledger, lease, reply["serviced"])
                 if reply["status"] == "finished":
                     self.ledger.finish(lease)
                     # Finish an already admitted chain from an earlier save.
@@ -893,6 +1029,7 @@ class _ArchiveSession:
                 receipts = {}
                 if reply.get("progress"):
                     self._load(lease, reply)
+                    service.open_turns(self.ledger, lease, reply)
                 if self.detailed:
                     mapped = time.monotonic_ns()
                 if batch is not None and (not target or batch["checks"]):
@@ -981,6 +1118,7 @@ class _ArchiveSession:
     def complete_batch(self, replies, *, refill=None):
         """Commit a contiguous run of replies and optionally the next leases."""
         leases = []
+        self._service_details.clear()
         try:
             with self._batch("reply", replies):
                 for job, result in replies:
@@ -1017,7 +1155,8 @@ class _ArchiveSession:
                     if finished <= committed:
                         record_sample(self.profile, job["lease"].queue, completion_to_commit_ns=committed - finished)
                         if self.slice_observer is not None:
-                            self.slice_observer(job["lease"], job["sent_ns"], queue_ns, worker_ns, committed)
+                            self.slice_observer(job["lease"], job["sent_ns"], queue_ns, worker_ns, committed,
+                                                self._service_details.pop(job["lease"].work_id, None))
         if leases:
             if self.sql_profile is not None:
                 self.sql_profile["sql_refill_items"] += len(leases)
@@ -1032,8 +1171,9 @@ class _ArchiveSession:
                     f.write(data)
             packed = [(len(v), address(v)) for v in lease.results]
             lease = replace(lease, results=())
+        trace = self.attempt_trace_limit if self.detailed and self.slice_observer is not None else 0
         return dict(evaluation=self.worker_args, cursor=lease.cursor, lease=lease,
-                    staging=path, packed=packed, incarnation=self.writer.incarnation,
+                    staging=path, packed=packed, incarnation=self.writer.incarnation, trace_limit=trace,
                     sent_ns=time.monotonic_ns() if self.detailed else None)
 
     def complete(self, job, result, error):
@@ -1071,7 +1211,7 @@ class _ArchiveSession:
             self._discard_staging(issued)
 
     def rewrite_settings(self):
-        return dict(rewrite_rules=list(self.rules), rewrite_guard="validation",
+        return dict(rewrite_rules=list(self.rules), rewrite_guard="validation" if self.guard_rewrites or self.compare_rewrites else "direct",
                     comparison_rate=100 if self.compare_rewrites else 0)
 
     def rewrite_report(self):
@@ -1091,6 +1231,11 @@ class _ArchiveSession:
             data.setdefault(key, 0)
         for queue in SERVICE_CLASSES:
             data.setdefault("service_" + queue, 0)
+        for key in ("screen_owners", "screen_attachments", "origin_jobs"):
+            data.setdefault(key, 0)
+        data.update(service.summary(self.db))
+        data.update(claim_session=self._claim_session, empty_claims=self._empty_claims,
+                    empty_claim_ns=self._empty_claim_ns)
         data.setdefault("audits_deferred", 0)
         data.setdefault("audits_finished", 0)
         data["pending_audits"] = data["audits_deferred"] - data["audits_finished"]
@@ -1144,14 +1289,27 @@ class _ArchiveSession:
                                 reuse_learner=reuse_learner, background=background)
 
     def feedback_ready(self):
+        from . import screens
+        screens.refill(self)
         return _native.feedback_ready(self.db)
 
     def deliveries(self, limit=64):
         # Advancing acknowledges only the previous successful consumer.
+        from . import screens
+        screens.refill(self)
         page = _native.delivery_page(self.db, limit)
+        profile = getattr(self, "solver_profile", None)
         while item := page.next(self.db):
             request, delta = item
-            yield unpack(request)["proposals"], unpack(delta)
+            payload = unpack(request)
+            result = screens.expand(self.db, payload, unpack(delta))
+            # A shared screen with no missing origins has no lease of
+            # its own. Charge visible feedback once and no publication.
+            # Physical origin jobs still retire through _profile_solver.
+            if profile is not None and profile.pending and payload.get("origins_only") == []:
+                status = "finished" if result["complete"] else "parked"
+                profile.evaluation(self.db, payload["proposals"], dict(correction=result, status=status), {})
+            yield payload["proposals"], result
 
 
 def worker_slice(worker, job):
@@ -1169,7 +1327,7 @@ def worker_slice(worker, job):
             if f.read(1):
                 raise ValueError("trailing input data")
             lease = replace(lease, results=tuple(results))
-    result = worker.advance(lease, staging=path)
+    result = worker.advance(lease, staging=path, trace_limit=job.get("trace_limit", 0))
     if start is not None:
         return result, start - job["sent_ns"], time.monotonic_ns() - start
     return result

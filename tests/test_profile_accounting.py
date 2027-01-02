@@ -746,3 +746,20 @@ def test_growth_cut_verifies_recovery_pins_or_reports_unknown(tmp_path, stopped_
     partial = capture()
     assert all(v["pinned"] is None for v in partial["volumes"].values())
     assert any("pin" in reason for reason in partial["limitations"])
+
+def test_shared_service_and_omissions_are_conserved(profile_cli):
+    report = profile_cli.report
+    rows = [
+        dict(actor=1, key="a", start=0, end=12, active=["A", "B"], fuel=5),
+        dict(actor=2, key="b", start=6, end=14, active=["B"], fuel=6),
+        dict(actor=2, key="c", start=14, end=17, active=[], fuel=None),
+    ]
+    totals = report.sequence_service(rows + rows[:1], (2, 16), dropped=1)
+    assert totals["service_ns"] == 20
+    assert totals["shared_ns"] == 10
+    assert totals["entry_ns"] == {"A": 5, "B": 13}
+    assert totals["unknown_ns"] == 2 and totals["dropped"] == 1
+    assert totals["peak_checks"]["B"] == 2
+    assert totals["fuel"] == 6 and totals["unknown_fuel"] == 2
+    with pytest.raises(ValueError, match="conflicting"):
+        report.sequence_service([*rows, dict(rows[0], end=7)], (2, 16))

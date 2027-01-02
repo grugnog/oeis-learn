@@ -16,7 +16,7 @@ from pathlib import Path
 # The host monitor runs outside the training container without native dependencies.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src' / 'oeis_learn'))
 try:
-    from discovery_windows import (CURRENT_BANDS, failure_window, occupancy_window,
+    from discovery_windows import (CURRENT_BANDS, failure_window, next_actions, occupancy_window,
                                    verification_window, window as discovery_window)
 finally:
     sys.path.pop(0)
@@ -47,6 +47,10 @@ CURRENT_METRICS = (
     *HISTORICAL_BANDS[1:],
     ("Possible extensions", "possible_extensions", "/h"),
     ("First current IDs", "first_current", "/h"),
+    ("First historical IDs", "first_historical", "/h"),
+    ("Improvements", "improvement", "/h"),
+    ("Alternatives", "alternative", "/h"),
+    ("Repeat links", "repeat", "/h"),
     ("Restored IDs", "restoration", "/h"),
     ("Lost IDs", "losses", "/h"),
     ("Reclassified IDs", "reclassifications", "/h"),
@@ -161,11 +165,19 @@ def worker_lines(row, previous=None, compact=False):
     scale = row.get("worker_scaling")
     if scale:
         split = "/".join(map(str, scale["split"]))
-        phase = scale["reason"] if scale["settled"] else "measuring"
-        lines.append(f"Auto workers {split}   ·   budget {scale['budget']}   ·   {phase} after {scale['elapsed_s']:.1f}s")
+        if scale.get("policy") == "continuing/v1":
+            events = scale.get("events", {})
+            latest = (scale.get("windows") or [{}])[-1].get("reason", "startup")
+            lines.append(f"Auto workers {split}   ·   budget {scale['budget']}   ·   checker cap {scale['ceiling']}")
+            lines.append(f"Continuing   {events.get('transfer', 0):,} transfers   ·   {latest.replace('_', ' ')}")
+        else:
+            phase = scale["reason"] if scale["settled"] else "measuring"
+            lines.append(f"Auto workers {split}   ·   budget {scale['budget']}   ·   {phase} after {scale['elapsed_s']:.1f}s")
         if scale.get("error"):
             lines.append(f"Worker scale-up stopped   {scale['error']}")
     current = row.get("worker_handoffs") or {}
+    if not current and not scale and all(row.get(k) for k in ("fast_workers", "solver_workers", "check_workers")):
+        lines.append(f"Fixed workers {row['fast_workers']}/{row['solver_workers']}/{row['check_workers']}")
     if current.get("pools"):
         split = "/".join(map(str, current["split"]))
         # Only older reports recorded a cross-target limit.
@@ -204,6 +216,56 @@ def worker_lines(row, previous=None, compact=False):
                 line = f"{line:<42} {details}"
         lines.append(line)
     return lines
+
+
+def service_lines(current, delta):
+    """Keep durable counts apart from per-window work and optional traces."""
+    verification = current["verification"]
+    if {"pending_executions", "ready_executions"} <= verification.keys():
+        yield (f"Active executions {verification['pending_executions']:,}"
+               f"   ·   ready {verification['ready_executions']:,}")
+    if {"pending_screen_waiters", "pending_recipients", "assigned_recipients",
+            "recipient_wait_ticks", "leased_peers"} <= verification.keys():
+        yield (f"Visible waiters {verification['pending_screen_waiters']:,}"
+               f"   ·   recipient turns pending {verification['pending_recipients']:,}"
+               f"   ·   assigned {verification['assigned_recipients']:,}")
+        yield (f"Oldest eligible recipient {verification['recipient_wait_ticks']:,} ticks"
+               f"   ·   executions blocked by leases {verification['leased_peers']:,}")
+    if "pending_layouts" in verification:
+        yield f"Unresolved layouts {verification['pending_layouts']:,}"
+    if {"screen_owners", "screen_attachments", "origin_jobs"} <= verification.keys():
+        yield (f"To date   {verification['screen_owners']:,} screen owners"
+               f"   ·   {verification['screen_attachments']:,} attachments"
+               f"   ·   {verification['origin_jobs']:,} extra origin jobs")
+    if delta["seconds"] > 0:
+        if {"claims", "empty_claims", "empty_claim_ns"} <= delta.keys():
+            yield (f"All claims {delta['claims']:,} this window   ·   {delta['empty_claims']:,} empty polls"
+                   f" in {delta['empty_claim_ns']/1e9:.3f}s")
+        if {"screen_owners", "screen_attachments", "origin_jobs"} <= delta.keys():
+            yield (f"Screen owners +{delta['screen_owners']:,}   ·   attachments +{delta['screen_attachments']:,}"
+                   f"   ·   extra origin jobs +{delta['origin_jobs']:,}")
+        if {"check_claims", "oldest_claims", "charged_ns"} <= delta.keys():
+            yield (f"Check claims {delta['check_claims']:,}   ·   oldest {delta['oldest_claims']:,}"
+                   f"   ·   charged {delta['charged_ns']/1e9:,.2f} worker-s")
+        if "fuel" in delta:
+            yield f"Fuel spent {delta['fuel']:,} this window   ·   {verification['fuel']:,} total"
+        if "optimizer_steps" in delta:
+            line = f"Learning updates {delta['optimizer_steps']:,}"
+            if "rotation_opportunities" in delta:
+                line += f"   ·   backlog opportunities {delta['rotation_opportunities']:,}"
+            if "backlog_optimizer_steps" in delta:
+                line += f"   ·   backlog updates {delta['backlog_optimizer_steps']:,}"
+            yield line
+    tiers = sorted((int(k[5:]), n) for k, n in verification.items()
+                   if k.startswith("tier_") and k[5:].isdigit() and n)
+    if tiers:
+        yield "Attempts by fuel limit to date   " + "   ·   ".join(f"{n:,} at {limit:,}" for limit, n in tiers)
+    if {"offered_entries", "sampled_entries", "used_entries"} <= verification.keys():
+        yield (f"Learning IDs to date   {verification['offered_entries']:,} offered"
+               f"   ·   {verification['sampled_entries']:,} sampled   ·   {verification['used_entries']:,} used")
+    for cohort, exposure in (current.get("learning_exposure") or {}).items():
+        yield (f"Learning {cohort}   {exposure['offered']:,} offered   ·   {exposure['sampled']:,} sampled"
+               f"   ·   {exposure['used']:,} used   ·   {exposure['recurrent']:,} recurrent")
 
 
 def rewrite_lines(row, ink):
@@ -301,6 +363,7 @@ def frame(first, previous, current, quiet, color, width=80, samples=()):
                          f"   ·   visible deliveries {verification['pending_visible']:,}"
                          f"   ·   in service {verification['leased']:,}")
         delta = verification_window(previous, current)
+        lines.extend(service_lines(current, delta))
         service = [f"{k[8:]} {v:,}" for k, v in delta.items() if k.startswith("service_") and v]
         if service and window > 0:
             lines.append("Replies   " + "   ·   ".join(service))
@@ -323,8 +386,7 @@ def frame(first, previous, current, quiet, color, width=80, samples=()):
                    if verification.get("pending_" + key)]
         if blocked:
             lines.append("Suspended   " + "   ·   ".join(blocked))
-        if verification.get("pending_execution_full"):
-            lines.append("Execution storage full. Free space and resume with --retry-verification.")
+        lines.extend(current.get("next_actions", next_actions(current)))
         if "arrivals" in verification:
             checks = verification.get("checked", 0)
             calls = verification.get("guest_calls", 0)
@@ -380,6 +442,16 @@ def frame(first, previous, current, quiet, color, width=80, samples=()):
     lines.extend(worker_lines(current, previous, compact))
     if quiet >= 60:
         lines.append(ink(f"No new report received for {quiet:.0f}s", "1;33"))
+    if compact and original:
+        from textwrap import wrap
+
+        wrapped = []
+        for line in lines:
+            colored = re.fullmatch(r"(\033\[[\d;]+m)(.*)(\033\[0m)", line)
+            prefix, plain, reset = colored.groups() if colored else ("", line, "")
+            wrapped.extend(prefix + part + reset for part in
+                           wrap(plain, width=max(1, width), break_on_hyphens=False))
+        return wrapped
     return lines
 
 

@@ -640,6 +640,9 @@ def committed_files(state, *, warnings=None):
         markers.setdefault(int(marker.name[:16]), []).append(marker)
     pins = _review_pins(points, record)
     files = [points.learner_path(record)]
+    # A selected predecessor can still require its verified transition on restore.
+    from oeis_learn.consolidate import MAP, RECEIPT
+    files.extend(state / name for name in (MAP, RECEIPT) if (state / name).is_file())
     row = record
     while True:
         generation = row["generation"]

@@ -1,4 +1,4 @@
-use super::Pass;
+use super::{branches, casts::LoopScope, Pass};
 use crate::language::{Expr, Program, Statement, Type};
 use std::collections::{BTreeMap, BTreeSet};
 type Names = BTreeSet<String>;
@@ -73,18 +73,18 @@ struct LoopFacts {
 }
 
 impl LoopFacts {
-    fn scan(&mut self, body: &[Statement], live: &mut Names, pass: &Pass) {
+    fn scan(&mut self, body: &[Statement], live: &mut Names, pass: &Pass, scope: &LoopScope) {
         for stmt in body.iter().rev() {
             match stmt {
                 Statement::Set(n, e) => {
-                    if live.remove(n) || !pass.total(e) {
+                    if live.remove(n) || scope.proof(pass, e).is_none() {
                         reads(e, live);
                     }
                 }
                 Statement::If(e, a, b) => {
                     let mut other = live.clone();
-                    self.scan(a, live, pass);
-                    self.scan(b, &mut other, pass);
+                    self.scan(a, live, pass, scope);
+                    self.scan(b, &mut other, pass, scope);
                     live.extend(other);
                     reads(e, live);
                 }
@@ -99,7 +99,7 @@ impl LoopFacts {
                         tail.extend(self.exits[slot].iter().cloned());
                     }
                     let mut entry = tail;
-                    self.scan(b, &mut entry, pass);
+                    self.scan(b, &mut entry, pass, &scope.enter(pass, n, e));
                     match e {
                         Expr::Control(0) => (),
                         Expr::Control(1) => *live = entry,
@@ -119,18 +119,19 @@ impl LoopFacts {
 }
 
 pub(super) fn prune(body: &mut Vec<Statement>, live: &mut Names, pass: &mut Pass) {
+    let scope = LoopScope::default();
     let mut facts = LoopFacts::default();
     if pass.enabled("loop-liveness") && pass.has_loop {
         loop {
             facts.cursor = 0;
             facts.changed = false;
-            facts.scan(body, &mut live.clone(), pass);
+            facts.scan(body, &mut live.clone(), pass, &scope);
             if !facts.changed {
                 break;
             }
         }
     }
-    prune_block(body, live, pass, &mut facts.exits.into_iter());
+    prune_block(body, live, pass, &mut facts.exits.into_iter(), &scope);
 }
 
 fn prune_block(
@@ -138,6 +139,7 @@ fn prune_block(
     live: &mut Names,
     pass: &mut Pass,
     exits: &mut std::vec::IntoIter<Names>,
+    scope: &LoopScope,
 ) {
     let mut kept = Vec::new();
     for mut stmt in std::mem::take(body).into_iter().rev() {
@@ -152,7 +154,7 @@ fn prune_block(
                 } else {
                     "dead-store"
                 };
-                if !live.remove(n) && pass.enabled(rule) && pass.total(e) {
+                if !live.remove(n) && pass.enabled(rule) && scope.discard(pass, e) {
                     pass.record(rule);
                     continue;
                 }
@@ -160,8 +162,16 @@ fn prune_block(
             }
             Statement::If(e, a, b) => {
                 let mut other = live.clone();
-                prune_block(a, live, pass, exits);
-                prune_block(b, &mut other, pass, exits);
+                prune_block(a, live, pass, exits, scope);
+                prune_block(b, &mut other, pass, exits, scope);
+                if pass.loop_proofs
+                    && a.is_empty()
+                    && b.is_empty()
+                    && branches::drop_empty_in_loop(pass, e, scope)
+                {
+                    pass.record("empty-branch");
+                    continue;
+                }
                 live.extend(other);
                 reads(e, live);
             }
@@ -176,12 +186,12 @@ fn prune_block(
                 } else {
                     loop_reads(b, &mut carried);
                 }
-                prune_block(b, &mut carried, pass, exits);
+                prune_block(b, &mut carried, pass, exits, &scope.enter(pass, n, e));
                 if pass.enabled("empty-loop") && (b.is_empty() || matches!(e, Expr::Control(0))) {
                     // Lowering evaluates the bound before resetting the counter.
                     // On normal exit the counter equals that bound, even at zero.
                     pass.record("empty-loop");
-                    if live.remove(n) || !pass.total(e) {
+                    if live.remove(n) || !scope.discard(pass, e) {
                         reads(e, live);
                         kept.push(Statement::Set(n.clone(), e.clone()));
                     }

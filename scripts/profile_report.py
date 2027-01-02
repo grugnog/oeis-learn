@@ -42,26 +42,31 @@ def summarize(samples):
 
 
 @contextmanager
-def trace_evaluations(path):
-    """One private stream per detailed coordinator. Do not retain program or recipient IDs."""
+def trace_evaluations(path, *, attempts=16):
+    """One private stream per detailed coordinator. Keep private programs out of the trace."""
     from oeis_learn.evaluation import CurrentArchive
 
     salt = os.urandom(16)
     with gzip.open(path, "xt", encoding="utf8", newline="", compresslevel=1) as stream:
         writer = csv.writer(stream)
-        writer.writerow(("queue", "work", "epoch", "cursor", "sent_ns", "queue_ns", "worker_ns", "commit_ns"))
+        writer.writerow(("queue", "work", "epoch", "cursor", "sent_ns", "queue_ns", "worker_ns", "commit_ns", "details"))
 
-        def observe(lease, sent, queued, service, committed):
+        def observe(lease, sent, queued, service, committed, detail=None):
             work = hashlib.blake2b(lease.work_id.encode(), key=salt, digest_size=12).hexdigest()
-            writer.writerow((lease.queue, work, lease.epoch, lease.cursor, sent, queued, service, committed))
+            writer.writerow((lease.queue, work, lease.epoch, lease.cursor, sent, queued, service, committed,
+                             json.dumps(detail or {}, separators=(",", ":"))))
 
         if CurrentArchive.slice_observer is not None:
             raise ValueError("Evaluation timing already active")
+        if not 0 <= attempts <= 256:
+            raise ValueError("invalid attempt sample size")
+        CurrentArchive.attempt_trace_limit = attempts
         CurrentArchive.slice_observer = staticmethod(observe)
         try:
             yield
         finally:
             del CurrentArchive.slice_observer
+            del CurrentArchive.attempt_trace_limit
 
 
 def slice_costs(path, start, end):
@@ -391,6 +396,8 @@ def training(rows, *, windows=None):
         result["verification"] = workload.verification(rows, result.get("current"))
     result["segments"] = [dict(start_ns=g[0]["monotonic_ns"], end_ns=g[-1]["monotonic_ns"],
                                reports=len(g), selected=g is rows) for g in groups]
+    if "learning_exposure" in first and "learning_exposure" in last:
+        result["learning_exposure"] = [row["learning_exposure"] for row in (first, last)]
     result["writer"] = last.get("model_writer", {})
     if "cross_target_mode" in last:
         if any(r.get("cross_target_mode") != last["cross_target_mode"] for r in rows):
@@ -1549,3 +1556,148 @@ def stopped_growth(estimate, observations):
         return dict(growth_forecast(intervals, reserves, observations["hours"]), intervals=intervals)
     except (TypeError, KeyError, ValueError, OverflowError, IndexError, AttributeError):
         return dict(status="unknown", reason="need comparable retired saves and peaks for every device")
+
+def sequence_service(rows, window, *, dropped=0):
+    """Reconcile physical service first, then divide among beneficiaries."""
+    seen = {}
+    assigned = Counter()
+    edges = defaultdict(list)
+    service = shared = unknown = fuel = unknown_fuel = incomplete = 0
+    start, end = window
+    if start >= end:
+        raise ValueError("empty service window")
+    lanes = Counter()
+    waits, subsequent = [], []
+    previous = {}
+    for row in rows:
+        left, right = row["start"], row["end"]
+        if right < left:
+            raise ValueError("negative service interval")
+        span = clip((left, right), window)
+        if not span:
+            continue
+        key = row["key"]
+        if key in seen:
+            if seen[key] != row:
+                raise ValueError("conflicting service interval")
+            continue
+        seen[key] = row
+        lo, hi = span
+        n = hi-lo
+        lanes[row.get("queue", "unknown")] += n
+        service += n
+        clipped = left < start or right > end
+        incomplete += int(clipped)
+        if clipped or row.get("fuel") is None:
+            unknown_fuel += 1
+        else:
+            fuel += row["fuel"]
+        active = sorted(set(row["active"]))
+        if not active:
+            unknown += n
+            continue
+        shared += n if len(active) > 1 else 0
+        each, remainder = divmod(n, len(active))
+        for i, entry in enumerate(active):
+            assigned[entry] += each + (i < remainder)
+            edges[entry].extend(((lo, 1), (hi, -1)))
+            if row.get("sent") is not None:
+                waits.append(left - row["sent"])
+            prior = previous.get(entry)
+            if prior is not None and left >= prior:
+                subsequent.append(left-prior)
+            previous[entry] = max(right, prior or 0)
+    peaks = {}
+    for entry, events in edges.items():
+        count = peak = 0
+        for _, delta in sorted(events):
+            count += delta
+            peak = max(peak, count)
+        peaks[entry] = peak
+    if sum(assigned.values()) + unknown != service:
+        raise ValueError("nonconserving attribution")
+    return dict(service_ns=service, entry_ns=dict(assigned), shared_ns=shared, unknown_ns=unknown,
+                dropped=dropped, fuel=fuel, unknown_fuel=unknown_fuel, clipped=incomplete,
+                peak_checks=peaks, by_queue=dict(lanes), intervals=len(seen),
+                dispatch_wait_ns=distribution(waits), observed_gap_ns=distribution(subsequent),
+                concentration={str(n): sum(x for _, x in assigned.most_common(n))/service if service else None
+                               for n in (1, 2, 10)})
+
+
+def _need_group(priority):
+    support = priority["support"]
+    group = "unsupported" if not support else "one" if support == 1 else "multiple"
+    depth = priority["depth"]
+    band = next(label for top, label in ((20, "<20"), (100, "20–99"), (1000, "100–999"),
+                                        (10000, "1,000–9,999"), (100000, "10,000–99,999"),
+                                        (math.inf, "100,000+")) if depth < top)
+    return f"{group}/{band}"
+
+
+def qualification_costs(path, start, end, *, limit=32768):
+    """Bound optional detail. Need describes the lead recipient at dispatch."""
+    rows = []
+    observed = {}
+    needs = defaultdict(lambda: dict(service_ns=0, wait_ticks=[], queue_wait_ns=[], first_ns=[], resume_ns=[]))
+    dropped = 0
+    attempts = Counter()
+    decisions = Counter()
+    with gzip.open(path, "rt", encoding="utf8", newline="") as stream:
+        for row in csv.DictReader(stream):
+            sent = int(row["sent_ns"])
+            left = sent + int(row["queue_ns"])
+            right = left + int(row["worker_ns"])
+            if not clip((left, right), (start, end)):
+                continue
+            key = row["work"], row["epoch"], row["cursor"], sent
+            fingerprint = hashlib.sha256(repr(row).encode()).digest()
+            if key in observed:
+                if observed[key] != fingerprint:
+                    raise ValueError("conflicting traced invocation")
+                continue
+            if len(rows) >= limit:
+                dropped += 1
+                continue
+            observed[key] = fingerprint
+            sample = json.loads(row.get("details") or "{}")
+            if decision := sample.get("scheduling"):
+                priority = decision["priority"]
+                decisions["observations"] += 1
+                decisions["oldest"] += int(decision["oldest"])
+                decisions["no_support"] += int(priority["support"] == 0)
+                decisions["known_prior"] += int(isinstance(priority["prior"], dict))
+                decisions["no_end"] += int(priority["extent"] is None)
+                decisions["other_owners"] += int(decision["owners"] > 0)
+                if "depth" in priority:
+                    group = needs[_need_group(priority)]
+                    group["service_ns"] += min(right, end) - max(left, start)
+                    group["queue_wait_ns"].append(left - sent)
+                    group["first_ns" if not priority["depth"] else "resume_ns"].append(left - sent)
+                    if "tick" in decision:
+                        group["wait_ticks"].append(decision["tick"] - decision["waiting"])
+            trace = sample.get("attempt_trace")
+            if trace is None:
+                attempts["unobserved_slices"] += 1
+            elif left < start or right > end:
+                attempts["boundary_slices"] += 1
+            else:
+                attempts["omitted"] += trace["dropped"]
+                for item in trace["records"]:
+                    attempts["observed"] += 1
+                    attempts["spent"] += item["spent"]
+                    attempts["granted"] += item["limit"]
+                    attempts["exhausted"] += int(item["outcome"] == "fuel_exhausted")
+            rows.append(dict(key=key,
+                             start=left, end=right, sent=sent, active=sample.get("active", []),
+                             fuel=sample.get("fuel"), queue=row["queue"]))
+    totals = sequence_service(sorted(rows, key=lambda r: r["start"]), (start, end), dropped=dropped)
+    entries = Counter(totals.pop("entry_ns"))
+    peaks = totals.pop("peak_checks")
+    totals["busiest"] = [dict(entry=e, service_ns=n, simultaneous=peaks[e])
+                         for e, n in entries.most_common(10)]
+    totals["entries"] = len(entries)
+    totals["attempts"] = dict(attempts)
+    totals["scheduling"] = dict(decisions)
+    totals["by_need"] = {key: {k: distribution(v) if isinstance(v, list) else v
+                               for k, v in charges.items()} for key, charges in needs.items()}
+    return totals

@@ -7,6 +7,37 @@ from contextlib import contextmanager
 from .discovery_windows import CURRENT_BANDS
 
 
+# A cooperative target between calls. The process watchdog is independent.
+TURN_NS = 500_000_000
+
+
+def probe_ordinals(policy, confirmed, count):
+    """Study-only schedules. Ordinals start at zero. Unknown ends are skipped."""
+    if policy not in {"ordered", "reuse", "thousand", "last", "both", "geometric"}:
+        raise ValueError("unknown verification study policy")
+    if policy == "ordered" or confirmed < 100 or count is None:
+        return ()
+    targets = []
+    if policy in {"thousand", "both", "reuse"}:
+        targets.append(999)
+    if policy == "geometric":
+        ordinal = 999
+        while ordinal < count:
+            targets.append(ordinal)
+            ordinal = 10 * ordinal + 9
+    if policy in {"last", "both", "reuse"}:
+        targets.append(count - 1)
+    return tuple(i for i in dict.fromkeys(targets) if confirmed < i < count)
+
+
+def turn_limit(positions, elapsed, previous, maximum, target_ns):
+    """Adapt by observed service. Bound growth and preserve forward progress."""
+    if not positions or not target_ns:
+        return maximum
+    estimate = positions * target_ns // max(1, elapsed)
+    return min(maximum, previous * 2, max(1, estimate))
+
+
 _canonical = json.JSONEncoder(sort_keys=True, separators=(",", ":"))
 
 
@@ -70,7 +101,8 @@ class OriginalVerifier:
         self.validate()
         return self.reader.stale_entries(stamps) if stamps else set()
 
-    def start(self, group, *, checkpoint=None, escalating=False, exclusive=False, allowance=0, probes=(), committed=None):
+    def start(self, group, *, checkpoint=None, escalating=False, exclusive=False, allowance=0, probes=(),
+              committed=None, direct=False, priority=None, replay=None):
         """Ordered by default. Explicit probes consume the same slice allowance."""
         from . import _native, evidence, matching, tested
 
@@ -80,7 +112,14 @@ class OriginalVerifier:
         if type(allowance) is not int or not 0 <= allowance <= 3:
             raise ValueError("invalid verifier allowance")
         lineage = group.proposals[0]["rewrite"]
-        policy = [group.policy, _native.PREFIX_FUEL if escalating else "ordinary/v1", allowance]
+        mode = json.loads(group.policy)[1]
+        if mode == _native.PREFIX_FUEL_V2:
+            direct = True
+        if direct and (not escalating or mode not in (_native.PREFIX_FUEL, _native.PREFIX_FUEL_V2)):
+            raise ValueError("incompatible direct grant policy")
+        policy = [group.policy, mode if escalating else "ordinary/v1", allowance]
+        if direct:
+            policy.append("sparse-grants/v1")
         evaluation = evidence.identity_digest(group.identity)
 
         def validate(entry, check):
@@ -99,12 +138,14 @@ class OriginalVerifier:
         resolved = tested.RecipientResults(
             self.store, self.reader, self.reader.revision, group.recipients,
             split=matching.SPLIT, rules=[lineage["version"], *lineage["rules"]],
-            policy=policy, binding=group.work.identity, lookup=checkpoint is None and not probes,
+            policy=policy, binding=group.work.identity, lookup=checkpoint is None and not probes and replay is None,
             validate=validate, committed=committed,
         )
         pending = group.work.check(str(self.root), self.reader.revision, resolved.missing,
                                    checkpoint=checkpoint, escalating=escalating,
-                                   release_completed=exclusive, allowance=allowance)
+                                   release_completed=exclusive, allowance=allowance,
+                                   grant_policy=mode if direct else None, priority=priority,
+                                   replay=encode(replay) if replay is not None else None)
         for entry, ordinal in probes:
             if entry not in resolved.missing:
                 raise ValueError("probe outside current recipients")
@@ -136,12 +177,12 @@ class RecipientCheck:
         self.reused = resolved.reused
         self._staged = None
 
-    def advance(self, positions):
+    def advance(self, positions, *, target_ns=None):
         self.verifier.validate()
         # The native cursor has advanced. Keep this delta until the entire
         # write succeeds so retry never loses or re-executes its last pair.
         if self._staged is None:
-            self._staged = self.pending.advance(positions)
+            self._staged = self.pending.advance(positions, target_ns=target_ns)
         result = json.loads(self._staged)
         self.verifier.validate()
         stamps = {e: self.resolved._stamps[e] for e, check in self.reused.items()
@@ -150,6 +191,10 @@ class RecipientCheck:
             if entry in result["receipts"]:
                 check["coverage"] = result["receipts"][entry]
                 check["retries"] = result["retries"].get(entry, [])
+            if entry in result["grants"]:
+                check["grants"] = result["grants"][entry]
+            if entry in result["inherited"]:
+                check["inherited"] = result["inherited"][entry]
             if entry in result["sparse"]:
                 check["sparse"] = result["sparse"][entry]
             if self.allowance:
@@ -311,9 +356,12 @@ def authenticated_prefix(reader, entry, prompt, previous, binding_id, old_reader
     revision = previous.get("revision", coverage.get("revision"))
     if old_reader is not None and revision != old_reader.revision:
         raise ValueError("wrong historical catalog revision")
+    attempts = previous.get("retries", [])
+    if previous.get("grants"):
+        attempts = dict(retries=attempts, grants=previous["grants"], inherited=previous.get("inherited"))
     source, count, checkpoint = json.loads(reader.source_prefix(
         entry, prompt, previous["source_id"], previous["matched"],
-        binding_id, json.dumps(previous.get("retries", [])), previous.get("checked_indices"), old_reader))
+        binding_id, json.dumps(attempts), previous.get("checked_indices"), old_reader))
     if source["revision"] != reader.revision or source["entry"] != entry:
         raise ValueError("inconsistent published source identity")
     return source, count, checkpoint

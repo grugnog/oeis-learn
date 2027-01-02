@@ -341,7 +341,7 @@ def test_revocation_and_extended_catalog(catalog, tmp_path, monkeypatch):
             result["structure"] = "(program (return (int 0)))"
         return json.dumps(result)
 
-    with Run(old.catalog, args[-1], "cpu", fast_workers=1, solver_workers=1, check_workers=1) as run:
+    with Run(old.catalog, args[-1], "cpu", guard_rewrites=True, fast_workers=1, solver_workers=1, check_workers=1) as run:
         session = run.archive
         parent = session.donor_parent(entry, IDENTITY)
         assert parent["refit"] == dict(proposal=parent["proposal"], structure=padded,

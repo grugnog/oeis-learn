@@ -408,8 +408,16 @@ impl CatalogReader {
                 prior.verify_current().map_err(diagnostic)?;
             }
             source.verify_current().map_err(diagnostic)?;
-            let checkpoint = score::checks::prefix_checkpoint(binding, &receipt, count, retries)?;
-            json(&(receipt, count, checkpoint))
+            let (usable, checkpoint) =
+                score::checks::prefix_checkpoint(binding, &receipt, count, retries)?;
+            // A complete re-attestation retains the old permission. A new
+            // lease may inherit only attempts its own envelope authorizes.
+            let prefix = if source_id == receipt.source_id && count == receipt.count {
+                count
+            } else {
+                usable
+            };
+            json(&(receipt, prefix, checkpoint))
         })
         .map_err(err)
     }
@@ -822,6 +830,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("GUEST_SHA256", identity::digest(GUEST, None).map_err(err)?)?;
     module.add("ORIGINAL_POLICY", score::checks::POLICY)?;
     module.add("PREFIX_FUEL", score::checks::PREFIX_FUEL)?;
+    module.add("PREFIX_FUEL_V2", score::checks::PREFIX_FUEL_V2)?;
     module.add("VISIBLE_SPLIT", crate::catalog::VISIBLE_SPLIT)?;
     module.add("SOURCE_PARSER", crate::catalog::SOURCE_PARSER)?;
     module.add_function(wrap_pyfunction!(coverage_seal, module)?)?;

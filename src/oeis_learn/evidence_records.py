@@ -47,3 +47,17 @@ class Occurrence(NamedTuple):
     @property
     def references(self):
         return self.binding, self.proof, self.proposal, self.evaluation, self.selection
+
+
+def verify_grants(result, fuel, mode):
+    """Current ranges and any imported staircase use one checked grant schedule."""
+    from . import _native
+    from .tested import encode
+
+    if not result.get("grants"):
+        raise ValueError("missing verification grants")
+    try:
+        policy = mode or result["grants"][-1]["grants"][-1]["policy"]
+    except (TypeError, KeyError, IndexError) as exc:
+        raise ValueError("invalid verification grants") from exc
+    _native.verify_grants(encode(result).decode(), fuel, policy)

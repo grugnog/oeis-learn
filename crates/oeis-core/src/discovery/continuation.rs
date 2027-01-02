@@ -84,6 +84,55 @@ const CHECKS: &[Check] = &[
         part: "0",
         fields: "singleton,through,visited,tiers",
     },
+    Check {
+        kind: 10,
+        table: "screen_roots",
+        owner: "evaluation",
+        part: "0",
+        fields: "evaluation,owner,identity,requested,certificate",
+    },
+    Check {
+        kind: 11,
+        table: "screen_waiters",
+        owner: "work",
+        part: "0",
+        fields: "work,evaluation,origins",
+    },
+    Check {
+        kind: 20,
+        table: "service_work",
+        owner: "work",
+        part: "0",
+        fields: "work,evaluation,audit",
+    },
+    Check {
+        kind: 21,
+        table: "service_recipient",
+        owner: "work",
+        part: "entry",
+        fields: "work,entry,page,born,waiting,depth,extent,cursor",
+    },
+    Check {
+        kind: 22,
+        table: "service_assignment",
+        owner: "work",
+        part: "entry",
+        fields: "work,entry,epoch,decision",
+    },
+    Check {
+        kind: 23,
+        table: "service_effort",
+        owner: "entry",
+        part: "0",
+        fields: "entry,charged_ns,last,turns",
+    },
+    Check {
+        kind: 24,
+        table: "service_clock",
+        owner: "singleton",
+        part: "0",
+        fields: "singleton,initialized,dispatched,oldest,charged_ns",
+    },
 ];
 
 impl Check {
@@ -105,13 +154,14 @@ impl Check {
 // A file-header capability survives a missing table, trigger or set of rows.
 // Only a fresh database or the authenticated install of a predecessor can
 // move from the unmarked header to this version.
-const VERSION: i64 = 0x4f45_0001;
+pub(super) const PREVIOUS: i64 = 0x4f45_0001;
+pub(super) const VERSION: i64 = 0x4f45_0002;
 
 pub(super) fn version(db: &Connection) -> Result<i64> {
     db.query_row("PRAGMA main.user_version", [], |row| row.get(0))
 }
 
-fn schema(db: &Connection) -> Result<[u8; 32]> {
+fn schema(db: &Connection, extended: bool) -> Result<[u8; 32]> {
     // Include the exact definitions of the tables, indexes and triggers.
     // Upgraded tables may have been built with ALTER TABLE. A physical
     // repack can move root pages without changing any of these definitions.
@@ -120,25 +170,39 @@ fn schema(db: &Connection) -> Result<[u8; 32]> {
         "SELECT type,name,tbl_name,sql FROM main.sqlite_schema
         WHERE tbl_name IN ('work_items','work_gaps','work_load','work_pages','work_objects',
             'work_clock','work_flow','work_intake','work_repair','visible_order',
-            'visible_load','continuation_checks') ORDER BY type,name",
-        [],
+            'visible_load','continuation_checks')
+         OR (? AND (tbl_name GLOB 'service_*' OR tbl_name GLOB 'screen_*'))
+         ORDER BY type,name",
+        [extended],
     )
 }
 
 pub(super) fn current(db: &Connection) -> Result<bool> {
-    if version(db)? != VERSION || !db.table_exists(Some("main"), "continuation_checks")? {
+    let version = version(db)?;
+    if !matches!(version, VERSION | PREVIOUS)
+        || !db.table_exists(Some("main"), "continuation_checks")?
+    {
         return Ok(false);
     }
     db.prepare_cached(
         "SELECT 1 FROM continuation_checks WHERE kind=9 AND key=1 AND part=0 AND value=?",
     )?
-    .exists([schema(db)?])
+    .exists([schema(db, version == VERSION)?])
 }
 
 /// Keep all earlier witnesses, including any damage, on upgrade. The five
 /// original kinds are populated only if the predecessor predates them.
 pub(super) fn initialize(db: &Connection, prior_checks: bool) -> Result<()> {
-    for check in CHECKS.iter().filter(|c| !prior_checks || c.kind > 5) {
+    let previous = version(db)? == PREVIOUS;
+    if previous {
+        // Only the verified predecessor can replace the old layout seal.
+        // Kinds 1..8 are immutable inputs to the private conversion.
+        db.execute("DELETE FROM continuation_checks WHERE kind=9", [])?;
+    }
+    for check in CHECKS
+        .iter()
+        .filter(|c| !prior_checks || c.kind > if previous { 9 } else { 5 })
+    {
         db.execute(
             &format!("INSERT INTO continuation_checks {}", check.projection()),
             [],
@@ -146,13 +210,28 @@ pub(super) fn initialize(db: &Connection, prior_checks: bool) -> Result<()> {
     }
     db.execute(
         "INSERT INTO continuation_checks VALUES(9,1,0,?)",
-        [schema(db)?],
+        [schema(db, true)?],
     )?;
     db.pragma_update(None, "user_version", VERSION)
 }
 
 pub(super) fn valid(db: &Connection, current: bool) -> Result<bool> {
-    let last = if current { 9 } else { 5 };
+    let last = if !current {
+        5
+    } else if version(db)? == PREVIOUS {
+        9
+    } else {
+        24
+    };
+    // Reserved numbers are not an exemption from verification.
+    let mut present = db.prepare_cached("SELECT DISTINCT kind FROM continuation_checks")?;
+    let mut kinds = present.query([])?;
+    while let Some(row) = kinds.next()? {
+        let kind: i64 = row.get(0)?;
+        if kind != 9 && !CHECKS.iter().any(|c| c.kind == kind) {
+            return Ok(false);
+        }
+    }
     if db
         .prepare_cached(
             "SELECT 1 FROM continuation_checks WHERE kind<1 OR kind>? OR
@@ -183,6 +262,9 @@ pub(super) fn valid(db: &Connection, current: bool) -> Result<bool> {
 }
 
 pub(super) fn legal_schedule(db: &Connection) -> Result<bool> {
+    if version(db)? == VERSION && !super::schedule::verify(db)? {
+        return Ok(false);
+    }
     // An intake rotation may already be over. Its original width cannot
     // exceed the number of prior submissions. The repair pass can also be
     // exhausted before the next refill removes its cursor.

@@ -19,6 +19,31 @@ use std::{
     thread::{self, JoinHandle},
 };
 
+/// Keep the normal dispatch and source-reading window plus a finite
+/// allowance for a single non-preemptible input, independent of turn size.
+/// The lease stores 2^extra. Never shorten an inherited manual authority.
+#[cfg_attr(feature = "pyo3", pyo3::pyfunction)]
+pub fn evaluation_watchdog_ns(transport_ns: u64, allowance: u64) -> Option<u64> {
+    use crate::runtime::{Grant, GrantPolicy, Rules};
+
+    if !allowance.is_power_of_two() || allowance > 8 || transport_ns == 0 {
+        return None;
+    }
+    let envelope = Grant::new(
+        Rules::default().fuel,
+        GrantPolicy::V2,
+        10_000,
+        None,
+        allowance.trailing_zeros() as usize,
+        None,
+    )
+    .ok()?;
+    // One second per 256M units. Round up. A timeout is an interruption,
+    // never a depleted fuel receipt. Dispatch is bounded by the same clock.
+    let extra = envelope.limit.div_ceil(256_000_000) * 1_000_000_000;
+    transport_ns.checked_add(extra)
+}
+
 pub fn now() -> u64 {
     let t = clock_gettime(ClockId::Monotonic);
     t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64

@@ -50,6 +50,14 @@ def read(db, raw, *, reader, identity, occurrence=None):
     if position != ordinal or record is None or record[0][0] != identity:
         raise ValueError("wrong installed audit identity")
     _, original, result = record[:3]
+    prior = original.get("qualification") or {}
+    if "grants" in prior or "inherited" in prior:
+        from .evidence import _coverage
+
+        # Check the immutable source and budget before the dependent audit
+        # can inherit an original binding from its comparison owner.
+        _coverage(prior, record[0][2], prior["coverage"]["revision"], len(original["prompt"]),
+                  original["binding"]["executable"]["rules"]["fuel"])
     restored = dict(original, checkpoint=result.get("checkpoint"), coverage=result["coverage"])
     owner = restored.get("comparison_owner", identity)
     indexed = restored if identity == owner else dict(restored, history=None, original_ref=owner)

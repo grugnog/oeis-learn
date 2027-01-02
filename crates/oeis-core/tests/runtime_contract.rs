@@ -461,3 +461,134 @@ fn execution_owner_restores_one_exact_batch_or_nothing() {
     assert_eq!(fresh.stats().pinned, 1);
     assert_eq!(fresh.stats().calls, 0);
 }
+
+#[test]
+fn checked_grants_cover_all_thresholds_and_exact_tenth() {
+    use oeis_core::runtime::{Grant, GrantPolicy};
+    for prefix in (0..30)
+        .chain(990..1010)
+        .chain(9990..10010)
+        .chain([usize::MAX])
+    {
+        let ordinary: u64 = match prefix {
+            0..20 => 1,
+            20..1000 => 4,
+            1000..10000 => 16,
+            _ => 64,
+        };
+        for extra in 0..=3 {
+            let manual = ordinary * 4u64.pow(extra as u32);
+            let old = Grant::new(1, GrantPolicy::V1, prefix, None, extra, None).unwrap();
+            assert_eq!(old.limit, manual);
+            for (count, improvement, extent) in [
+                (0, false, None),
+                (1, true, None),
+                (4, false, None),
+                (4, false, Some(1100)),
+                (4, false, Some(1111)),
+                (4, false, Some(1112)),
+            ] {
+                if extent.is_some_and(|n| n <= prefix) {
+                    continue;
+                }
+                let priority =
+                    count == 0 || improvement || extent.is_some_and(|n| (n - prefix) * 10 <= n);
+                let automatic = match prefix {
+                    0..1000 => ordinary,
+                    1000..10000 if priority => 64,
+                    1000..10000 => 16,
+                    _ => 128,
+                };
+                let grant = Grant::new(
+                    1,
+                    GrantPolicy::V2,
+                    prefix,
+                    extent,
+                    extra,
+                    Some((count, improvement, 11)),
+                )
+                .unwrap();
+                assert_eq!(grant.limit, manual.max(automatic));
+            }
+        }
+    }
+    for (p, expected) in [(1799, 16), (1800, 64), (1801, 64)] {
+        assert_eq!(
+            Grant::new(1, GrantPolicy::V2, p, Some(2000), 0, Some((2, false, 3)))
+                .unwrap()
+                .limit,
+            expected
+        );
+    }
+    assert!(Grant::new(u64::MAX, GrantPolicy::V1, 20, None, 0, None).is_err());
+    assert!(Grant::new(1, GrantPolicy::V2, 1000, None, 0, None).is_err());
+    assert!(Grant::new(1, GrantPolicy::V1, 20, None, 4, None).is_err());
+}
+
+#[test]
+fn direct_ceiling_is_not_an_attempt_at_every_lower_limit() {
+    let source = "(program (return $index))";
+    let mut exe = lower(&parse(source, false).unwrap()).unwrap();
+    let mut rt = Runtime::new(GUEST).unwrap();
+    let ordinary = rt.owner(source, &[], &exe).unwrap();
+    ordinary.execute("-17");
+    exe.rules.fuel = ordinary.stats().fuel_used.div_ceil(8);
+    let owner = rt.owner(source, &[], &exe).unwrap();
+    let base = exe.rules.fuel;
+    let high = owner.verify_at("-17", base * 16, true).unwrap();
+    assert_eq!(high.answer.value.as_deref(), Some("-17"));
+    assert_eq!(owner.attempts("-17").len(), 1);
+    assert_eq!(owner.attempts("-17")[0].0, base * 16);
+    assert!(owner.verify_at("-17", base * 4, false).is_none());
+    assert_eq!(owner.stats().calls, 1);
+    let saved = owner.snapshot().unwrap();
+    let fresh = Runtime::new(GUEST)
+        .unwrap()
+        .owner(source, &[], &exe)
+        .unwrap();
+    fresh.import(&saved).unwrap();
+    assert_eq!(
+        fresh.verify_at("-17", base * 128, false).unwrap().fuel,
+        base * 16
+    );
+    assert_eq!(fresh.execute("-17").outcome, "fuel_exhausted");
+    assert_eq!(
+        fresh
+            .verify_at("-17", base * 4, true)
+            .unwrap()
+            .answer
+            .outcome,
+        "fuel_exhausted"
+    );
+    assert_eq!(fresh.stats().calls, 2);
+    assert_eq!(
+        fresh
+            .attempts("-17")
+            .iter()
+            .map(|a| a.0)
+            .collect::<Vec<_>>(),
+        [base, base * 4, base * 16]
+    );
+
+    // Build the predecessor's payload independently of the new writer.
+    let old = |calls: &[(u64, oeis_core::runtime::Execution)]| {
+        let data =
+            serde_json::to_vec(&(vec![fresh.known("-17").unwrap()], vec![("-17", calls)])).unwrap();
+        oeis_core::identity::encode(
+            "execution-ledger/prefix-fuel-v1",
+            &[owner.identity(), &data],
+        )
+        .unwrap()
+    };
+    let attempts = fresh.attempts("-17");
+    let historical = Runtime::new(GUEST)
+        .unwrap()
+        .owner(source, &[], &exe)
+        .unwrap();
+    assert!(historical.import(&old(&attempts[2..])).is_err());
+    assert!(historical.attempts("-17").is_empty());
+    historical.import(&old(&attempts[1..])).unwrap();
+    assert_eq!(historical.attempts("-17"), attempts);
+    assert_eq!(historical.stats().calls, 0);
+    assert_eq!(historical.stats().restored, 3);
+}

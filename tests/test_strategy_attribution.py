@@ -121,3 +121,38 @@ def test_current_routes_one_first_and_indirect_credit(catalog, tmp_path):
         publisher.publish(withdraw=[first[LONG]])
         assert counters.report()["first_current"] == 2
         assert attribution.CurrentDiscovery(db).report() == counters.report()
+
+
+def test_trial_policy_survives_partial_release_and_disallows_a_silent_arm_change(catalog, tmp_path):
+    from contextlib import closing
+    from unittest.mock import patch
+    import pytest
+
+    root = catalog({f"A{i:06}": [(n, n + (i == 2)) for n in range(32)] for i in range(1, 18)})
+    state = tmp_path / "trial"
+    options = dict(fast_workers=1, solver_workers=1, check_workers=1, seed=511)
+    with closing(Run(root, state, "cpu", allocation_study="maturity", **options)) as run:
+        for _ in range(512):
+            run.allocation.model(True)
+        first, second, *_ = next_page(run)
+        run.submit(second, IDENTITY, source="independent")
+        run.submit(first, IDENTITY, source="model")
+        drain_run(run, learn=False)
+        counts = run.progress()["current_discovery"]
+        assert counts["first_current"] == 16 and sum(counts["by_route"].values()) == 16
+        assert counts["by_route"]["cross_target"] >= 15
+        run.decode_pages()
+        with patch.object(run, "propose") as submit:
+            run.release_page()
+            assert run.decoded_pages
+            run.save()
+            submit.reset_mock()
+            run.release_page()
+            expected = submit.call_args_list, run.allocation.snapshot(), run.rng.getstate()
+    with closing(Run(root, state, "cpu", **options)) as resumed:
+        with patch.object(resumed, "propose") as submit:
+            resumed.release_page()
+            assert (submit.call_args_list, resumed.allocation.snapshot(), resumed.rng.getstate()) == expected
+        assert resumed.progress()["current_discovery"] == counts
+    with pytest.raises(ValueError, match="allocation"):
+        Run(root, state, "cpu", allocation_study="double", **options)

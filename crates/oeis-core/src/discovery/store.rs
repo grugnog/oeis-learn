@@ -664,7 +664,8 @@ impl Store {
         })
     }
 
-    fn restore_from(&self, py: Python<'_>, source: &Store) -> PyResult<()> {
+    #[pyo3(signature=(source, *, consolidate=false))]
+    fn restore_from(&self, py: Python<'_>, source: &Store, consolidate: bool) -> PyResult<()> {
         self.require_unfrozen()?;
         self.check_thread()?;
         self.learning.ready()?;
@@ -680,12 +681,16 @@ impl Store {
             source.with_db(|db| {
                 recovery::require_layout(db)?;
                 if let Some(path) = pending.as_ref() {
-                    let installed = recovery::install(db, path)?;
+                    let installed = recovery::install(db, path, consolidate)?;
                     super::active::register(&installed, Arc::clone(&self.offer_checks))
                         .map_err(sqlite_error)?;
                     *dest = installed;
                     *pending = None;
                     Ok(())
+                } else if consolidate {
+                    Err(PyValueError::new_err(
+                        "consolidation requires a new private work image",
+                    ))
                 } else {
                     recovery::restore(dest, db)
                 }

@@ -264,6 +264,32 @@ class Workers:
         if self._vacant:
             self._restore_slots()
         self.slots.append(self._start(lane))
+        if self.timing is not None and self.timing.handoffs:
+            self.timing.handoffs.transition(self, now=self.slots[-1].opened_ns)
+
+    def transfer_idle(self, source, destination):
+        """Run under the single supervisor after collecting replies.
+
+        A rejected acknowledgement leaves Python lane and clocks untouched.
+        An endpoint that dies after the acknowledgement is replaced in the
+        new lane, with ordinary incarnation fencing on outstanding replies.
+        """
+        if self._vacant:
+            return False
+        for i, slot in enumerate(self.slots):
+            if (slot.lane != source or slot.active or slot.running or slot.timeout
+                    or slot.active.token != slot.process.id or not slot.process.idle_for_move()):
+                continue
+            if not self.scheduler.reassign(i, slot.active.token, source, destination):
+                return False
+            now = time.monotonic_ns()
+            slot.account(self.retired_time[source], now)
+            slot.opened_ns, slot.assigned_ns, slot.service_ns = now, 0, 0
+            slot.lane, slot.stage, slot.received_ns = destination, "", None
+            if self.timing is not None and self.timing.handoffs:
+                self.timing.handoffs.transition(self, now=now)
+            return True
+        return False
 
     def submit(self, stage, job):
         key = next(self.handles)

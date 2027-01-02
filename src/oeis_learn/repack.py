@@ -148,9 +148,7 @@ def _copy(source, target, files, skip, guard):
         dest = target / relative
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(path, dest)
-        if relative.parts[0] == "recovery" and not dest.name.endswith(".commit"):
-            sealed = dest.suffix == ".json" and checkpoint_pages._sealed(path)
-            checkpoint_pages.claim(dest, dest, "pack/v1 " + digest if sealed else digest)
+        checkpoint_pages.claim_copy(path, dest, relative, digest)
         if state.RecoveryPoints.digest(dest) != digest:
             raise ValueError("changed companion file")
         with dest.open("rb") as stream:

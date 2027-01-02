@@ -39,3 +39,107 @@ fn success_groups_do_not_cross_decisions() {
     assert_eq!(segments(&ordered, true), segments(&ordered, false));
     assert!(segments(&[], true).is_empty());
 }
+
+#[test]
+fn priority_tracks_the_best_independent_compatible_contributor() {
+    use oeis_core::discovery::schedule::{priority, History};
+    use rusqlite::{params, Connection};
+    let db = Connection::open_in_memory().unwrap();
+    db.execute_batch(r#"
+        CREATE TABLE fitted_evaluations(id TEXT PRIMARY KEY, binding TEXT, revision TEXT, policy TEXT,
+            structure TEXT, assignment TEXT, rules TEXT);
+        CREATE TABLE recipient_verdicts(id TEXT PRIMARY KEY,entry TEXT,evaluation TEXT,result TEXT);
+        CREATE TABLE current_examples(entry TEXT,structure TEXT,verdict TEXT);
+        CREATE TABLE recipient_sources(entry TEXT PRIMARY KEY,source TEXT);
+        CREATE TABLE discovery_epoch(generation INTEGER);
+        INSERT INTO discovery_epoch VALUES(8);
+        CREATE TABLE membership_events(verdict TEXT,kind TEXT);
+        CREATE TABLE verdict_conflicts(verdict TEXT);
+        INSERT INTO fitted_evaluations VALUES('mine','binding','v','["pin","fit",[],"split"]','s','[1]','[]');
+    "#).unwrap();
+    let at = |entry, depth, extent| priority(&db, "mine", entry, depth, extent).unwrap();
+    assert_eq!(at("never", 0, None).prior, History::Absent);
+    // Aliases, conflicting stamps, changed projection, withdrawal and a
+    // quarantined claim cannot contribute, even with a longer match.
+    let observations = [
+        ("mine", "binding", "v", "pin", "src", 99, true),
+        ("alias", "binding", "v", "pin", "src", 98, true),
+        ("old", "d", "old", "pin", "src", 97, true),
+        ("other", "e", "v", "other", "src", 96, true),
+        ("moved", "f", "v", "pin", "old", 95, true),
+        ("conflict", "g", "v", "pin", "src", 94, false),
+        ("long", "h", "v", "pin", "src", 78, true),
+        ("short", "i", "v", "pin", "src", 27, true),
+        ("zero", "j", "v", "pin", "src", 0, true),
+    ];
+    db.execute("INSERT INTO verdict_conflicts VALUES('conflict')", [])
+        .unwrap();
+    db.execute("INSERT INTO recipient_sources VALUES('entry','src')", [])
+        .unwrap();
+    for (name, binding, revision, snapshot, source, depth, _) in observations {
+        let policy = format!(r#"["{snapshot}","fit",[],"split"]"#);
+        db.execute(
+            "INSERT OR IGNORE INTO fitted_evaluations VALUES(?,?,?,?,'s','[2]','[]')",
+            params![name, binding, revision, policy],
+        )
+        .unwrap();
+        let result = format!(
+            r#"{{"source_id":"{source}","matched":{depth},"coverage":{{"count":100,"verified_end":true}}}}"#
+        );
+        db.execute(
+            "INSERT INTO recipient_verdicts VALUES(?1,'entry',?1,?2)",
+            params![name, result],
+        )
+        .unwrap();
+    }
+    let mut removed = Vec::new();
+    let mut ranks = Vec::new();
+    while let Some((name, _, _, _, _, depth, _)) = observations
+        .iter()
+        .filter(|o| {
+            o.1 != "binding"
+                && o.2 == "v"
+                && o.3 == "pin"
+                && o.4 == "src"
+                && o.6
+                && !removed.contains(&o.0)
+        })
+        .max_by_key(|o| o.5)
+    {
+        let priority = at("entry", 12, Some(100));
+        assert_eq!(
+            priority.prior,
+            History::Known {
+                matched: *depth,
+                extent: Some(100),
+                contributor: (*name).to_owned()
+            }
+        );
+        ranks.push(priority.rank());
+        db.execute(
+            "INSERT INTO membership_events VALUES(?,'withdrawal')",
+            [name],
+        )
+        .unwrap();
+        removed.push(*name);
+    }
+    assert_eq!(ranks.len(), 3);
+    assert!(ranks.windows(2).all(|p| p[0] > p[1]));
+    assert_eq!(at("entry", 0, None).prior, History::Unknown);
+    let weak = at("never", 1, None);
+    assert!(at("never", 90, Some(100)).rank() < weak.rank());
+    assert!(at("never", 90, Some(100)).rank() < at("never", 90, None).rank());
+    db.execute(
+        "INSERT INTO current_examples VALUES('never','s','long')",
+        [],
+    )
+    .unwrap();
+    assert!(at("never", 1, None).improvement);
+    db.execute(
+        "UPDATE fitted_evaluations SET assignment='[0]' WHERE id='long'",
+        [],
+    )
+    .unwrap();
+    assert!(!at("never", 1, None).improvement);
+    assert!(at("never", 1, None).rank() > weak.rank());
+}

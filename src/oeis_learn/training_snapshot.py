@@ -1,6 +1,8 @@
 """Ordered learning projections and compressed visible-parent checkpoints."""
 
 import base64
+from dataclasses import dataclass
+import math
 import json
 import zlib
 from random import Random
@@ -41,6 +43,7 @@ class CurrentTraining:
 
     def __init__(self, db, snapshot, epoch, generation, keys=None, *, index=None, prior=None):
         self._db, self._snapshot, self._epoch = db, snapshot, epoch
+        self.exposure = None
         self.generation = generation
         self.revision = None
         self.examples = {}
@@ -142,6 +145,9 @@ class CurrentTraining:
                         or self.origins[entry, structure] != origin or row[2] != weight):
                     raise ValueError("changed training projection")
                 rows.append((entry, row))
+            if self.exposure is not None:
+                self._sampled = [entry for entry, _ in rows]
+                self.exposure.sample(self._sampled, self.active_time())
             return ticket, rows
         except BaseException:
             _native.uncertain_update(self._db)
@@ -154,6 +160,8 @@ class CurrentTraining:
         try:
             optimizer_step()
             _native.finish_update(self._db, sampled, True)
+            if self.exposure is not None:
+                self.exposure.applied(self._sampled, self.active_time())
         except BaseException:
             _native.uncertain_update(self._db)
             raise
@@ -229,3 +237,105 @@ def offer_usage(db, window):
         dict(start=start, end=end, before=before, after=after)).fetchone()
     return dict(offers_first_used=first, new_offers_used=recent,
                 new_alternatives_offered=alternatives, new_alternatives_used=applied)
+
+
+class LearningRotation:
+    """One productive rotation under admission pressure can incur one draw."""
+
+    def __init__(self, due=None, progress=None):
+        if (due is None) != (progress is None) or due is not None and any(
+                type(value) is not int or value < 0 for value in (due, progress)):
+            raise ValueError("invalid learning rotation")
+        self.due, self.progress = due, progress
+
+    def observe(self, turn, owners, progress, *, blocked=True):
+        if not blocked or not owners:
+            self.due = self.progress = None
+            return False
+        issue = self.due is not None and turn >= self.due and progress > self.progress
+        if self.due is None or issue:
+            self.due, self.progress = turn + owners, progress
+        return issue
+
+    def snapshot(self):
+        return [self.due, self.progress]
+
+
+@dataclass(slots=True)
+class _Use:
+    opened: float | None
+    step: int
+    active: float | None
+    seconds: float = 0
+    first_sample: float | None = None
+    first_use: float | None = None
+    first_step: int | None = None
+    last: float | None = None
+    updates: int = 0
+    replaced: bool = False
+    interrupted: bool = False
+    restored: bool = False
+
+
+def _percentiles(values):
+    if values:
+        values.sort()
+        return {f"p{q}": values[math.ceil(q * len(values) / 100) - 1] for q in (50, 95, 99, 100)}
+
+
+class Exposure:
+    """Detailed profile only. Unknown opening offer dates stay unknown."""
+
+    def __init__(self, opening, now=0.):
+        self.rows = {e: _Use(None, 0, now) for e in opening}
+        self.steps = 0
+
+    def offer(self, entries, now, *, withdrawn=()):
+        for entry in withdrawn:
+            row = self.rows.get(entry)
+            if row is not None and row.active is not None:
+                row.seconds += now - row.active
+                row.active = None
+                row.interrupted = True
+        for entry in entries:
+            row = self.rows.get(entry)
+            if row is None:
+                self.rows[entry] = _Use(now, self.steps, now)
+            elif row.active is None:
+                row.active = now
+                row.restored = True
+            else:
+                row.replaced = True
+
+    def sample(self, entries, now):
+        for entry in set(entries):
+            row = self.rows[entry]
+            if row.first_sample is None:
+                row.first_sample = now
+
+    def applied(self, entries, now):
+        self.steps += 1
+        for entry in set(entries):
+            row = self.rows[entry]
+            if row.first_use is None:
+                row.first_use = now
+                row.first_step = self.steps
+            row.last = now
+            row.updates += 1
+
+    def report(self, now):
+        result = {}
+        for name in ("opening", "new"):
+            rows = [r for r in self.rows.values() if (r.opened is None) == (name == "opening")]
+            timed = [r for r in rows if r.opened is not None and r.first_use is not None]
+            result[name] = dict(
+                offered=len(rows), sampled=sum(r.first_sample is not None for r in rows),
+                used=sum(r.updates > 0 for r in rows), recurrent=sum(r.updates > 1 for r in rows),
+                unknown=sum(r.last is None for r in rows), continuous=sum(not r.interrupted for r in rows),
+                replaced=sum(r.replaced for r in rows), withdrawn=sum(r.active is None for r in rows),
+                restored=sum(r.restored for r in rows),
+                eligible_seconds=sum(r.seconds + (now-r.active if r.active is not None else 0) for r in rows),
+                first_use_s=_percentiles([r.first_use - r.opened for r in timed]),
+                first_use_steps=_percentiles([r.first_step - r.step for r in timed]),
+                oldest_use_s=max((now-r.last for r in rows if r.last is not None), default=None))
+        return result

@@ -517,7 +517,8 @@ def test_direct_markers_require_a_complete_envelope(fault):
     from oeis_learn import _native, native_workers
 
     ep = native_workers.Endpoint(_native.Supervisor(), marker_worker, None, None)
-    lease = SimpleNamespace(queue="fresh", work_id="check", owner="worker", cursor=1, attempt=1, epoch=1)
+    lease = SimpleNamespace(queue="fresh", work_id="check", owner="worker",
+                            cursor=1, attempt=1, epoch=1, allowance=1)
     try:
         ep.send_checks([dict(lease=lease, cursor=1, fault=fault)], wall=30)
         assert next_event(ep)[:2] == ("started", 1)
@@ -548,7 +549,8 @@ def test_direct_worker_checks_members_once_and_preserves_the_transport_prefix():
     ep = native_workers.Endpoint(io, worker, None, echo_assignment)
     try:
         jobs = [dict(lease=SimpleNamespace(queue="fresh", work_id=f"check-{i}", owner="worker",
-                                          cursor=i, attempt=1, epoch=i + 1), cursor=i, size=size)
+                                          cursor=i, attempt=1, epoch=i + 1, allowance=1 << (i % 4)),
+                     cursor=i, size=size)
                 for i, size in enumerate((0, 1, 1200, 70_000, (1 << 20) + 3))]
         ep.send_checks(jobs, wall=30)
         for job in jobs:

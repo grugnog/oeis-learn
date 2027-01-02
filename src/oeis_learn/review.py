@@ -504,6 +504,10 @@ class Service:
 
             binding = json.loads(saved[0])
             history = selection_history(saved[2], proposal, reader, binding=binding) if saved[2] else attempt["rewrite"]
+            # A qualification-only review may carry an earlier selection.
+            # Check that dependency again when publishing a pending lease.
+            if rewrite_failures.blocked(self.db, history):
+                return None
             return dict(binding=binding, history=history, attempt=attempt, verdict=verdict)
         from .historical_audit import for_review
 
@@ -535,8 +539,13 @@ class Service:
             self.finish(row["id"], number, {}, "unavailable")
             return True
         original = selected if op == "qualify" else history["original"]
+        # A changed source can retain a verified prefix with direct
+        # attempts. Resume only under its recorded verification policy.
+        checkpoint = data.get("checkpoint")
+        grants = json.loads(checkpoint)[1]["pending"][entry].get("grants") if checkpoint else None
+        policy = grants[-1]["grants"][-1]["policy"] if grants else self.session.configuration["policy"]
         batch = matching.FittedBatch(self.session.index, self.session.snapshot,
-                    policy=self.session.configuration["policy"], rules=() if revoked or op == "qualify" else self.session.rules)
+                    policy=policy, rules=() if revoked or op == "qualify" else self.session.rules)
         origin, version, attempted = provenance(data, self.session.index, entry)
         # A canceled comparison remains replayable. Only its surviving
         # subscribers may continue this exact proposal and its proof.
@@ -550,11 +559,14 @@ class Service:
             return True
         target = dict(job=row["id"], number=number, entry=entry, generation=self.session.publisher.generation,
                       receipt=receipt, source=source, dependency=dependency, stage_only=op == "simplify",
-                      checkpoint=data.get("checkpoint") if group.binding == selected else None,
+                      checkpoint=checkpoint if group.binding == selected else None,
                       universal=revoked or group.binding != selected)
-        payload = pack(dict(group_payload(group, group.proposals), review=target,
-                            compare=op in ("simplify", "both") and not revoked,
-                            epoch=self.session.publisher.epoch))
+        request = dict(group_payload(group, group.proposals), review=target,
+                       compare=op in ("simplify", "both") and not revoked,
+                       epoch=self.session.publisher.epoch)
+        if grants:
+            request["direct_fuel"] = True
+        payload = pack(request)
         size = len(payload)
         if size > space:
             return False
