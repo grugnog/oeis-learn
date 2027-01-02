@@ -477,7 +477,10 @@ def render(w):
                      f"in {tree['samples']} of {tree['intervals']} resource intervals.")
     if "comparison_rate" in w["settings"]:
         rate = w["settings"]["comparison_rate"]
-        if "rewrite_guard" in w["settings"]:
+        if w["settings"].get("rewrite_guard") == "direct":
+            lines += ["", "New fits qualify the selected executable directly. Earlier checks and maintenance retain "
+                      "their original policy."]
+        elif "rewrite_guard" in w["settings"]:
             lines += ["", f"Validation compares changed programs. Full comparisons on misses are set to {rate:g}%."]
         else:
             lines += ["", f"Configured comparison rate for changed executables is {rate:g}%. "

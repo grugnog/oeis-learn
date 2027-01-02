@@ -192,6 +192,7 @@ def test_policy_settings_start_at_the_first_affected_save(catalog, tmp_path):
     assert history[0]["settings"]["solver_fit_seconds"] == history[2]["settings"]["solver_fit_seconds"] == 5.0
     assert history[1]["settings"]["solver_fit_seconds"] == 7.5
     assert [p["settings"]["comparison_rate"] for p in history] == [0, 100, 0]
+    assert [p["settings"]["rewrite_guard"] for p in history] == ["direct", "validation", "direct"]
 
 
 def test_replay_rejects_damaged_publication_before_returning_any_alternative(catalog, tmp_path):

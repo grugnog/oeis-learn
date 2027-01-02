@@ -190,6 +190,7 @@ def validate_worker_count(option, count):
 
 class Workers:
     stages = ("fast", "solver", "evaluation")
+    capture_evaluation_cost = False
 
     def __init__(self, catalog, *, fast_workers=DEFAULT_FAST_WORKERS, solver_workers=DEFAULT_SOLVER_WORKERS,
                  check_workers=DEFAULT_CHECK_WORKERS, handler=native_stage,
@@ -396,6 +397,8 @@ class Workers:
                 suffix = ".failed_service_ns" if failure else ".service_ns"
                 self.flow[slot.stage + suffix] += duration
                 if not failure:
+                    if self.capture_evaluation_cost and slot.stage == "evaluation":
+                        job["evaluation_ns"] = duration
                     if slot.stage == "solver" and self.timing.enabled and self.handler is native_stage:
                         self.timing.solver.complete(job["cursor"], duration, answer["outcome"])
                     source = job.get("proposal_source", "unknown")

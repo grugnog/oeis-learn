@@ -167,7 +167,7 @@ can pin an older image with different defaults.
 | Finish queued work without new pages | `--drain` | `--drain` |
 | Retry suspended checks | `--retry-verification` or `--extra-fuel-tiers N` (1 to 3) | Same flags, per invocation |
 | Use verified donors for edits | `--archive-transfer` off by default | On for new runs. Both interfaces keep the saved choice on resume. |
-| [Compare original and simplified programs](#track-and-replay-simplifier-failures) | Current runs check rewritten matches and re-simplifications automatically. `--compare-rewrites` extends full checks to misses. | `OEIS_COMPARE_REWRITES=0`, set to `1` for testing |
+| [Compare original and simplified programs](#track-and-replay-simplifier-failures) | New fits qualify directly. Use `--guard-rewrites` for visible checks and full checks on hits, or `--compare-rewrites` to extend full checks to misses. | `OEIS_COMPARE_REWRITES=0`, `matches` or `1` respectively |
 | [Program writer](specs/005-device-resident-grammar/quickstart.md#select-a-writer) | `--writer-backend reference` | Rust reference |
 | Save JSONL reports in `STATE/progress/` | `--log-progress` off by default | On |
 | Training duration | Continuous unless given `--run-seconds N` | Continuous until stopped |
@@ -236,6 +236,12 @@ settled worker counts in the trace passes. On HIP it checks the image
 against the checkout revision even when the state has a pinned image.
 Use `--state`, `--catalog` and `--render-node` to supply paths directly.
 A managed catalog must match `launch.json`.
+
+For a short [evaluation study](scripts/evaluation-study.md) add
+`--evaluation-study --mode system --warmup-seconds 90 --system-seconds 360`.
+The separate `evaluation.zip` includes program sources, assignments, sequence
+IDs and public b-file samples. Inspect it before sharing. Ordinary profiles
+keep their usual redacted archive.
 
 The solver tables in `review.md` show how much worker time fell above
 each shorter deadline and which replies produced fits, full visible
@@ -438,20 +444,22 @@ independent checks.
 
 ## Track and replay simplifier failures
 
-Current CPU and HIP runs compare changed bindings with their originals
-under equal limits. A visible match triggers checks at every published
-position for the origin and matching sequences. A replacement needs a
-complete successful comparison before independent qualification. Once a
-comparison rules it out, training immediately queues the original for
-catalog-wide evaluation. The remaining checks continue in the background
-even with maintenance off. Saves preserve unfinished audits. The monitor
-shows their count separately from pending recipient checks.
+Training simplifies each new fit and independently qualifies the selected
+executable against every matching sequence. By default it skips the extra
+comparison against the original. A rewrite can therefore lose a match or
+run out of fuel without falling back to the original. Checks already queued
+keep their saved policy across restarts. Their counts can keep rising.
+Re-simplification in maintenance still compares both versions. A rule
+quarantine forces comparisons.
 
-Both kinds of re-simplification wait for the comparisons to finish. A
-simplify-only job stages its choice without granting credit. A training miss normally compares only
-the visible inputs used in matching. Pass `--compare-rewrites` or set
-`OEIS_COMPARE_REWRITES=1` to check the full origin file even on a miss.
-This can add considerable work on long files.
+When changing simplification rules, use `--guard-rewrites` or
+`OEIS_COMPARE_REWRITES=matches` to compare the visible inputs under equal
+limits and extend the comparison to every published position of the
+origin and recipients on a visible match. Use `--compare-rewrites` or
+`OEIS_COMPARE_REWRITES=1` to extend full checks to the origin on misses too.
+When a comparison rules out a replacement, training queues the original for
+catalog-wide evaluation. Remaining audits continue even with maintenance
+off. The monitor reports these separately from pending recipient checks.
 
 A different integer or a change between an integer and an invalid operation
 raises an alert. The publisher reproduces the error, disables the rules in

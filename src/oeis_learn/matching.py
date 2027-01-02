@@ -431,7 +431,8 @@ def reopen_group(index, snapshot, payload, *, origins=None):
     if index.projection != snapshot["visible"] or json.loads(policy)[0] != snapshot["snapshot"]:
         raise ValueError("stale visible inputs")
     if origins is None:
-        entries, probe = sorted({p["prompt"]["entry"] for p in proposals}), any(map(rewrite.changed, proposals))
+        entries = sorted({p["prompt"]["entry"] for p in proposals})
+        probe = not payload.get("direct") and any(map(rewrite.changed, proposals))
     else:
         entries, probe = origins
     work = index.start(binding["structure"], binding["assignment"], json.dumps(binding["executable"]),

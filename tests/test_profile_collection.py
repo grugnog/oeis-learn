@@ -213,16 +213,17 @@ def test_solver_deadline_and_rewrite_checks_follow_launch_settings(profile_cli, 
 
     for split in (None, [2, 12, 14]):
         keys = set()
-        for seconds, compare in (("", "0"), ("30", "0"), ("30", "1")):
+        for seconds, compare in (("", "0"), ("30", "0"), ("30", "matches"), ("30", "1")):
             monkeypatch.setenv("OEIS_SOLVER_FIT_SECONDS", seconds)
             monkeypatch.setenv("OEIS_COMPARE_REWRITES", compare)
             options = profile_cli.learner_options("/state", "/catalog", "hip", split)
+            assert ("--guard-rewrites" in options) == (compare == "matches")
             assert ("--compare-rewrites" in options) == (compare == "1")
             assert ("--solver-fit-seconds" in options) == bool(seconds)
             if seconds:
                 assert options[options.index("--solver-fit-seconds") + 1] == seconds
             keys.add(profile_capture.manifest(dict(options=options))["id"])
-        assert len(keys) == 3
+        assert len(keys) == 4
     monkeypatch.setenv("OEIS_COMPARE_REWRITES", "unrecognized")
     with pytest.raises(ValueError, match="OEIS_COMPARE_REWRITES"):
         profile_cli.learner_options("/state", "/catalog", "cpu")

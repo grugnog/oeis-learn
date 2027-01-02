@@ -216,9 +216,9 @@ class EvaluationWorker:
                     skip = set(payload.get("skip_hits", ()))
                     correction = dict(delta, origins={e: s for e, s in settled.items() if e not in prior},
                                       survivors=[e for e in fresh if e not in skip])
-                changed = any(map(rewrite.changed, group.proposals))
-                # Every changed candidate reaching qualification gets a full
-                # paired check. Pure training misses need no b-file scan.
+                # Only new training requests can opt out. Saved cursors and
+                # maintenance keep their frozen gates, including pending audits.
+                changed = not payload.get("direct") and any(map(rewrite.changed, group.proposals))
                 full = bool(payload.get("compare") or delta["survivors"])
                 if changed:
                     seen = set(state.get("guarded", ()))
@@ -423,9 +423,11 @@ class _ArchiveSession:
 
     rules = tuple(_native.DISCOVERY_REWRITE_RULES)
     compare_rewrites = False
+    guard_rewrites = True
     execution_target = 128 << 20
     attempt_samples = None
     slice_observer = None
+    study = None
 
     def _recovering(self):
         # Training can recover only an acknowledged pair of work and learner.
@@ -585,8 +587,11 @@ class _ArchiveSession:
             for group in batch.start():
                 new = unseen(group.proposals, False)
                 if new:
-                    request = pack(dict(group_payload(group, new), epoch=self.publisher.epoch,
-                                        probes=list(probes), compare=self.compare_rewrites))
+                    payload = dict(group_payload(group, new), epoch=self.publisher.epoch,
+                                   probes=list(probes), compare=self.compare_rewrites)
+                    if not self.guard_rewrites and not self.compare_rewrites:
+                        payload["direct"] = True
+                    request = pack(payload)
                     key = address(request)
                     self.ledger.submit(key, key.encode(), [(0, self.snapshot["coverage"]["available"])],
                                        results=(request,), execution_key=group.identity)
@@ -790,9 +795,11 @@ class _ArchiveSession:
         if receipts or reply.get("correction") or reply.get("status") in ("finished", "parked"):
             profile.evaluation(self.db, unpack(lease.results[0])["proposals"], reply, receipts or {})
 
-    def receive(self, lease, frames, *, spilled=0):
+    def receive(self, lease, frames, *, spilled=0, service_ns=None):
+        observed_reply = None
         start = time.monotonic_ns() if self.detailed else None
         def commit(payload, checksum):
+            nonlocal observed_reply
             if self.detailed:
                 arrived = time.monotonic_ns()
                 owner = time.thread_time_ns()
@@ -826,6 +833,8 @@ class _ArchiveSession:
                     self._profile_solver(lease)
                     self.count(stale=len(stale))
                     return checksum
+                if self.study is not None:
+                    observed_reply = reply
                 self._correction(lease, reply.get("correction"))
                 if self.detailed:
                     validated = time.monotonic_ns()
@@ -922,6 +931,8 @@ class _ArchiveSession:
         try:
             receipt = native_workers.receive_advance(lease, frames, commit)
             self.count(**{"service_" + lease.queue: 1})
+            if observed_reply is not None:
+                self.study.observe(lease, observed_reply, service_ns)
             return receipt
         except WorkPressure:
             # The savepoint rolled back publication, comparison and lease together.
@@ -1063,7 +1074,8 @@ class _ArchiveSession:
             spilled = (sum(map(len, lease.results)) if job.get("packed") else 0)
             if result is None:
                 spilled += path.stat().st_size
-            self.receive(lease, native_workers.read_frames(path) if result is None else result, spilled=spilled)
+            self.receive(lease, native_workers.read_frames(path) if result is None else result,
+                         spilled=spilled, service_ns=job.get("evaluation_ns"))
         except BaseException:
             self.ledger.interrupt(lease)
             raise
@@ -1071,7 +1083,8 @@ class _ArchiveSession:
             self._discard_staging(issued)
 
     def rewrite_settings(self):
-        return dict(rewrite_rules=list(self.rules), rewrite_guard="validation",
+        guard = "validation" if self.guard_rewrites or self.compare_rewrites else "direct"
+        return dict(rewrite_rules=list(self.rules), rewrite_guard=guard,
                     comparison_rate=100 if self.compare_rewrites else 0)
 
     def rewrite_report(self):

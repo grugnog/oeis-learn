@@ -65,8 +65,11 @@ def _dispatch(argv):
             command.add_argument("--review-bytes", type=positive_integer)
             command.add_argument("--archive-transfer", action="store_true", default=None,
                                  help="enable verified donor edits on a new run, preserved on resume")
-            command.add_argument("--compare-rewrites", action="store_true",
-                                 help="extend paired testing to full origin files on visible misses")
+            checks = command.add_mutually_exclusive_group()
+            checks.add_argument("--guard-rewrites", action="store_true",
+                                help="compare visible executions and run full comparisons on matches")
+            checks.add_argument("--compare-rewrites", action="store_true",
+                                help="also compare full origin files on visible misses")
             command.add_argument("--device", choices=("cpu", "hip"), required=True)
             command.add_argument("--writer-backend", choices=("reference", "device"), default="reference",
                                  help="select the reference writer or request the HIP writer")

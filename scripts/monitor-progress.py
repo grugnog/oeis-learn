@@ -207,6 +207,8 @@ def worker_lines(row, previous=None, compact=False):
 
 
 def rewrite_lines(row, ink):
+    if row.get("rewrite_guard") == "direct":
+        yield "New fits qualify directly   ·   earlier audits continue   ·   rewrite counts are cumulative"
     for channel, counts in row.get("rewrite_checks", {}).items():
         effects = counts["effects"]
         if not (counts["comparisons"] or counts["unavailable"] or effects):

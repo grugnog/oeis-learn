@@ -615,14 +615,15 @@ def test_process_pool_publishes_every_earned_binding(catalog, tmp_path, workers)
         session.publisher.verify()
 
 
-def test_current_run_real_fits_optimizer_order_and_pending_recovery(catalog, tmp_path):
+@pytest.mark.parametrize("guard", [False, True])
+def test_current_run_real_fits_optimizer_order_and_pending_recovery(catalog, tmp_path, guard):
     from oeis_learn.run import Run
 
     root = catalog({"A000001": [(i, i + (i == 1)) for i in range(40)],
                     "A000002": [(i, i) for i in range(25)], "A000003": [(i, i) for i in range(50)]})
     state = tmp_path / "train"
     opts = dict(fast_workers=1, solver_workers=1, check_workers=2, archive_transfer=True)
-    with Run(root, state, "cpu", seed=123, **opts) as run:
+    with Run(root, state, "cpu", seed=123, guard_rewrites=guard, **opts) as run:
         prompt = json.loads(run.reader.page("", 1))[0]["prompt"]
         for op in attribution.OPERATIONS:
             if op != "unknown":
@@ -630,7 +631,7 @@ def test_current_run_real_fits_optimizer_order_and_pending_recovery(catalog, tmp
                 run.submit(prompt, source, tags=attribution.origin(op))
         drain_run(run)
         checks = run.progress()["rewrite_checks"]
-        assert checks["training"]["comparisons"] == 3  # Origin and both recipients.
+        assert checks["training"]["comparisons"] == (3 if guard else 0)  # Origin and both recipients.
         assert checks["maintenance"]["comparisons"] == 0
         assert set(run.archive.entry_ids) == {"A000002", "A000003"}
         assert run.counts.get("A000001") == 19

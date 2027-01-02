@@ -70,8 +70,9 @@ case ${OEIS_WRITER_BACKEND:-reference} in
 esac
 case ${OEIS_COMPARE_REWRITES:-0} in
     0) ;;
+    matches) run_options+=(--guard-rewrites) ;;
     1) run_options+=(--compare-rewrites) ;;
-    *) echo "OEIS_COMPARE_REWRITES must be 0 or 1" >&2; exit 2 ;;
+    *) echo "OEIS_COMPARE_REWRITES must be 0, matches or 1" >&2; exit 2 ;;
 esac
 state=$(realpath -m -- "${OEIS_RUN:-$HOME/oeis-state}")
 mkdir -p -- "$state"

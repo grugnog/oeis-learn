@@ -63,7 +63,7 @@ class Run:
         self, catalog, state, device, *, fast_workers=None, solver_workers=None, check_workers=None,
         auto_workers=False,
         proposal_batch_size=DEFAULT_PROPOSAL_BATCH_SIZE, training_batch_size=TRAINING_DRAW_SIZE,
-        archive_transfer=None, compare_rewrites=False, seed=None,
+        archive_transfer=None, compare_rewrites=False, guard_rewrites=False, seed=None,
         solver_fit_seconds=DEFAULT_SOLVER_FIT_SECONDS,
         clock=time.monotonic, started=None, stopped=lambda: False,
         writer_backend="reference", writer_variant=None,
@@ -126,6 +126,7 @@ class Run:
         require_current(state)
         self.archive = CurrentArchive(self.catalog_path, state, detailed=self.timing.details, timing=self.timing)
         self.archive.compare_rewrites |= compare_rewrites
+        self.archive.guard_rewrites = guard_rewrites
         try:
             from .attempt_samples import Examples
 
@@ -944,10 +945,15 @@ class Run:
             return
         if self.ready_fits:
             n = len(self.ready_fits)
+            study = self.archive.study
             while n:
+                if study is not None:
+                    attempt = time.monotonic_ns()
                 try:
                     self.archive.enqueue(self.ready_fits[:n])
-                except WorkPressure:
+                except WorkPressure as error:
+                    if study is not None:
+                        study.admission(attempt, n, str(error))
                     self.archive.count(pressure_events=1)
                     if n == 1 and not self.archive.ledger.stats()["runnable"] and not self.archive.feedback_ready():
                         if self.draining:
@@ -955,6 +961,8 @@ class Run:
                         raise
                     n //= 2
                 else:
+                    if study is not None:
+                        study.admission(attempt, n, "accepted")
                     del self.ready_fits[:n]
                     break
         if not getattr(self, "_finishing", False):
@@ -1082,7 +1090,12 @@ class Run:
             self.scale_workers()
         self.train_pending()
         depth = self.workers.depth(*self.ordinary_stages)
+        study = self.archive.study
+        if study is not None:
+            start = time.monotonic_ns()
         waiting = self.archive.ledger.ready_training()
+        if study is not None:
+            study.admission(start, waiting, "count_ready")
         backlog = depth + waiting > FIT_BACKLOG_LIMIT
         defer = self.archive.defer_intake(waiting, self.check_workers, backlog=backlog,
                                           fitting=self.workers.depth("fast"))
@@ -1386,13 +1399,16 @@ def dispatch_command(args, started=None):
                     solver_fit_seconds=args.solver_fit_seconds,
                     attempt_sample_hours=args.attempt_sample_hours,
                     archive_transfer=args.archive_transfer,
-                    compare_rewrites=args.compare_rewrites,
+                    compare_rewrites=args.compare_rewrites, guard_rewrites=args.guard_rewrites,
                     writer_backend=args.writer_backend, writer_variant=args.writer_variant,
                     started=started, stopped=lambda: stop,
                 )) as run,
                 run.timing.watch_stalls(),
                 (open_progress_log(args.state) if args.log_progress else nullcontext()) as log,
             ):
+                if run.archive.study is not None:
+                    run.archive.study.start(run.archive)
+                    run.workers.capture_evaluation_cost = True
                 reported = 0
                 next_report = 0.0
                 saved = False

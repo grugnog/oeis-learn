@@ -266,6 +266,8 @@ def capture(args, options):
     with (out / "stderr.log").open("w") as log, (out / "progress.jsonl").open("w") as progress, \
             (out / "samples.jsonl").open("w") as stream:
         cmd, env = command(kind, out, args.seconds, hip, log)
+        if getattr(args, "evaluation_study", False):
+            cmd = [sys.executable, "-u", str(TOOLS / "profile_evaluation.py"), str(out)]
         if kind == "system" and args.ordinary_timing == "summary":
             env["OEIS_PHASE_TIMING"] = "summary"
         samples = report.Samples(stream, state, args.render_node if hip else None)
@@ -354,8 +356,11 @@ def capture(args, options):
                                 and row["decoded_tokens"] > initial["decoded_tokens"])
                     if last_live-live > args.warmup_seconds + 600:
                         raise TimeoutError("Worker sizing, training or decoding did not stabilize")
-                    if last_live-live < args.warmup_seconds or not settled or (not args.echo and not training):
+                    studying = getattr(args, "evaluation_study", False)
+                    if last_live-live < args.warmup_seconds or not settled or (not args.echo and not training and not studying):
                         continue
+                    if studying and not training:
+                        result["limitations"].append("no updates or decoding during warmup")
                     measuring, stage, next_log = last_live, "measure", 0
                     result.update(warmup_s=measuring-live, start_ns=row["monotonic_ns"],
                                   split=[row[k + "_workers"] for k in FIXED_WORKERS])
@@ -457,6 +462,15 @@ def capture(args, options):
                 result["limitations"].append("invalid Python trace")
         else:
             result["limitations"].append("py-spy unavailable")
+    if getattr(args, "evaluation_study", False):
+        import profile_evaluation
+        note("Collecting evaluation samples and replaying witnesses after measurement")
+        try:
+            profile_evaluation.finish(out, state, Path(options[options.index("--catalog")+1]), result)
+        except Exception as error:
+            import traceback
+            traceback.print_exc()
+            result["limitations"].append(f"evaluation sample incomplete ({type(error).__name__})")
     write(out / "result.json", result)
     note(f"{kind} finished, verified disposable G{after['generation']}")
 
@@ -534,8 +548,10 @@ def learner_options(state, catalog, device, settled=None):
     compare = os.getenv("OEIS_COMPARE_REWRITES") or "0"
     if compare == "1":
         options.append("--compare-rewrites")
+    elif compare == "matches":
+        options.append("--guard-rewrites")
     elif compare != "0":
-        raise ValueError("OEIS_COMPARE_REWRITES must be 0 or 1")
+        raise ValueError("OEIS_COMPARE_REWRITES must be 0, matches or 1")
     # Instrumentation changes pressure during startup. Replay the ordinary
     # split so stack and device attribution describe that worker capacity.
     if settled is not None:
@@ -590,6 +606,8 @@ def invocation(args, kind, clone, catalog, revision, image, settled=None):
         duration = args.rocm_seconds if kind == "training" else getattr(args, kind + "_seconds")
         inner = ["--mode", kind, "--seconds", str(duration), "--warmup-seconds", str(args.warmup_seconds),
                  "--ordinary-timing", getattr(args, "ordinary_timing", "summary"), "--render-node", args.render_node]
+    if getattr(args, "evaluation_study", False):
+        inner.append("--evaluation-study")
     spy = None
     if kind == "python":
         spy = args.spy if hasattr(args, "spy") else find_spy()
@@ -709,6 +727,7 @@ def collect(args):
         profile = host.manifest(dict(revision=revision, image=image, runtime=runtime, source=identity,
                                      script_digest=host.files_digest(TOOLS, TOOLS.glob("profile*.py")),
                                      options=settings, schedule=kinds, timing=args.ordinary_timing,
+                                     evaluation_study=getattr(args, "evaluation_study", False),
                                      warmup=args.warmup_seconds, counters=args.pmc, render_node=args.render_node,
                                      durations={k: getattr(args, k+"_seconds") for k in ("system","python","native","rocm")}))
         tools = {}
@@ -770,6 +789,9 @@ def collect(args):
             summary["errors"]["source"] = "Source changed or could not be verified"
         host.write(out / "summary.json", summary)
         profile_review.export(out, summary)
+        if getattr(args, "evaluation_study", False) and "system" in summary["results"]:
+            import profile_evaluation
+            profile_evaluation.bundle(out)
         status = "failed" if summary["errors"] else "interrupted" if summary["cancelled"] else (
             "limited" if any(v["status"] == "limited" for v in summary["passes"].values()) else "completed")
         note(f"Review {status} | inspect {out / 'review.md'} before sharing {out / 'review.zip'}")
@@ -828,6 +850,8 @@ def main():
     parser.add_argument("--mode", choices=("full", "system", "python", "native", "rocm", "training"))
     parser.add_argument("--warmup-seconds", type=int, help="per pass after recovery, default 300")
     parser.add_argument("--system-seconds", type=int, default=3900)
+    parser.add_argument("--evaluation-study", action="store_true",
+                        help="system pass only. Also export programs, recipient IDs and sampled public b-files")
     parser.add_argument("--python-seconds", type=int, default=120)
     parser.add_argument("--native-seconds", type=int, default=60)
     parser.add_argument("--ordinary-timing", choices=("off", "summary"), default="summary")
@@ -839,6 +863,8 @@ def main():
     parser.add_argument("--seconds", type=int, help="in-image trace only, followed by -- and learner options")
     args, options = parser.parse_known_args()
     args.output = args.output.expanduser().absolute()
+    if args.evaluation_study and (args.mode != "system" or args.ordinary_timing != "summary" or args.calibrate):
+        parser.error("--evaluation-study requires --mode system and summary timing")
     if args.warmup_seconds is None:
         args.warmup_seconds = 0 if options else 300
     if args.warmup_seconds < 0 or min(args.system_seconds, args.python_seconds, args.native_seconds, args.rocm_seconds) <= 0:

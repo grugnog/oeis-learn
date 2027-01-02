@@ -27,14 +27,17 @@ def bound_program(root, directory, entry="A000001"):
     return fit, snapshot
 
 
-@pytest.mark.parametrize("compare", [False, True])
-def test_changed_matches_always_compared_and_optional_checks_include_misses(catalog, tmp_path, monkeypatch, compare):
+@pytest.mark.parametrize(("options", "matches", "total"), [
+    ({}, 0, 0),
+    ({"guard_rewrites": True}, 2, 2),
+    ({"compare_rewrites": True}, 2, 3),
+])
+def test_training_comparison_policy_on_hits_and_misses(catalog, tmp_path, monkeypatch, options, matches, total):
     from oeis_learn.run import Run
 
     root = catalog({entry: [(i, i) for i in range(40)] for entry in ("A000001", "A000002")})
     monkeypatch.setenv("OEIS_HANDOFF_METRICS", "1")
     monkeypatch.setenv("OEIS_PHASE_TIMING", "1")
-    options = {"compare_rewrites": True} if compare else {}
     with Run(root, tmp_path / "state", "cpu", **options) as run:
         prompt = json.loads(run.reader.prompt("A000001"))
         run.submit(prompt, "(program (return (add $index (int 0))))")
@@ -43,13 +46,13 @@ def test_changed_matches_always_compared_and_optional_checks_include_misses(cata
         assert flow["evaluation.entered"] == flow["evaluation.exited"] > 0
         assert run.timing.handoffs.snapshot(run.workers)["counts"]["evaluation.request_frames"] > 0
         metrics = run.progress()["rewrite_checks"]["training"]
-        assert metrics["comparisons"] == 2 and metrics["published"] == 80
+        assert metrics["comparisons"] == matches and metrics["published"] == matches * 40
         assert set(run.archive.entry_ids) == {"A000001", "A000002"}
         run.submit(prompt, "(program (return (add (int 0) (int 1))))")
         drain_run(run, learn=False)
         final = run.progress()["rewrite_checks"]["training"]
-        assert final["comparisons"] == (3 if compare else 2)
-        assert final["published"] == (120 if compare else 80)
+        assert final["comparisons"] == total
+        assert final["published"] == total * 40
 
 
 def test_unchecked_simplification_must_still_match_the_visible_terms(catalog, tmp_path, monkeypatch):
