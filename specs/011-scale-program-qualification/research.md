@@ -72,6 +72,33 @@ found for other targets. Their finite natural-number test motivates sharing
 and cross-target credit. It cannot replace original signed indices and
 independent complete b-file verification.
 
+### Visible screening remains open
+
+The earlier visible replay used the 400,794 entries and 633 signed layouts
+in the older projection with SHA-256 `fe875be2043819502f38a61b2c5853d9f9133ac31a28ca6d8554858315b5a09a`.
+Its bytes differ from the study's `43a8fd3ad558df531b65626b0a9fe161227bd6bd62eacd1d0fb4e4d4ed0c628e`.
+Check decoded equivalence before combining them. Using seed 511, sample
+128 distinct direct executions with selected bindings and measured slices
+from digest order, including 75 with loops. Include their origin demands
+and memoize exact signed inputs. The table counts work in a simulation.
+
+| Layout order | Distinct binding/index requests | Sum of intermediate survivor counts |
+| --- | ---: | ---: |
+| Current shared endpoint policy | 51,023 | 7,480,098 |
+| First to last | 65,484 | 18,226,327 |
+| Last then recursively split | 66,726 | 1,381,606 |
+| Lowest equal-value collision probability first | 63,600 | 1,265,381 |
+| Shared endpoints first, break ties by low collision probability | 51,147 | 1,291,563 |
+| Same hybrid with origin indices preferred | 51,147 | 1,951,263 |
+
+For each visible column use the sum of squared value frequencies divided
+by squared layout size. The hybrid cut intermediate counts by 82.7% for
+0.24% more requests. The native sorted range lookup can reject thousands
+of rows in a few comparisons. Neither proxy establishes latency or total
+fuel. Include origin-first costs, exact per-entry partitions and the
+[full native test](contracts/measurements.md#high-accuracy-comparisons)
+before choosing an order.
+
 ## 2. Rewrite only proven dead calculations
 
 **Decision.** Extend the existing typed simplifier with local range and
@@ -190,10 +217,10 @@ after a crash. Keep the synchronous pooled runtime and bounded attempts.
 
 ## 5. Coverage and recurrent learning
 
-**Decision.** Prefer first support within a protected rotation, then
-scarce support and genuine improvements. Use confirmed progress and age
-within groups, rotate siblings and preserve recurring service for older
-entries. Keep learning probabilities and the evidence factor fixed. Test
+**Decision.** Schedule by sequence across programs as well as by
+recipient within each evaluation. Give an underserved sequence a head
+start, give a strong live attempt a reason to continue and protect turns
+for waiting alternatives. Keep learning probabilities and the evidence factor fixed. Test
 a separate opportunity to learn while new admissions wait.
 
 **Rationale.** In a new join against `opening.json.structures`, the first
@@ -202,9 +229,28 @@ direct pairs concerned an entry with no opening support (5,963 entries).
 Of these 122,422 pairs, 102,582 stopped by 20 matches and only 422 reached
 100. Backlog had 20,574 of 20,605 on entries without opening support.
 These are returned pairs, subject to completion bias. Support can change
-after opening. A binary preference alone scarcely distinguishes this
-sample. Recheck current support at dispatch and measure the missing
-arrival and waiting denominators. `training_snapshot.offer_usage` tracks
+after opening. Splitting by depth changes the interpretation.
+
+| Opening support in direct | Distinct returned pairs | Median matched | Reached 1,000 | Sum of matched counts |
+| --- | ---: | ---: | ---: | ---: |
+| None | 122,422 | 3 | 23 | 1,195,153 |
+| Some | 258 | 1,001 | 228 | 4,385,628 |
+
+Many returned verdicts were reused. These totals describe recorded depth.
+They cannot price a return or describe the work still running. Inherited
+work offers a separate service observation. Select opening jobs whose
+active recipients are solely A000027 (11) or A000027 and A001477 (97).
+Require every observed slice through cutoff, including warmup, to stay
+in the check lane, ready, with matching open and opened counts and no
+recipient settlement. These 108 work IDs produced 3,433 measured slices
+and 3,725.706 of 5,683.536 cumulative worker seconds (65.6%), 99.35% of
+check-lane service, 70.3% of evaluation fuel and all 390,703 retries.
+The two entries had nine and eight current structures at opening.
+The association uses opening IDs and stable counts. Individual service
+shares within a mixed slice and direct-arm active membership cannot be
+recovered. Compare binary preference against sequence-aware rotation,
+including prior best depth and live progress separately. Measure arrivals,
+concurrency and unfinished work through closure. `training_snapshot.offer_usage` tracks
 first use of a verdict. Add recurring use by distinct entry and cohort.
 
 **Alternatives.** Shortest-job-first harms slow continuations. [Linux
@@ -258,7 +304,9 @@ on a no-repeat stream as well as the six-program stream.
 
 **Decision.** Keep ordered qualification as the control. Experiment after
 100 confirmed matches with the 1,000th published pair, the final pair,
-and both in that order. Retain the current visible order.
+and both in that order. Also test geometric spacing and first try a
+strategy using compatible answers already obtained. Keep [visible
+screening](#visible-screening-remains-open) a separate experiment.
 
 **Rationale.** Earlier direct replay reproduced 226 mismatches across 69
 programs and 10 sampled sources. In a new simulation on those sources,
@@ -270,11 +318,13 @@ keys included 69 outside the **entire** set of 99,567 ordered keys
 needed through first failure across all 226 cases. This counts keys
 under ideal sharing and ignores changes of allowance. It cannot establish
 saved work. With first-failure reporting, a later contradiction still
-requires all earlier gaps to be settled.
+requires all earlier gaps to be settled. Rechecking the 83 examples
+found only six entries. A361338 alone accounts for 48 with 112 matched.
+Reserve unseen source and program families and report leave-one-family-out
+sensitivity. This is a selected failure panel with no estimate of the
+false alarm rate on valid or resource-limited inputs.
 
-**Alternatives.** Last-visible-first increased distinct calls from
-51,023 to 66,726 on all 128 sampled programs in an earlier replay.
-Binary search requires a monotone predicate. Agreement at an individual
+**Alternatives.** Binary search requires a monotone predicate. Agreement at an individual
 index is nonmonotone. Even a valid exclusion is useful only if avoiding
 speculation, earlier notification or reordering saves enough work to pay
 for probes, including on true positives. Keep any speculative result

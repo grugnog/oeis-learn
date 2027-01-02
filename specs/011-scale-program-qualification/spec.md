@@ -6,7 +6,7 @@
 
 **Created** 2027-01-02
 
-**Status** Draft
+**Status** Planned for implementation and controlled comparison
 
 **Input** Make room for more discoveries by sharing repeated work, recovering the
 existing backlog and spending more verification fuel on promising programs.
@@ -37,6 +37,13 @@ the isolated effect of one setting can be inferred from the pair.
 | 36 programs with loops that returned the input consumed 64.4% of checker service. Slices containing fuel retries consumed 78.9%. These groups overlap. | Remove proven unnecessary work and reduce repeated execution. Track where the saved capacity goes. |
 | Two sequences gained current qualifications across warmup and measurement. Both came from programs generated for other entries and matched 20,001 published pairs. Neither was a first historical discovery. | Protect universal matching, long checks and independent credit. Report new historical discoveries separately. |
 
+The [service analysis](research.md#5-coverage-and-recurrent-learning)
+also found a concentration invisible in completion counts. In the inherited
+run, work whose opening recipients were A000027 alone or A000027 and
+A001477 together occupied about 66% of observed evaluation service without
+returning a recipient result in those slices. Both had several solutions.
+Check service across programs competing for the same sequence.
+
 ## User Scenarios & Testing *(mandatory)*
 
 ### User Story 1 - Evaluate a repeated program once (Priority: P1)
@@ -56,6 +63,8 @@ of every proposal, including one that misses its intended target.
 1. **Given** two compatible fits with different prompts, **when** the second arrives during checking, **then** both get their complete visible scores and the same outstanding recipient checks have one owner.
 2. **Given** a completed evaluation, **when** a new proposal selects it, **then** the researcher can trace the new occurrence without another sweep or duplicate verified credit.
 3. **Given** two programs that agree on common positive indices but differ on a negative index, **when** both are submitted, **then** each retains its own execution outcome.
+
+4. **Given** many layouts with common first values, **when** a different visible order rejects most candidates early, **then** every origin score and the final partition still agree with exhaustive visible scoring, including unavailable inputs.
 
 ### User Story 2 - Remove calculations that do not affect the answer (Priority: P1)
 
@@ -126,13 +135,18 @@ required significant computation.
 
 **Independent Test** Mix unsolved, sparsely supported and well-supported
 recipients, including expensive candidates, an older waiting check, and a
-useful improvement for a solved entry. Keep introducing fresh work.
+useful improvement for a solved entry. Vary earlier independent partial
+matches and the promise of each current attempt independently. Flood one
+solved sequence from many programs while continuing to introduce fresh work.
 
 **Acceptance Scenarios**
 
 1. **Given** equally ready candidates of comparable promise and age, **when** one recipient lacks current support, **then** it receives earlier service than a routine alternative for a well-supported recipient.
 2. **Given** a slow recipient sharing work with others, **when** it needs a long continuation, **then** other recipients can settle independently and the slow one continues to advance.
 3. **Given** continued arrivals, **when** an older cohort remains eligible, **then** the operator can verify recurring service and actual learning use across old and new cohorts.
+
+4. **Given** two unsupported sequences of comparable length, age and current promise, **when** one has only a short previous partial match and the other has a long one, **then** the former gets earlier attention. Advancing a live attempt cannot count as improving its own competition.
+5. **Given** many different programs checking the same familiar sequences, **when** a promising first or improvement arrives for another entry, **then** it gets capacity as workers become free. Expensive incumbents continue receiving turns and unused capacity remains available.
 
 ### User Story 6 - Keep intake and publication moving under pressure (Priority: P2)
 
@@ -168,6 +182,8 @@ mismatches, expensive probes and missing data.
 
 1. **Given** a later counterexample, **when** an earlier gap contains a mismatch, **then** the earlier position becomes the first failure and the later observation stays distinguishable.
 2. **Given** a successful or exhausted probe, **when** intervening pairs remain unchecked, **then** the prefix and credit stay unchanged. Ordered work remains eligible for service.
+
+3. **Given** another recipient already paid for a compatible later answer, **when** it contradicts an outstanding check, **then** no new execution is needed for that answer. An interrupted gap resumes through the earliest ordered outcome without changing a sibling's permissions.
 
 ### User Story 8 - Adapt worker capacity to the workload (Priority: P2)
 
@@ -223,7 +239,10 @@ multiple edits separately before considering combinations.
   score, including correct positions after a miss, and universal screening
   against the pinned visible catalog even if the origin fails. Account for
   every entry as excluded, matched, unavailable or unresolved. Share compatible
-  visible answers across fits and with verification.
+  visible answers across fits and with verification. Compare ways of
+  eliminating candidates using shared and distinctive visible positions.
+  Preserve complete scoring, exclusions, survivors and unresolved evidence
+  under the same permissions. Use visible data alone to choose the order.
 - **FR-002** Maintain one persistent evaluation for a selected frozen program
   and compatible catalog, split, execution and qualification rules. Attach
   repeated requests across batches, proposal sources, workers and restarts.
@@ -318,12 +337,16 @@ multiple edits separately before considering combinations.
 
 #### Prioritize coverage and protect learning
 
-- **FR-015** Favor recipients with no current solution, then scarce support,
-  valuable distinct alternatives and improvements. Consider verified progress
-  and waiting age. Keep servicing costly checks, ordinary alternatives, fresh
-  work, repairs and enabled reviews under sustained load. A long continuation
-  cannot indefinitely prevent other recipients of the same program from
-  progressing. Reassess need when current support changes.
+- **FR-015** Favor first support, scarce support and useful improvements.
+  Distinguish the need of the sequence from the promise of this attempt.
+  At comparable promise, age and source extent favor a weak previous best
+  over a strong one among unsupported entries. Distinguish missing history
+  from a known poor match. Exclude this attempt and its aliases from prior
+  progress. Protect breakthroughs and near completions. Refresh on changes
+  to evidence. Share capacity both across sequences competing through many
+  programs and among recipients of one program. Preserve aged turns for
+  costly checks, routine alternatives, fresh work, outstanding gaps, repairs
+  and enabled reviews. Avoid idle capacity when eligible work exists.
 - **FR-016** Independently qualify each recipient against every published pair
   through its authenticated end at the pinned revision, in source order up to
   the first definitive failure. Preserve signed indices and exact integers.
@@ -366,10 +389,15 @@ multiple edits separately before considering combinations.
   Measure visible probe ordering separately, charging distinct executions
   after sharing. Keep later probes inside independent verification. Select
   positions by published order and resolve them to actual source indices.
+  Compare ordered service, using answers already earned elsewhere, and
+  deliberate extra execution separately. Include successful, short,
+  expensive, unresolved and late-failing families in each applicable arm.
 - **FR-022** A later contradiction can rule out full agreement and guide
   remaining verification. It cannot advance a consecutive count or identify
   the first failure across a gap. Settle earlier pairs, preserve the later
   observation and avoid further unnecessary demands past a known failure.
+  Preserve the obligation to resolve earlier gaps through restart, including
+  when remaining work moves to background service. Give it recurring turns.
   Never promote a speculative resource failure into an ordered verdict.
 - **FR-023** Automatically rebalance available worker capacity as demand changes
   in either direction. Account for useful service, waiting and interference
@@ -411,10 +439,16 @@ multiple edits separately before considering combinations.
   measurement from startup, warmup, drain and shutdown. Include routine
   pauses in sustained results. Refresh the ordinary monitor once a minute
   by default. Keep detailed collection optional and report missing coverage.
-  A shared service interval may be counted only once.
+  Attribute service, fuel, simultaneous work and waiting to sequences
+  across programs from opening through close, including unfinished checks.
+  Count joint service only once. Distinguish historical need, current
+  promise, changes in support and unknown observations. Quantify the cost
+  of profiling itself.
 - **FR-029** Use existing captures, isolated local comparisons and failure
-  tests first. Repeat close timings without competing tests. Resolve any
-  remaining device-dependent decisions in one short resumable workstation
+  tests first. Test plausible strategies beyond early proxies using
+  native execution, independent held-back families and paired comparison
+  with uncertainty and complete costs. Repeat close timings in isolation.
+  Resolve remaining device-dependent decisions in one short resumable workstation
   command with a compact upload. Justify a longer sustained confirmation or
   another run to the maintainer first. Preserve partial results, uncertainty,
   operator stop and compatible resume. Forecasts and performance targets
@@ -471,7 +505,9 @@ Use three comparisons so each claim has a clear denominator.
   settled, the next identical wave adds zero recipient checks requiring
   qualification, performs no repeated full screen and still delivers all
   origin feedback. Demonstrate that a changed source, allowance or required
-  comparison reopens exactly the work that needs it.
+  comparison reopens exactly the work that needs it. For each candidate
+  screening order reconcile all visible outcomes with the exhaustive
+  oracle and report actual execution, lookup and index costs.
 - **SC-003** For adopted simplifications, require zero changed integer answers,
   zero changes between an integer and an invalid operation, and zero accepted
   losses of a returned value in the comparison suites. Demonstrate less
@@ -498,7 +534,10 @@ Use three comparisons so each claim has a clear denominator.
   for capacity, a recipient with no current support advances before an equivalent
   routine alternative. Report time to first support, progress of expensive
   continuations and the fraction of each eligible cohort actually used for
-  learning. Demonstrate repeated use of older cohorts across successive
+  learning. Demonstrate the prior-depth preference under matched conditions
+  and protected completion for a promising longer match. Compare per-entry
+  service concentration, contention and wait tails including open work
+  against a binary support preference. Show recurring use across successive
   learning windows.
 - **SC-007** On the same blocked admissions and reply bursts, reduce repeated
   preparation, coordinator time per settled distinct result and time from
@@ -509,8 +548,9 @@ Use three comparisons so each claim has a clear denominator.
   and mature histories.
 - **SC-008** In the probe comparison, recover identical ordered conclusions
   for every case. Report earlier exclusions, distinct calls, fuel, time,
-  inconclusive probes and cost on valid programs. Adopt a strategy only
-  with a demonstrated net benefit after filling gaps and sharing answers.
+  inconclusive probes, background time to settlement, charged lookups and
+  cost on valid programs. Adopt a strategy only with a demonstrated net
+  benefit after filling gaps and sharing answers.
 - **SC-009** At equal capacity, compare automatic and fixed allocations through
   changes in demand and recovery. Demonstrate a useful transfer in both
   directions, uninterrupted service for every needed pool, no lost work,

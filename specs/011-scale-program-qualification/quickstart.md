@@ -2,8 +2,8 @@
 
 Use Linux, Bash, Python 3.12, the pinned Rust toolchain and the CPU
 PyTorch wheel. Keep test state, compiler caches and timing runs separate.
-Only the first section runs on the planning branch. The remaining sections
-describe the interface to deliver and verify before any live cutover.
+The baseline and optional collection run on this planning branch. The
+planned acceptance sections describe later work before any live cutover.
 
 ## Existing baseline
 
@@ -28,6 +28,73 @@ demand plus every attachment. Keep a distinct-owner saturation test too.
 The [research record](research.md) gives source checksums, sampling rules,
 fixture definitions, measurement boundaries and limitations for repeating
 the local analysis. No workstation files are needed for the baseline tests.
+
+## Optional live collection
+
+Training can continue. From the workstation repository run this once in
+a separate shell during ordinary training. Use Linux with Python 3.12
+and the unchanged catalog. The command leaves the checkout and managed
+image alone. It starts no HIP job. Run outside a timed experiment because
+hashing the catalog and compressing files use CPU, memory and disk I/O.
+
+```bash
+(
+  set -euo pipefail
+  git fetch origin 011-scale-program-qualification
+  dir=$(mktemp -d "$HOME/oeis-011.XXXXXXXX")
+  script=specs/011-scale-program-qualification/collect-panel.py
+  git archive FETCH_HEAD "$script" src/oeis_learn/archive_reader.py | tar -x -C "$dir"
+  python3 -B "$dir/$script" --live --output "$dir/upload"
+)
+```
+
+The [collector](collect-panel.py) defaults to `~/oeis-state` and
+`~/oeis-corpus-001`. Pass `--state` and `--catalog` to override them.
+It checks the immutable projection and inventory, reads whole raw b-files
+by digest and records skipped or damaged inputs. Keep the catalog pinned
+during collection. Without `--live` it reads only static prompts and catalog
+objects. With `--live` it also attempts a single read-only SQLite transaction
+on the live WAL database, with no publisher lock, no busy wait and no
+checkpoint. Reading can briefly delay WAL recycling. A progress handler
+abandons a slow optional query after roughly ten seconds. It releases
+the snapshot before file collection and compression. Missing WAL, query
+errors or a busy database leave a labeled catalog sample. No need to
+stop training or repeat a benchmark. This sample has no recovery authority.
+
+Inspect and upload **visible.zip** and **panel.zip** from the printed
+directory. The first contains the complete visible projection and
+manifest. The second includes complete files for the busiest sequences
+and controls where available, a deterministic sample across depths, the
+selection and omission manifest and `sample.json`. The panel targets 256
+files and 26 MiB compressed. These bound upload size only. Verify which
+controls were available and parse each source before using it. Keep
+qualification files separate from search inputs.
+
+When present, the live sample includes the publication epoch, generation,
+tick and turn, current structures per entry, learning counts, program
+structures and constants by evaluation ID and up to 4,096 verdicts from
+the rowid tail and spread blocks. Compaction can reorder rows. Use these
+as fixture candidates only. The `checks` list samples up to 128 leased
+then ready check jobs in waiting order within each state. It includes the
+execution reference, age, wait, recipients and allowance, plus the selected
+program and last saved active entries when available. Missing fields
+indicate unavailable or oversized objects. An empty active list means no
+saved subset. Neither gives the live in-worker cursor. The execution
+reference groups work within this sample. Verify exact bindings before
+joining other captures. No weights, checkpoint, raw database or operator
+logs are exported.
+
+| Positional array | Column order |
+| --- | --- |
+| observations | entry, evaluation ID, matched count, stop reason, eligibility |
+| learning | entry, sampled, used |
+| queue | queue, state, reason, jobs, distinct executions, recipients, bytes, maximum age and maximum wait in ticks |
+| gaps | entry, reason, count for the largest 512 groups |
+
+Check the projection against `sampling.json` from the study. Join only
+compatible source receipts and exact binding identities. Label new
+snapshots independently of the old backlog. Missing families need
+explicit substitutes or a deferred claim. See the [per-story inventory](plan.md#evidence-required-for-local-decisions).
 
 ## Planned CPU acceptance
 

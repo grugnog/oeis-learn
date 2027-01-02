@@ -24,6 +24,47 @@ and submit bounded deltas.
 | Learner and allocation | Settings epoch, proposal policy and independent stream states, novelty and fit debt, demand, ordered pending draws, exact support IDs, versions, examples, weights and successful update receipt | Preserve candidate order and per-step state. Track first offer/use per support and last successful use per entry with active time and step. Mark missing historical timestamps unknown. |
 | Recovery and transition | Source generation, manifests and roots, old and new schema and policy IDs, chunk ranges and seals, old-to-new ownership map, totals and conflicts, durable completion marker | Bind to both retained recovery points, catalog and exact input. A staged store has no authority over the live run. |
 
+## Field constraints
+
+The following logical fields group the columns and validity rules above.
+Use them as stable review references across the native and Python boundaries.
+
+| Field | Invariant |
+| --- | --- |
+| `Occurrence.cursor` | Unique ordered run position and exact request receipt, including failed fits and retries |
+| `Occurrence.lineage` | Immutable model, policy, source, ancestry, visible origin, subset and assignment |
+| `Computation.binding` | Exact canonical executable identity and limits, with byte comparison on digest matches |
+| `Evaluation.key` | One compatible owner per computation, catalog, projection, split and policy |
+| `Evaluation.revision` | Monotone linked revisions, dependency stamps and reconciled pending counts |
+| `Link.scope` | Exact origin, attribution, supplier permission, comparison and delivery masks per occurrence |
+| `Screen.partition` | Sealed disjoint exhaustive coverage and layout version, including empty, missing and unresolved cases |
+| `Comparison.disposition` | Exact original, proposed, selected, rule and comparison receipts. Preserve detached obligations |
+| `Recipient.coverage` | Entry-specific source, split, revision, signed positions, consecutive progress, gaps, end and earliest ordered failure |
+| `Grant.limit` | Checked absolute authority tied to recipient, prefix, ordinal, policy, support snapshot and reason |
+| `Attempt.outcome` | Unique invocation, signed input, actual limit, result, measured or unknown spend, interruption and next action |
+| `Probe.observation` | Recipient-specific sparse witness with authority, invocation reference, ordered gap debt and earliest possible bound |
+| `Verdict.support` | Revocable eligible proof per revision, independent suppliers, weight, attribution and membership history |
+| `Lease.token` | Unique owner, request revision, epoch, worker incarnation, attempt and reservation. Reject stale completion |
+| `Delivery.order` | Stable output cursor and idempotent acknowledgment with predecessor and capacity charges |
+| `Priority.history` | Best compatible independent prior prefix, known extent, contributor and revision. Exclude self, distinguish absence, unknown and zero |
+| `Priority.promise` | Current confirmed depth, relative progress, plausible improvement and support at decision time. Verification only |
+| `Service.rotation` | Durable class, recipient/page, birth, wait order, last service, effort charges and next turn. Preserve aging through interruption |
+| `Service.interval` | Unique invocation or slice in a clock domain with beneficiaries and measured or unknown costs. Persist scheduling inputs and aggregates, keep raw detail opt-in |
+| `Learning.receipt` | Eligible support, ordered demand, model, step, verified use, cohort and time. Only successful updates count |
+| `Capacity.reservation` | Atomic owner, link, byte, prepared head, solver debt, delivery and successor charges bounded by available capacity |
+| `Worker.capacity` | Pool, incarnation, fixed or automatic policy, total budget, protected minimum and effective movement boundary |
+| `Allocation.streams` | Versioned independent streams, parent availability, bootstrap position, edits, legal fallback and fit decisions |
+| `Transition.roots` | Exact source and both recovery roots, catalog, versions, chunk seals, ownership map, conservation and completion marker |
+
+Index the two best valid independent contributors per entry with a
+repairable ordered backing index to exclude the current binding. Collapse
+its aliases and revisions. Refresh on invalidation or reclassification.
+Use a versioned comparable prior at dispatch. Never infer a poor prior
+from a sample or missing history. Read extent only inside verification.
+Record the priority inputs, active charge and stable tie break at the
+scheduling boundary. Rebuild and compare indexes against authoritative
+claims on recovery. Keep transient per-event profiling out of that proof.
+
 ### Why an evaluation can stay small
 
 A new occurrence adds its own receipt and link. A screen stores the

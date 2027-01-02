@@ -61,7 +61,12 @@ the specification. Implementation and performance remain to be validated.
   first qualifications per active hour and actual learning use. Repeated
   requests, restores and incomplete offers have separate accounting.
 
-**Scope check** This draft preserves the current save, both restart points
+- FR-001 and FR-021 separate complete visible screening from later
+  qualification. Both require native comparisons including their full costs.
+- FR-015 and FR-028 now distinguish poor prior coverage, live promise,
+  shared service and unfinished checks. SC-006 explicitly tests the preference.
+
+**Scope check** This plan preserves the current save, both restart points
 and historical evidence, including unsuccessful qualifications. New grants
 are prospective. Older parked work has an explicit retry path. Conditional
 policy changes need evidence and maintainer review. No further baseline

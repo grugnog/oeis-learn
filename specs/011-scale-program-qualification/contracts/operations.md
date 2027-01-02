@@ -140,10 +140,27 @@ through versioned parameters on the same implementation.
   continuously dispatchable repair/audit subclass has one in twelve.
   Record blocking by a lease, operator hold, source or storage separately.
   Count failed claims and service completions independently.
-- Within priority checks, order zero support, one structure, distinct
-  additions or improvements, then routine alternatives. Use verified
-  progress, earlier waiting turn and stable identity to break ties.
-  Refresh on support changes. The independent oldest queue covers
+- Within priority checks, prefer first support, scarce support, distinct
+  additions or improvements, then routine alternatives. Use two independent
+  signals. **Need** compares the best prior compatible consecutive match of
+  another binding for an unsupported entry, in pairs and as a fraction of
+  its known extent. Favor the shorter, less complete prior match when
+  comparable. Record no prior attempt, observed zero, missing history and
+  unknown extent distinctly. **Promise** tracks this candidate's confirmed
+  progress, improvement over that best, proximity to the authenticated end
+  and a possible distinct improvement. Protect strong ongoing candidates
+  from displacement by repeated weak arrivals. Use compatible source and
+  policy versions, exclude the entire current chain and its aliases, and
+  refresh at dispatch, withdrawal, source repair and reopening.
+- Among comparable contenders try least recent charged service and lower
+  active concurrency per sequence across evaluations. Charge shared calls
+  once, use stable wait and identity tie breaks and persist the decision
+  inputs for replay. Trial soft shares with borrowing when alternatives
+  cannot run. Release seats at safe turns. No cancellation, fuel penalty
+  or permanent concurrency cap. Within an evaluation rotate recipients
+  across pages. Treat a deferred ordered gap as an ordinary runnable
+  continuation with its original age and oldest-turn protection.
+  The independent oldest queue covers
   individual recipients across and within executions, including those
   outside the current page. Rotate a served continuation behind waiting
   peers. New work cannot repeatedly pass the same waiting recipient.
@@ -189,4 +206,10 @@ Only opt-in profiling records per-slice stage and assignment timestamps,
 execution and recipient keys, grant and retry data, observations, queue
 at admission, support then and at service, publication and learning delays,
 backpressure and shared-interval IDs. Bound samples and report omissions.
-No hidden observations travel through the search interface.
+Record sequence need and candidate progress separately, including
+concurrent owners for a sequence across programs, oldest-turn service,
+gap debt, age at both boundaries and wait since last service. Join
+invocations to all beneficiaries and preserve a shared cost bucket.
+Separate diagnostic drops and unsupported fields from measured zeros.
+Keep counter updates incremental. No hidden observations travel through
+the search interface.

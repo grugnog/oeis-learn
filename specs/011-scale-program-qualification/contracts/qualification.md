@@ -30,6 +30,18 @@ origin but compute any missing origin-only demands. Extra verification
 fuel, including a deliberate visible-gap retry, cannot rewrite the
 origin score or supply a new privileged edit signal.
 
+### Screening order
+
+Use visible columns only. Verify that every catalog member has an
+exhaustive classification under the same base permissions, including
+when an early request cannot resolve. Another visible column may still
+prove exclusion. Require a complete visible match before qualification.
+Pin layout, ordered columns, projection, split and encoding in any saved
+range cursor. Rebuild derived mappings on a version change without
+interpreting old offsets under the new layout. Prove compatibility of
+settled logical partitions separately from physical order. Only origin
+positions actually scored at base can contribute to origin feedback.
+
 ## Rewrite disposition
 
 | Mode | New changed bindings | Saved work |
@@ -143,3 +155,15 @@ Only compatible observations can fold into the prefix. Supersede a later
 failure with the earliest proved one, retaining the observation. A probe
 that matches or exhausts conveys no intervening progress. Never infer
 monotonicity between indices, or stop another recipient at this failure.
+
+Look for a compatible answer already paid for by another demand under
+the same binding, index and applicable attempt rules. Never inherit a
+sibling's fuel authority, failure or source verdict. The reuse-only
+policy cannot create a speculative guest call on a miss. Keep optional
+fresh probes separate and deduplicate coincident targets. A known
+contradiction can defer earlier gaps to protected background service.
+Pin the witness, upper bound, unresolved intervals, original wait age
+and next ordered cursor across leases, checkpoint and recovery. Resolve
+earlier resource gaps through the usual grant or repair process. Drain
+accounts for every gap. No provisional result can influence learning,
+support, editing, fitting or a different recipient.
